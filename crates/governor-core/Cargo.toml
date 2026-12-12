@@ -1,0 +1,24 @@
+[package]
+name = "governor-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure, deterministic operational self-governance core for AI agent swarms."
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+blake3.workspace = true
+ciborium.workspace = true
+ml-dsa = { workspace = true, default-features = false, features = ["alloc"] }
+serde.workspace = true
+serde_bytes.workspace = true
+slh-dsa.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+governor-core = { path = ".", features = ["test-utils"] }
+proptest.workspace = true
+serde_json.workspace = true
