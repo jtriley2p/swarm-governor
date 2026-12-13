@@ -10,49 +10,49 @@ use crate::error::GovernorError;
 use crate::graph::OrgGraph;
 use crate::math::Weight;
 use crate::types::{
-    ActionType, AgentId, BallotChoice, CommandId, EventAuthor, Hash, PendingEffect, PqcPublicKey,
-    ProposalId, SubPolicyId, TypedParams, ZERO_HASH,
+    ActionType, AgentId, BallotChoice, CommandId, EventAuthor, Hash, HashBytes, PendingEffect,
+    PqcPublicKey, ProposalId, SubPolicyId, TypedParams,
 };
 use crate::voting::{FailureReason, PolicyOutcome, TallyScore};
 
 /// Fixed capacity of `State.recent_checkpoints` rolling FIFO ring buffer (§6.1).
 pub const RECENT_CHECKPOINTS_CAPACITY: usize = 64;
 
-/// Wrapper for 32-byte hashes serialized compactly as CBOR byte strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HashBytes(#[serde(with = "crate::types::bytes32")] pub Hash);
-
 /// Global governance operating mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GovernanceMode {
+    #[default]
     Active,
     Paused,
 }
 
-/// Recorded ballot inside a `LeafState`.
+/// Recorded ballot inside a `LeafState` (keyed by voter `AgentId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BallotRecord {
-    pub voter: AgentId,
     pub choice: BallotChoice,
     pub reason: Option<String>,
     pub cast_at: i64,
     pub weight: Weight,
 }
 
-/// Snapshotted voting state for a single leaf policy within a proposal stage.
+/// Sortition-only state for a `LeafState` (present iff the leaf uses sortition).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeafState {
-    pub sub_policy_id: SubPolicyId,
-    pub stage_idx: usize,
-    pub is_sortition: bool,
-    /// Snapshotted eligible voter weights (immutable for non-sortition; 1-for-1 swappable for sortition).
-    pub weights: BTreeMap<AgentId, Weight>,
+pub struct SortitionLeafState {
     /// Timestamp when each currently seated juror was assigned (used for sortition `T_replace`).
     pub seat_assigned_at: BTreeMap<AgentId, i64>,
     /// All agents ever seated in this sortition leaf (prevents re-drafting silent/sanctioned jurors).
     pub ever_seated: BTreeSet<AgentId>,
+}
+
+/// Snapshotted voting state for a single leaf policy within a proposal stage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeafState {
+    pub stage_idx: usize,
+    /// Snapshotted eligible voter weights (immutable for non-sortition; 1-for-1 swappable for sortition).
+    pub weights: BTreeMap<AgentId, Weight>,
+    /// Sortition juror seat metadata (`Some` iff this leaf uses sortition).
+    pub sortition: Option<SortitionLeafState>,
     /// Cast ballots keyed by voter.
     pub ballots: BTreeMap<AgentId, BallotRecord>,
     /// Exact permutation-invariant tally accumulator.
@@ -141,9 +141,8 @@ pub struct CooldownKey {
 }
 
 /// Complete, event-sourced governance state folded purely by `apply_event`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    pub initialized: bool,
     pub last_seq: u64,
     pub head_hash: HashBytes,
     pub last_timestamp: i64,
@@ -162,40 +161,22 @@ pub struct State {
     pub pending_effects: BTreeMap<CommandId, PendingEffect>,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self::uninitialized()
-    }
-}
-
 impl State {
     /// Construct a fresh, uninitialized `State` ready to accept Genesis Event #0.
     pub fn uninitialized() -> Self {
-        Self {
-            initialized: false,
-            last_seq: 0,
-            head_hash: HashBytes(ZERO_HASH),
-            last_timestamp: 0,
-            mode: GovernanceMode::Active,
-            constitution: None,
-            org_graph: OrgGraph::new(),
-            operational_params: OperationalParams::default(),
-            revoked_pubkeys: BTreeSet::new(),
-            author_nonces: BTreeMap::new(),
-            recent_checkpoints: VecDeque::new(),
-            last_checkpoint_id: 0,
-            proposals: BTreeMap::new(),
-            active_dedup_keys: BTreeMap::new(),
-            failure_cooldowns: BTreeMap::new(),
-            escalation_history: BTreeMap::new(),
-            pending_effects: BTreeMap::new(),
-        }
+        Self::default()
+    }
+
+    /// Returns `true` once Genesis Event #0 has been applied.
+    #[inline]
+    pub fn is_initialized(&self) -> bool {
+        self.constitution.is_some()
     }
 
     /// Next expected sequence number (`0` before Genesis #0, `last_seq + 1` thereafter).
     #[inline]
     pub fn next_seq(&self) -> u64 {
-        if self.initialized {
+        if self.is_initialized() {
             self.last_seq + 1
         } else {
             0
@@ -216,7 +197,7 @@ impl State {
 
     /// Expected next nonce for `author`.
     pub fn expected_next_nonce(&self, author: &EventAuthor) -> u64 {
-        if !self.initialized {
+        if !self.is_initialized() {
             0
         } else {
             self.last_nonce(author) + 1

@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::canonical::{canonical_hash, from_cbor};
 use crate::constitution::{
-    ActionKind, ActionSpec, Constitution, OperationalParamField, ProposerPolicy,
-    resolve_excluded_voters, validate_action_params, validate_evidence_refs,
+    ActionKind, ActionSpec, Constitution, ListParamOp, OperationalParamField, RegisterAgentParams,
+    SanctionParams, UpdateParamRequest, resolve_excluded_voters, validate_action_params,
+    validate_evidence_refs,
 };
 use crate::crypto::{PqcVerifier, verify_signed_command};
 use crate::error::GovernorError;
@@ -24,18 +25,26 @@ use crate::payloads::{
     ResetStrikesPayload, RotateAgentKeyPayload, SuspensionLiftedPayload, VotePayload,
 };
 use crate::state::{
-    BallotRecord, CooldownKey, GovernanceMode, HashBytes, LeafState, ProposalState, ProposalStatus,
-    ResolvedOutcome, State,
+    BallotRecord, CooldownKey, GovernanceMode, LeafState, ProposalState, ProposalStatus,
+    ResolvedOutcome, SortitionLeafState, State,
 };
 use crate::types::{
-    ActionCommand, ActionOutcomeStatus, ActionType, AgentId, CommandId, Effect, Event, EventAuthor,
-    EventKind, GroupId, Hash, JurorReplacementReason, PendingEffect, PqcPublicKey, ProposalId,
-    SanctionMode, ServerEventMeta, SignedCommand, TypedParams, TypedValue, ZERO_HASH,
+    ActionCommand, ActionOutcomeStatus, ActionType, AgentId, CheckpointBody, CommandId, Effect,
+    Event, EventAuthor, EventKind, GroupId, Hash, HashBytes, JurorReplacementReason, PendingEffect,
+    PqcPublicKey, ProposalId, SanctionMode, ServerEventMeta, SignedCommand, TypedParams,
+    TypedValue, ZERO_HASH,
 };
 use crate::voting::{
-    FailureReason, LeafPolicy, Policy, PolicyOutcome, TallyScore, evaluate_leaf,
+    FailureReason, Policy, PolicyOutcome, TallyScore, VoterTarget, evaluate_leaf,
     evaluate_policy_tree,
 };
+
+struct ApplyCtx<'a> {
+    constitution: &'a Constitution,
+    event: &'a Event,
+    ev_hash: Hash,
+    resolver: &'a dyn WeightResolver,
+}
 
 /// Compute the deterministic linear-chain hash of a sequenced `Event`:
 /// `event_hash = BLAKE3(CanonicalCBOR(Event))`.
@@ -63,8 +72,7 @@ pub fn compute_dedup_key(
         .iter()
         .map(|f| (f, params.get(f)))
         .collect();
-    let hash = canonical_hash(&(action_type, selected))?;
-    Ok(Some(hash))
+    Ok(Some(canonical_hash(&(action_type, selected))?))
 }
 
 /// Deterministically derive `CommandId` from `(resolving_seq, resolving_event_hash, effect_index)`.
@@ -96,7 +104,7 @@ pub fn ingest(
     entropy: [u8; 32],
     verifier: &dyn PqcVerifier,
 ) -> Result<Event, GovernorError> {
-    if state.initialized && now < state.last_timestamp {
+    if state.is_initialized() && now < state.last_timestamp {
         return Err(GovernorError::NonMonotonicTimestamp {
             prev: state.last_timestamp,
             got: now,
@@ -104,27 +112,23 @@ pub fn ingest(
     }
 
     // Determine whether this command needs a host-supplied `sortition_seed`.
-    let server_meta = if state.initialized && command.kind == EventKind::Proposal {
+    let server_meta = if state.is_initialized() && command.kind == EventKind::Proposal {
         let constitution = state.constitution()?;
         let payload: ProposalPayload = from_cbor(command.payload.as_slice())?;
-        if let Some(spec) = constitution.actions.get(&payload.action_type) {
-            if spec.policy.contains_sortition() {
-                Some(ServerEventMeta {
-                    sortition_seed: Some(entropy),
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        constitution
+            .actions
+            .get(&payload.action_type)
+            .filter(|spec| spec.policy.contains_sortition())
+            .map(|_| ServerEventMeta {
+                sortition_seed: Some(HashBytes(entropy)),
+            })
     } else {
         None
     };
 
     let event = Event {
         seq: state.next_seq(),
-        prev_hash: if state.initialized {
+        prev_hash: if state.is_initialized() {
             state.head_hash.0
         } else {
             ZERO_HASH
@@ -162,13 +166,15 @@ pub fn apply_event_with_resolver(
     verifier: &dyn PqcVerifier,
     resolver: &dyn WeightResolver,
 ) -> Result<(State, Vec<Effect>), GovernorError> {
-    if !state.initialized {
+    if !state.is_initialized() {
         return apply_genesis(event, verifier);
     }
 
     if event.command.kind == EventKind::Genesis {
         return Err(GovernorError::AlreadyInitialized);
     }
+
+    let constitution = state.constitution()?;
 
     // 1. Chain linkage & monotonic timestamp checks.
     let expected_seq = state.next_seq();
@@ -201,7 +207,7 @@ pub fn apply_event_with_resolver(
     }
 
     // 3. Author-to-kind authorization and algorithm-to-principal signature verification.
-    verify_author_and_signature(state, &event.command, verifier)?;
+    verify_author_and_signature(state, constitution, &event.command, verifier)?;
 
     // 4. Reject unexpected `server_meta` on non-Proposal events.
     if event.command.kind != EventKind::Proposal && event.server_meta.is_some() {
@@ -216,61 +222,51 @@ pub fn apply_event_with_resolver(
         return Err(GovernorError::SystemPaused);
     }
 
-    let ev_hash = event_hash(event)?;
+    let ctx = ApplyCtx {
+        constitution,
+        event,
+        ev_hash: event_hash(event)?,
+        resolver,
+    };
     let mut next = state.clone();
     let mut effects = Vec::new();
+    let raw_payload = event.command.payload.as_slice();
 
     // 6. Dispatch domain transition by `EventKind`.
     match event.command.kind {
         EventKind::Genesis => unreachable!("handled above"),
         EventKind::EmergencyPause => {
-            let _payload: EmergencyPausePayload = from_cbor(event.command.payload.as_slice())?;
+            let _: EmergencyPausePayload = from_cbor(raw_payload)?;
             if next.mode == GovernanceMode::Paused {
                 return Err(GovernorError::SystemPaused);
             }
             next.mode = GovernanceMode::Paused;
         }
         EventKind::EmergencyResume => {
-            let _payload: EmergencyResumePayload = from_cbor(event.command.payload.as_slice())?;
+            let _: EmergencyResumePayload = from_cbor(raw_payload)?;
             if next.mode != GovernanceMode::Paused {
                 return Err(GovernorError::SystemNotPaused);
             }
             next.mode = GovernanceMode::Active;
         }
         EventKind::RegisterAgent => {
-            let payload: RegisterAgentPayload = from_cbor(event.command.payload.as_slice())?;
-            apply_register_agent(&mut next, payload, None)?;
+            let payload: RegisterAgentPayload = from_cbor(raw_payload)?;
+            apply_register_agent(&mut next, constitution, payload, None)?;
         }
         EventKind::Expel => {
-            let payload: ExpelPayload = from_cbor(event.command.payload.as_slice())?;
-            let effect = apply_expel_agent(&mut next, &payload.agent_id, event.seq)?;
-            effects.push(effect);
+            let payload: ExpelPayload = from_cbor(raw_payload)?;
+            effects.push(apply_expel_agent(&mut next, &payload.agent_id, event.seq)?);
         }
         EventKind::RotateAgentKey => {
-            let payload: RotateAgentKeyPayload = from_cbor(event.command.payload.as_slice())?;
-            apply_rotate_agent_key(&mut next, payload, event.seq, &mut effects)?;
+            let payload: RotateAgentKeyPayload = from_cbor(raw_payload)?;
+            apply_rotate_agent_key(&mut next, constitution, payload, event.seq, &mut effects)?;
         }
         EventKind::LiftSanction => {
-            let payload: LiftSanctionPayload = from_cbor(event.command.payload.as_slice())?;
-            let agent = next
-                .org_graph
-                .agents
-                .get_mut(&payload.agent_id)
-                .ok_or_else(|| GovernorError::UnknownAgent(payload.agent_id.clone()))?;
-            match agent.status {
-                AgentStatus::Suspended { .. } => {
-                    agent.status = AgentStatus::Active;
-                }
-                AgentStatus::Expelled => {
-                    return Err(GovernorError::AgentExpelled(payload.agent_id));
-                }
-                AgentStatus::Active => {
-                    return Err(GovernorError::AgentNotSuspended(payload.agent_id));
-                }
-            }
+            let payload: LiftSanctionPayload = from_cbor(raw_payload)?;
+            lift_suspension(&mut next, payload.agent_id, None)?;
         }
         EventKind::ResetStrikes => {
-            let payload: ResetStrikesPayload = from_cbor(event.command.payload.as_slice())?;
+            let payload: ResetStrikesPayload = from_cbor(raw_payload)?;
             let agent = next
                 .org_graph
                 .agents
@@ -282,87 +278,36 @@ pub fn apply_event_with_resolver(
             agent.strikes = 0;
         }
         EventKind::HumanGraphMutation => {
-            let payload: HumanGraphMutationPayload = from_cbor(event.command.payload.as_slice())?;
-            let max_weight = next.constitution()?.max_weight();
+            let payload: HumanGraphMutationPayload = from_cbor(raw_payload)?;
             next.org_graph
-                .apply_human_mutation(&payload.mutation, max_weight)?;
+                .apply_human_mutation(&payload.mutation, constitution.max_weight())?;
         }
         EventKind::Proposal => {
-            let proposer = match &event.command.author {
-                EventAuthor::Agent(id) => id.clone(),
-                _ => unreachable!("verified above"),
-            };
-            let payload: ProposalPayload = from_cbor(event.command.payload.as_slice())?;
-            apply_proposal(
-                &mut next,
-                proposer,
-                payload,
-                event,
-                ev_hash,
-                resolver,
-                &mut effects,
-            )?;
+            let payload: ProposalPayload = from_cbor(raw_payload)?;
+            apply_proposal(&mut next, &ctx, agent_author(event), payload, &mut effects)?;
         }
         EventKind::Vote => {
-            let voter = match &event.command.author {
-                EventAuthor::Agent(id) => id.clone(),
-                _ => unreachable!("verified above"),
-            };
-            let payload: VotePayload = from_cbor(event.command.payload.as_slice())?;
-            apply_vote(
-                &mut next,
-                voter,
-                payload,
-                event,
-                ev_hash,
-                resolver,
-                &mut effects,
-            )?;
+            let payload: VotePayload = from_cbor(raw_payload)?;
+            apply_vote(&mut next, &ctx, agent_author(event), payload, &mut effects)?;
         }
         EventKind::Escalate => {
-            let agent_id = match &event.command.author {
-                EventAuthor::Agent(id) => id.clone(),
-                _ => unreachable!("verified above"),
-            };
-            let payload: EscalatePayload = from_cbor(event.command.payload.as_slice())?;
-            apply_escalate(&mut next, agent_id, payload, event, ev_hash, &mut effects)?;
+            let payload: EscalatePayload = from_cbor(raw_payload)?;
+            apply_escalate(&mut next, &ctx, agent_author(event), payload, &mut effects)?;
         }
         EventKind::ProposalExpired => {
-            let payload: ProposalExpiredPayload = from_cbor(event.command.payload.as_slice())?;
-            apply_proposal_expired(&mut next, payload, event, ev_hash, resolver, &mut effects)?;
+            let payload: ProposalExpiredPayload = from_cbor(raw_payload)?;
+            apply_proposal_expired(&mut next, &ctx, payload, &mut effects)?;
         }
         EventKind::JurorReplaced => {
-            let payload: JurorReplacedPayload = from_cbor(event.command.payload.as_slice())?;
-            apply_juror_replaced(&mut next, payload, event)?;
+            let payload: JurorReplacedPayload = from_cbor(raw_payload)?;
+            apply_juror_replaced(&mut next, &ctx, payload)?;
         }
         EventKind::SuspensionLifted => {
-            let payload: SuspensionLiftedPayload = from_cbor(event.command.payload.as_slice())?;
-            let agent = next
-                .org_graph
-                .agents
-                .get_mut(&payload.agent_id)
-                .ok_or_else(|| GovernorError::UnknownAgent(payload.agent_id.clone()))?;
-            match agent.status {
-                AgentStatus::Suspended { until } => {
-                    if event.timestamp < until {
-                        return Err(GovernorError::SuspensionNotExpired {
-                            agent: payload.agent_id,
-                            until,
-                            now: event.timestamp,
-                        });
-                    }
-                    agent.status = AgentStatus::Active;
-                }
-                AgentStatus::Expelled => {
-                    return Err(GovernorError::AgentExpelled(payload.agent_id));
-                }
-                AgentStatus::Active => {
-                    return Err(GovernorError::AgentNotSuspended(payload.agent_id));
-                }
-            }
+            let payload: SuspensionLiftedPayload = from_cbor(raw_payload)?;
+            lift_suspension(&mut next, payload.agent_id, Some(event.timestamp))?;
         }
         EventKind::ActionOutcome => {
-            let payload: ActionOutcomePayload = from_cbor(event.command.payload.as_slice())?;
+            let payload: ActionOutcomePayload = from_cbor(raw_payload)?;
             let pending = next
                 .pending_effects
                 .remove(&payload.command_id)
@@ -382,40 +327,14 @@ pub fn apply_event_with_resolver(
             }
         }
         EventKind::Checkpoint => {
-            let body: crate::types::CheckpointBody = from_cbor(event.command.payload.as_slice())?;
-            let expected_cp_id = state.last_checkpoint_id + 1;
-            if body.checkpoint_id != expected_cp_id {
-                return Err(GovernorError::InvalidCheckpoint(format!(
-                    "expected checkpoint_id {expected_cp_id}, got {}",
-                    body.checkpoint_id
-                )));
-            }
-            if body.covers_seq != state.last_seq {
-                return Err(GovernorError::InvalidCheckpoint(format!(
-                    "expected covers_seq {}, got {}",
-                    state.last_seq, body.covers_seq
-                )));
-            }
-            if body.covers_head_hash != state.head_hash.0 {
-                return Err(GovernorError::InvalidCheckpoint(
-                    "covers_head_hash does not match current head_hash".into(),
-                ));
-            }
-            let expected_root = state.state_root_hash()?;
-            if body.state_root_hash != expected_root {
-                return Err(GovernorError::InvalidCheckpoint(
-                    "state_root_hash mismatch".into(),
-                ));
-            }
-            let cp_hash = canonical_hash(&body)?;
-            next.push_checkpoint_hash(cp_hash);
-            next.last_checkpoint_id = body.checkpoint_id;
+            let body: CheckpointBody = from_cbor(raw_payload)?;
+            apply_checkpoint(state, &mut next, body)?;
         }
     }
 
     // 7. Commit chain metadata and author nonce.
     next.last_seq = event.seq;
-    next.head_hash = HashBytes(ev_hash);
+    next.head_hash = HashBytes(ctx.ev_hash);
     next.last_timestamp = event.timestamp;
     next.author_nonces
         .insert(event.command.author.clone(), event.command.author_nonce);
@@ -437,6 +356,126 @@ pub fn verify_event_chain(
         state = next;
     }
     Ok(state)
+}
+
+fn agent_author(event: &Event) -> AgentId {
+    match &event.command.author {
+        EventAuthor::Agent(id) => id.clone(),
+        _ => unreachable!("agent author verified in verify_author_and_signature"),
+    }
+}
+
+fn require_active_agent(state: &State, agent_id: &AgentId) -> Result<(), GovernorError> {
+    let agent = state
+        .org_graph
+        .agents
+        .get(agent_id)
+        .ok_or_else(|| GovernorError::UnknownAgent(agent_id.clone()))?;
+    if !agent.status.is_active() {
+        return Err(GovernorError::AgentNotActive(agent_id.clone()));
+    }
+    Ok(())
+}
+
+fn validate_new_agent_pubkey(
+    state: &State,
+    constitution: &Constitution,
+    pubkey: &PqcPublicKey,
+) -> Result<(), GovernorError> {
+    if !matches!(pubkey, PqcPublicKey::MlDsa65(_)) {
+        return Err(GovernorError::SignatureAlgorithmMismatch);
+    }
+    if state.revoked_pubkeys.contains(pubkey)
+        || state.org_graph.contains_pubkey(pubkey)
+        || pubkey == &constitution.server_pubkey
+    {
+        return Err(GovernorError::DuplicateOrRevokedPublicKey);
+    }
+    Ok(())
+}
+
+fn lift_suspension(
+    state: &mut State,
+    agent_id: AgentId,
+    check_expiry_at: Option<i64>,
+) -> Result<(), GovernorError> {
+    let agent = state
+        .org_graph
+        .agents
+        .get_mut(&agent_id)
+        .ok_or_else(|| GovernorError::UnknownAgent(agent_id.clone()))?;
+    match agent.status {
+        AgentStatus::Suspended { until } => {
+            if let Some(now) = check_expiry_at
+                && now < until
+            {
+                return Err(GovernorError::SuspensionNotExpired {
+                    agent: agent_id,
+                    until,
+                    now,
+                });
+            }
+            agent.status = AgentStatus::Active;
+            Ok(())
+        }
+        AgentStatus::Expelled => Err(GovernorError::AgentExpelled(agent_id)),
+        AgentStatus::Active => Err(GovernorError::AgentNotSuspended(agent_id)),
+    }
+}
+
+fn record_escalation(
+    state: &mut State,
+    constitution: &Constitution,
+    agent_id: &AgentId,
+    now: i64,
+) -> Result<(), GovernorError> {
+    let rate = constitution.escalation_rate_limit();
+    let window = rate.window_secs as i64;
+    let cutoff = now.saturating_sub(window);
+    let history = state
+        .escalation_history
+        .entry(agent_id.clone())
+        .or_default();
+    history.retain(|&ts| ts > cutoff);
+    if history.len() >= rate.max_count as usize {
+        let retry_after = history[0].saturating_add(window);
+        return Err(GovernorError::EscalationRateLimited { retry_after });
+    }
+    history.push(now);
+    Ok(())
+}
+
+fn apply_checkpoint(
+    prev: &State,
+    next: &mut State,
+    body: CheckpointBody,
+) -> Result<(), GovernorError> {
+    let expected_cp_id = prev.last_checkpoint_id + 1;
+    if body.checkpoint_id != expected_cp_id {
+        return Err(GovernorError::InvalidCheckpoint(format!(
+            "expected checkpoint_id {expected_cp_id}, got {}",
+            body.checkpoint_id
+        )));
+    }
+    if body.covers_seq != prev.last_seq {
+        return Err(GovernorError::InvalidCheckpoint(format!(
+            "expected covers_seq {}, got {}",
+            prev.last_seq, body.covers_seq
+        )));
+    }
+    if body.covers_head_hash != prev.head_hash.0 {
+        return Err(GovernorError::InvalidCheckpoint(
+            "covers_head_hash does not match current head_hash".into(),
+        ));
+    }
+    if body.state_root_hash != prev.state_root_hash()? {
+        return Err(GovernorError::InvalidCheckpoint(
+            "state_root_hash mismatch".into(),
+        ));
+    }
+    next.push_checkpoint_hash(canonical_hash(&body)?);
+    next.last_checkpoint_id = body.checkpoint_id;
+    Ok(())
 }
 
 fn apply_genesis(
@@ -492,7 +531,6 @@ fn apply_genesis(
 
     let ev_hash = event_hash(event)?;
     let mut state = State::uninitialized();
-    state.initialized = true;
     state.last_seq = 0;
     state.head_hash = HashBytes(ev_hash);
     state.last_timestamp = event.timestamp;
@@ -511,10 +549,10 @@ fn apply_genesis(
 
 fn verify_author_and_signature(
     state: &State,
+    constitution: &Constitution,
     cmd: &SignedCommand,
     verifier: &dyn PqcVerifier,
 ) -> Result<(), GovernorError> {
-    let constitution = state.constitution()?;
     match (&cmd.author, cmd.kind) {
         (
             EventAuthor::HumanRoot(key_id),
@@ -563,22 +601,14 @@ fn verify_author_and_signature(
 
 fn apply_register_agent(
     state: &mut State,
+    constitution: &Constitution,
     payload: RegisterAgentPayload,
     allowed_groups: Option<&BTreeSet<GroupId>>,
 ) -> Result<(), GovernorError> {
-    let constitution = state.constitution()?.clone();
     if state.org_graph.agents.contains_key(&payload.agent_id) {
         return Err(GovernorError::DuplicateAgent(payload.agent_id));
     }
-    if !matches!(payload.pubkey, PqcPublicKey::MlDsa65(_)) {
-        return Err(GovernorError::SignatureAlgorithmMismatch);
-    }
-    if state.revoked_pubkeys.contains(&payload.pubkey)
-        || state.org_graph.contains_pubkey(&payload.pubkey)
-        || payload.pubkey == constitution.server_pubkey
-    {
-        return Err(GovernorError::DuplicateOrRevokedPublicKey);
-    }
+    validate_new_agent_pubkey(state, constitution, &payload.pubkey)?;
 
     if let Some(allowlist) = allowed_groups {
         for g in &payload.groups {
@@ -599,7 +629,6 @@ fn apply_register_agent(
     next_graph.agents.insert(
         payload.agent_id.clone(),
         AgentNode {
-            id: payload.agent_id.clone(),
             pubkey: payload.pubkey,
             status: AgentStatus::Active,
             strikes: 0,
@@ -609,7 +638,7 @@ fn apply_register_agent(
     if !payload.groups.is_empty() {
         next_graph
             .member_of
-            .insert(payload.agent_id.clone(), payload.groups);
+            .insert(payload.agent_id, payload.groups);
     }
     next_graph.validate(constitution.max_weight())?;
     state.org_graph = next_graph;
@@ -641,20 +670,12 @@ fn apply_expel_agent(
 
 fn apply_rotate_agent_key(
     state: &mut State,
+    constitution: &Constitution,
     payload: RotateAgentKeyPayload,
     seq: u64,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let constitution = state.constitution()?.clone();
-    if !matches!(payload.new_pubkey, PqcPublicKey::MlDsa65(_)) {
-        return Err(GovernorError::SignatureAlgorithmMismatch);
-    }
-    if state.revoked_pubkeys.contains(&payload.new_pubkey)
-        || state.org_graph.contains_pubkey(&payload.new_pubkey)
-        || payload.new_pubkey == constitution.server_pubkey
-    {
-        return Err(GovernorError::DuplicateOrRevokedPublicKey);
-    }
+    validate_new_agent_pubkey(state, constitution, &payload.new_pubkey)?;
     let agent = state
         .org_graph
         .agents
@@ -673,27 +694,17 @@ fn apply_rotate_agent_key(
 
 fn apply_escalate(
     state: &mut State,
+    ctx: &ApplyCtx<'_>,
     agent_id: AgentId,
     payload: EscalatePayload,
-    event: &Event,
-    ev_hash: Hash,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let constitution = state.constitution()?.clone();
-    if !constitution.invariants.always_allow_human_escalation {
+    if !ctx.constitution.invariants.always_allow_human_escalation {
         return Err(GovernorError::EscalationDisabled);
     }
+    require_active_agent(state, &agent_id)?;
 
-    let agent = state
-        .org_graph
-        .agents
-        .get(&agent_id)
-        .ok_or_else(|| GovernorError::UnknownAgent(agent_id.clone()))?;
-    if !agent.status.is_active() {
-        return Err(GovernorError::AgentNotActive(agent_id));
-    }
-
-    let caps = constitution.payload_caps();
+    let caps = ctx.constitution.payload_caps();
     if payload.severity.trim().is_empty() || payload.severity.len() > 64 {
         return Err(GovernorError::InvalidParams(
             "escalation severity must be 1..=64 bytes".into(),
@@ -706,150 +717,181 @@ fn apply_escalate(
         )));
     }
     validate_evidence_refs(&payload.evidence_refs, &caps)?;
+    record_escalation(state, ctx.constitution, &agent_id, ctx.event.timestamp)?;
 
-    // Deterministic rolling-window per-agent rate limit.
-    let rate = constitution.escalation_rate_limit();
-    let window = rate.window_secs as i64;
-    let cutoff = event.timestamp.saturating_sub(window);
-    let history = state
-        .escalation_history
-        .entry(agent_id.clone())
-        .or_default();
-    history.retain(|&ts| ts > cutoff);
-    if history.len() >= rate.max_count as usize {
-        let oldest = history[0];
-        let retry_after = oldest.saturating_add(window);
-        return Err(GovernorError::EscalationRateLimited { retry_after });
-    }
-    history.push(event.timestamp);
-
-    let mut params = TypedParams::new();
-    params.insert("proposer".into(), TypedValue::AgentId(agent_id));
-    params.insert("severity".into(), TypedValue::String(payload.severity));
-    params.insert("summary".into(), TypedValue::String(payload.summary));
-    params.insert(
-        "evidence_refs".into(),
-        TypedValue::EvidenceRefList(payload.evidence_refs),
-    );
+    let params = TypedParams::from([
+        ("proposer".into(), TypedValue::AgentId(agent_id)),
+        ("severity".into(), TypedValue::String(payload.severity)),
+        ("summary".into(), TypedValue::String(payload.summary)),
+        (
+            "evidence_refs".into(),
+            TypedValue::EvidenceRefList(payload.evidence_refs),
+        ),
+    ]);
     let params_hash = compute_params_hash(&params)?;
-    let command_id = derive_command_id(event.seq, ev_hash, 0)?;
-    let cmd = ActionCommand {
-        command_id,
-        proposal_id: None,
-        action_type: ActionType::new("builtin.escalate"),
-        handler_id: "builtin.escalate".into(),
-        params,
-        params_hash,
-        resolving_seq: event.seq,
-        resolving_event_hash: ev_hash,
-    };
-    state.pending_effects.insert(
-        command_id,
-        PendingEffect {
-            command: cmd.clone(),
-            emitted_at: event.timestamp,
+    push_action_command(
+        state,
+        ctx,
+        ActionCommand {
+            command_id: derive_command_id(ctx.event.seq, ctx.ev_hash, 0)?,
+            proposal_id: None,
+            action_type: ActionType::new("builtin.escalate"),
+            handler_id: "builtin.escalate".into(),
+            params,
+            params_hash,
+            resolving_seq: ctx.event.seq,
+            resolving_event_hash: ctx.ev_hash,
         },
+        effects,
     );
-    effects.push(Effect::DispatchAction(cmd));
     Ok(())
+}
+
+fn validate_supersedes(
+    state: &State,
+    ctx: &ApplyCtx<'_>,
+    spec: &ActionSpec,
+    proposer: &AgentId,
+    payload: &ProposalPayload,
+    dedup_key: Option<Hash>,
+    params_hash: Hash,
+) -> Result<u32, GovernorError> {
+    let prev_id = payload
+        .supersedes
+        .as_ref()
+        .expect("called when supersedes is Some");
+    let prev = state.proposals.get(prev_id).ok_or_else(|| {
+        GovernorError::InvalidSupersedes(format!("target proposal `{prev_id}` does not exist"))
+    })?;
+    let (resolved_at, block_driven) = match prev.status {
+        ProposalStatus::Resolved {
+            outcome: ResolvedOutcome::Failed { block_driven, .. },
+            resolved_at,
+            ..
+        } => (resolved_at, block_driven),
+        _ => {
+            return Err(GovernorError::InvalidSupersedes(
+                "target proposal did not fail with a blocking objection".into(),
+            ));
+        }
+    };
+    if !block_driven {
+        return Err(GovernorError::InvalidSupersedes(
+            "supersedes waiver applies only to block/objection-driven failures".into(),
+        ));
+    }
+    if &prev.proposer != proposer {
+        return Err(GovernorError::InvalidSupersedes(
+            "supersedes target has a different proposer".into(),
+        ));
+    }
+    if prev.action_type != payload.action_type {
+        return Err(GovernorError::InvalidSupersedes(
+            "supersedes target has a different action_type".into(),
+        ));
+    }
+    if prev.dedup_key.map(|h| h.0) != dedup_key {
+        return Err(GovernorError::InvalidSupersedes(
+            "supersedes target has a different dedup_key".into(),
+        ));
+    }
+    if prev.superseded_by.is_some() {
+        return Err(GovernorError::InvalidSupersedes(
+            "target proposal has already been superseded".into(),
+        ));
+    }
+    let next_depth = prev
+        .revision_depth
+        .checked_add(1)
+        .ok_or(GovernorError::ArithmeticOverflow)?;
+    let max_revisions = ctx.constitution.resolved_max_revisions(spec);
+    if next_depth > max_revisions {
+        return Err(GovernorError::InvalidSupersedes(format!(
+            "revision depth {next_depth} exceeds max_revisions {max_revisions}"
+        )));
+    }
+    let rev_window = ctx.constitution.resolved_revision_window(spec) as i64;
+    if ctx.event.timestamp.saturating_sub(resolved_at) > rev_window {
+        return Err(GovernorError::InvalidSupersedes(
+            "supersedes revision_window has expired".into(),
+        ));
+    }
+    if params_hash == prev.params_hash.0 {
+        return Err(GovernorError::InvalidSupersedes(
+            "superseding proposal must materially change params_hash".into(),
+        ));
+    }
+    Ok(next_depth)
 }
 
 fn apply_proposal(
     state: &mut State,
+    ctx: &ApplyCtx<'_>,
     proposer: AgentId,
     payload: ProposalPayload,
-    event: &Event,
-    ev_hash: Hash,
-    resolver: &dyn WeightResolver,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let constitution = state.constitution()?.clone();
-
     // 1. Verify proposer is Active.
-    let proposer_node = state
-        .org_graph
-        .agents
-        .get(&proposer)
-        .ok_or_else(|| GovernorError::UnknownAgent(proposer.clone()))?;
-    if !proposer_node.status.is_active() {
-        return Err(GovernorError::AgentNotActive(proposer));
-    }
+    require_active_agent(state, &proposer)?;
 
     // 2. Lookup action spec in closed Action Registry & verify proposer authorization.
-    let spec = constitution
+    let spec = ctx
+        .constitution
         .actions
         .get(&payload.action_type)
-        .ok_or_else(|| GovernorError::UnknownAction(payload.action_type.clone()))?
-        .clone();
+        .ok_or_else(|| GovernorError::UnknownAction(payload.action_type.clone()))?;
 
-    match &spec.proposers {
-        ProposerPolicy::Group(g) => {
-            if !state.org_graph.is_active_member_of(&proposer, g) {
-                return Err(GovernorError::NotAuthorizedProposer {
-                    agent: proposer,
-                    action: payload.action_type,
-                });
-            }
-        }
+    if !state
+        .org_graph
+        .is_active_member_of(&proposer, &spec.proposers)
+    {
+        return Err(GovernorError::NotAuthorizedProposer {
+            agent: proposer,
+            action: payload.action_type,
+        });
     }
 
     // 3. Validate params against schema, payload caps, and action-specific rules.
-    validate_action_params(&constitution, &spec, &payload.params)?;
+    validate_action_params(ctx.constitution, spec, &payload.params)?;
 
-    // Reject sanction proposals targeting unknown or already-Expelled agents at ingest.
-    if matches!(spec.kind, ActionKind::BuiltinSanction)
-        && let Some(TypedValue::AgentId(target)) = payload.params.get("target_agent")
-    {
-        let target_node = state
-            .org_graph
-            .agents
-            .get(target)
-            .ok_or_else(|| GovernorError::UnknownAgent(target.clone()))?;
-        if target_node.status.is_expelled() {
-            return Err(GovernorError::AgentExpelled(target.clone()));
-        }
-    }
-
-    // Reject agent-governed RegisterAgent proposals with duplicate/revoked agent_id or pubkey early.
-    if matches!(spec.kind, ActionKind::BuiltinRegisterAgent { .. }) {
-        if let Some(TypedValue::AgentId(aid)) = payload.params.get("agent_id")
-            && state.org_graph.agents.contains_key(aid)
-        {
-            return Err(GovernorError::DuplicateAgent(aid.clone()));
-        }
-        if let Some(TypedValue::Bytes(pk_bytes)) = payload.params.get("pubkey") {
-            let pk = PqcPublicKey::MlDsa65(pk_bytes.clone());
-            if state.revoked_pubkeys.contains(&pk)
-                || state.org_graph.contains_pubkey(&pk)
-                || pk == constitution.server_pubkey
-            {
-                return Err(GovernorError::DuplicateOrRevokedPublicKey);
+    match &spec.kind {
+        ActionKind::BuiltinSanction => {
+            let parsed = SanctionParams::parse(&payload.params)?;
+            let target_node = state
+                .org_graph
+                .agents
+                .get(&parsed.target_agent)
+                .ok_or_else(|| GovernorError::UnknownAgent(parsed.target_agent.clone()))?;
+            if target_node.status.is_expelled() {
+                return Err(GovernorError::AgentExpelled(parsed.target_agent));
             }
         }
+        ActionKind::BuiltinRegisterAgent { .. } => {
+            let parsed = RegisterAgentParams::parse(&payload.params)?;
+            if state.org_graph.agents.contains_key(&parsed.agent_id) {
+                return Err(GovernorError::DuplicateAgent(parsed.agent_id));
+            }
+            validate_new_agent_pubkey(state, ctx.constitution, &parsed.pubkey)?;
+        }
+        _ => {}
     }
 
     // 4. Verify `sortition_seed` presence strictly matches `spec.policy.contains_sortition()`.
-    let needs_sortition = spec.policy.contains_sortition();
-    let sortition_seed = match (&event.server_meta, needs_sortition) {
-        (
-            Some(ServerEventMeta {
-                sortition_seed: Some(seed),
-            }),
-            true,
-        ) => Some(*seed),
-        (None, false)
-        | (
-            Some(ServerEventMeta {
-                sortition_seed: None,
-            }),
-            false,
-        ) => None,
-        (_, true) => {
+    let sortition_seed = match (
+        ctx.event
+            .server_meta
+            .as_ref()
+            .and_then(|m| m.sortition_seed),
+        spec.policy.contains_sortition(),
+    ) {
+        (Some(seed), true) => Some(seed),
+        (None, false) => None,
+        (None, true) => {
             return Err(GovernorError::InvalidServerMeta(
                 "sortition policy proposal requires server_meta.sortition_seed".into(),
             ));
         }
-        (_, false) => {
+        (Some(_), false) => {
             return Err(GovernorError::InvalidServerMeta(
                 "non-sortition proposal must not carry sortition_seed".into(),
             ));
@@ -857,14 +899,14 @@ fn apply_proposal(
     };
 
     // 5. Enforce active proposal cap.
-    let cap = constitution.resolved_max_active_proposals(&spec);
+    let cap = ctx.constitution.resolved_max_active_proposals(spec);
     if !matches!(spec.policy, Policy::Immediate) && state.active_proposal_count(&proposer) >= cap {
         return Err(GovernorError::ActiveProposalCapExceeded(proposer));
     }
 
     // 6. Compute deterministic params_hash and optional dedup_key.
     let params_hash = compute_params_hash(&payload.params)?;
-    let dedup_key = compute_dedup_key(&payload.action_type, &spec, &payload.params)?;
+    let dedup_key = compute_dedup_key(&payload.action_type, spec, &payload.params)?;
     if let Some(dk) = dedup_key
         && state.active_dedup_keys.contains_key(&HashBytes(dk))
     {
@@ -872,70 +914,16 @@ fn apply_proposal(
     }
 
     // 7. Validate optional `supersedes` revision lineage or enforce post-failure cooldown.
-    let mut revision_depth: u32 = 0;
-    if let Some(ref prev_id) = payload.supersedes {
-        let prev = state.proposals.get(prev_id).ok_or_else(|| {
-            GovernorError::InvalidSupersedes(format!("target proposal `{prev_id}` does not exist"))
-        })?;
-        let (resolved_at, block_driven) = match prev.status {
-            ProposalStatus::Resolved {
-                outcome: ResolvedOutcome::Failed { block_driven, .. },
-                resolved_at,
-                ..
-            } => (resolved_at, block_driven),
-            _ => {
-                return Err(GovernorError::InvalidSupersedes(
-                    "target proposal did not fail with a blocking objection".into(),
-                ));
-            }
-        };
-        if !block_driven {
-            return Err(GovernorError::InvalidSupersedes(
-                "supersedes waiver applies only to block/objection-driven failures".into(),
-            ));
-        }
-        if prev.proposer != proposer {
-            return Err(GovernorError::InvalidSupersedes(
-                "supersedes target has a different proposer".into(),
-            ));
-        }
-        if prev.action_type != payload.action_type {
-            return Err(GovernorError::InvalidSupersedes(
-                "supersedes target has a different action_type".into(),
-            ));
-        }
-        if prev.dedup_key.map(|h| h.0) != dedup_key {
-            return Err(GovernorError::InvalidSupersedes(
-                "supersedes target has a different dedup_key".into(),
-            ));
-        }
-        if prev.superseded_by.is_some() {
-            return Err(GovernorError::InvalidSupersedes(
-                "target proposal has already been superseded".into(),
-            ));
-        }
-        let next_depth = prev
-            .revision_depth
-            .checked_add(1)
-            .ok_or(GovernorError::ArithmeticOverflow)?;
-        let max_revisions = constitution.resolved_max_revisions(&spec);
-        if next_depth > max_revisions {
-            return Err(GovernorError::InvalidSupersedes(format!(
-                "revision depth {next_depth} exceeds max_revisions {max_revisions}"
-            )));
-        }
-        let rev_window = constitution.resolved_revision_window(&spec) as i64;
-        if event.timestamp.saturating_sub(resolved_at) > rev_window {
-            return Err(GovernorError::InvalidSupersedes(
-                "supersedes revision_window has expired".into(),
-            ));
-        }
-        if params_hash == prev.params_hash.0 {
-            return Err(GovernorError::InvalidSupersedes(
-                "superseding proposal must materially change params_hash".into(),
-            ));
-        }
-        revision_depth = next_depth;
+    let revision_depth = if payload.supersedes.is_some() {
+        validate_supersedes(
+            state,
+            ctx,
+            spec,
+            &proposer,
+            &payload,
+            dedup_key,
+            params_hash,
+        )?
     } else {
         let ck = CooldownKey {
             proposer: proposer.clone(),
@@ -943,31 +931,34 @@ fn apply_proposal(
             dedup_key: dedup_key.map(HashBytes),
         };
         if let Some(&until) = state.failure_cooldowns.get(&ck)
-            && event.timestamp < until
+            && ctx.event.timestamp < until
         {
             return Err(GovernorError::CooldownActive { retry_after: until });
         }
-    }
+        0
+    };
 
     // 8. Build proposal ID, excluded voters, and open Stage 0 (fail-closed on insufficient voters).
-    let proposal_id = ProposalId::new(format!("prop-{}", event.seq));
-    let excluded_voters = resolve_excluded_voters(&spec, &proposer, &payload.params);
-    let ttl = constitution.resolved_ttl(&spec, &state.operational_params) as i64;
-    let stage_expires_at = event.timestamp.saturating_add(ttl);
+    let proposal_id = ProposalId::new(format!("prop-{}", ctx.event.seq));
+    let excluded_voters = resolve_excluded_voters(spec, &proposer, &payload.params);
+    let ttl = ctx
+        .constitution
+        .resolved_ttl(spec, &state.operational_params) as i64;
+    let stage_expires_at = ctx.event.timestamp.saturating_add(ttl);
 
     let mut proposal = ProposalState {
         id: proposal_id.clone(),
         proposer,
-        action_type: payload.action_type.clone(),
+        action_type: payload.action_type,
         params: payload.params,
         params_hash: HashBytes(params_hash),
         dedup_key: dedup_key.map(HashBytes),
-        created_seq: event.seq,
-        created_at: event.timestamp,
-        sortition_seed: sortition_seed.map(HashBytes),
+        created_seq: ctx.event.seq,
+        created_at: ctx.event.timestamp,
+        sortition_seed,
         excluded_voters,
         active_stage: 0,
-        stage_opened_at: event.timestamp,
+        stage_opened_at: ctx.event.timestamp,
         stage_expires_at,
         leaves: BTreeMap::new(),
         status: ProposalStatus::Pending,
@@ -976,7 +967,6 @@ fn apply_proposal(
         revision_depth,
     };
 
-    // Mark superseded parent if linked.
     if let Some(ref prev_id) = payload.supersedes
         && let Some(prev) = state.proposals.get_mut(prev_id)
     {
@@ -986,49 +976,31 @@ fn apply_proposal(
     // Handle `Policy::Immediate` (e.g. `escalate_to_human` via `gov_propose`).
     if matches!(spec.policy, Policy::Immediate) {
         if matches!(spec.kind, ActionKind::BuiltinEscalate) {
-            // Also enforce per-agent escalation rate limit when proposed via `Proposal`.
-            let rate = constitution.escalation_rate_limit();
-            let window = rate.window_secs as i64;
-            let cutoff = event.timestamp.saturating_sub(window);
-            let history = state
-                .escalation_history
-                .entry(proposal.proposer.clone())
-                .or_default();
-            history.retain(|&ts| ts > cutoff);
-            if history.len() >= rate.max_count as usize {
-                let retry_after = history[0].saturating_add(window);
-                return Err(GovernorError::EscalationRateLimited { retry_after });
-            }
-            history.push(event.timestamp);
+            record_escalation(
+                state,
+                ctx.constitution,
+                &proposal.proposer,
+                ctx.event.timestamp,
+            )?;
         }
-
         proposal.status = ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Passed,
-            resolved_at: event.timestamp,
-            resolved_seq: event.seq,
+            resolved_at: ctx.event.timestamp,
+            resolved_seq: ctx.event.seq,
         };
-        let passed_proposal = proposal.clone();
+        execute_passed_proposal(state, ctx, spec, &proposal, effects)?;
         state.proposals.insert(proposal_id, proposal);
-        execute_passed_proposal(
-            state,
-            &constitution,
-            &spec,
-            &passed_proposal,
-            event,
-            ev_hash,
-            effects,
-        )?;
         return Ok(());
     }
 
     // Open Stage 0 leaves; fail-closed with `InsufficientEligibleVoters` at proposal creation.
     open_stage_leaves(
         &state.org_graph,
-        &spec,
+        spec,
         &mut proposal,
         0,
-        event.timestamp,
-        resolver,
+        ctx.event.timestamp,
+        ctx.resolver,
     )?;
 
     if let Some(dk) = dedup_key {
@@ -1053,16 +1025,15 @@ fn open_stage_leaves(
         .policy
         .stage_policy(stage_idx)
         .ok_or_else(|| GovernorError::InvalidPolicy(format!("invalid stage {stage_idx}")))?;
-    let indexed = stage_policy.collect_leaves(&prefix);
 
-    for item in indexed {
+    for item in stage_policy.collect_leaves(&prefix) {
         let mut eligible = graph.active_members_of_group(item.leaf.target_group());
         for ex in &proposal.excluded_voters {
             eligible.remove(ex);
         }
 
-        let (weights, seat_assigned_at, ever_seated, is_sortition) = match item.leaf {
-            LeafPolicy::Sortition { k, .. } => {
+        let (weights, sortition) = match &item.leaf.target {
+            VoterTarget::Sortition { k, .. } => {
                 let k_usize = *k as usize;
                 if eligible.len() < k_usize {
                     return Err(GovernorError::InsufficientEligibleVoters(item.id));
@@ -1077,28 +1048,35 @@ fn open_stage_leaves(
                     .0;
                 let ranked = rank_sortition_candidates(&seed, &proposal.id, &item.id, &eligible);
                 let mut w = BTreeMap::new();
-                let mut assigned = BTreeMap::new();
-                let mut seated = BTreeSet::new();
+                let mut seat_assigned_at = BTreeMap::new();
+                let mut ever_seated = BTreeSet::new();
                 for juror in ranked.into_iter().take(k_usize) {
                     w.insert(juror.clone(), Weight::ONE);
-                    assigned.insert(juror.clone(), opened_at);
-                    seated.insert(juror);
+                    seat_assigned_at.insert(juror.clone(), opened_at);
+                    ever_seated.insert(juror);
                 }
-                (w, assigned, seated, true)
+                (
+                    w,
+                    Some(SortitionLeafState {
+                        seat_assigned_at,
+                        ever_seated,
+                    }),
+                )
             }
-            _ => {
+            VoterTarget::Group(group) => {
                 let ctx = WeightContext {
-                    target_group: item.leaf.target_group(),
+                    target_group: group,
                     action_scope: spec.scope.as_deref(),
                 };
-                let w = resolver.resolve_weights(graph, &ctx, &eligible);
-                // Keep only strictly positive weights.
-                let w: BTreeMap<AgentId, Weight> =
-                    w.into_iter().filter(|(_, wt)| *wt > Weight::ZERO).collect();
+                let w: BTreeMap<AgentId, Weight> = resolver
+                    .resolve_weights(graph, &ctx, &eligible)
+                    .into_iter()
+                    .filter(|(_, wt)| *wt > Weight::ZERO)
+                    .collect();
                 if w.is_empty() {
                     return Err(GovernorError::InsufficientEligibleVoters(item.id));
                 }
-                (w, BTreeMap::new(), BTreeSet::new(), false)
+                (w, None)
             }
         };
 
@@ -1113,14 +1091,11 @@ fn open_stage_leaves(
         }
 
         proposal.leaves.insert(
-            item.id.clone(),
+            item.id,
             LeafState {
-                sub_policy_id: item.id,
                 stage_idx,
-                is_sortition,
                 weights,
-                seat_assigned_at,
-                ever_seated,
+                sortition,
                 ballots: BTreeMap::new(),
                 tally: TallyScore::new(eligible_weight),
                 outcome: PolicyOutcome::Pending,
@@ -1133,58 +1108,41 @@ fn open_stage_leaves(
 
 fn apply_vote(
     state: &mut State,
+    ctx: &ApplyCtx<'_>,
     voter: AgentId,
     payload: VotePayload,
-    event: &Event,
-    ev_hash: Hash,
-    resolver: &dyn WeightResolver,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let constitution = state.constitution()?.clone();
-
     // 1. Live Active gate on new votes (§4.3).
-    let voter_node = state
-        .org_graph
-        .agents
-        .get(&voter)
-        .ok_or_else(|| GovernorError::UnknownAgent(voter.clone()))?;
-    if !voter_node.status.is_active() {
-        return Err(GovernorError::AgentNotActive(voter));
-    }
+    require_active_agent(state, &voter)?;
 
     // 2. Lookup proposal and ensure PENDING.
     let proposal = state
         .proposals
-        .get(&payload.proposal_id)
+        .get_mut(&payload.proposal_id)
         .ok_or_else(|| GovernorError::UnknownProposal(payload.proposal_id.clone()))?;
     if !proposal.status.is_pending() {
         return Err(GovernorError::ProposalNotPending(payload.proposal_id));
     }
 
-    let spec = constitution
+    let spec = ctx
+        .constitution
         .actions
         .get(&proposal.action_type)
-        .ok_or_else(|| GovernorError::UnknownAction(proposal.action_type.clone()))?
-        .clone();
+        .ok_or_else(|| GovernorError::UnknownAction(proposal.action_type.clone()))?;
 
     // 3. Resolve target `sub_policy_id` per §4.3:
     //    Omission is allowed iff voter is eligible in EXACTLY 1 active leaf (regardless of already voted).
     let target_sub_policy_id = match payload.sub_policy_id {
         Some(id) => {
-            let leaf_state =
-                proposal
-                    .leaves
-                    .get(&id)
-                    .ok_or_else(|| GovernorError::InvalidSubPolicy {
-                        proposal: payload.proposal_id.clone(),
-                        sub_policy_id: id.clone(),
-                    })?;
-            if leaf_state.stage_idx != proposal.active_stage {
-                return Err(GovernorError::InvalidSubPolicy {
+            let leaf_state = proposal
+                .leaves
+                .get(&id)
+                .filter(|ls| ls.stage_idx == proposal.active_stage)
+                .ok_or_else(|| GovernorError::InvalidSubPolicy {
                     proposal: payload.proposal_id.clone(),
-                    sub_policy_id: id,
-                });
-            }
+                    sub_policy_id: id.clone(),
+                })?;
             if !leaf_state.weights.contains_key(&voter) {
                 return Err(GovernorError::NotEligibleVoter {
                     voter,
@@ -1202,7 +1160,7 @@ fn apply_vote(
                         proposal: payload.proposal_id,
                     });
                 }
-                1 => eligible_leaves[0].clone(),
+                1 => eligible_leaves.into_iter().next().unwrap(),
                 _ => {
                     return Err(GovernorError::AmbiguousSubPolicy {
                         voter,
@@ -1214,20 +1172,13 @@ fn apply_vote(
     };
 
     // 4. Find leaf policy spec and validate ballot choice + reason.
-    let (stage_policy, prefix) = spec
+    let leaf_spec = spec
         .policy
-        .stage_policy(proposal.active_stage)
-        .ok_or_else(|| GovernorError::InvalidPolicy("invalid active stage".into()))?;
-    let leaf_spec = stage_policy
-        .collect_leaves(&prefix)
-        .into_iter()
-        .find(|il| il.id == target_sub_policy_id)
+        .find_stage_leaf(proposal.active_stage, &target_sub_policy_id)
         .ok_or_else(|| GovernorError::InvalidSubPolicy {
             proposal: payload.proposal_id.clone(),
             sub_policy_id: target_sub_policy_id.clone(),
-        })?
-        .leaf
-        .clone();
+        })?;
 
     let allowed = leaf_spec.allowed_choices();
     if !allowed.contains(&payload.choice) {
@@ -1237,39 +1188,21 @@ fn apply_vote(
         });
     }
 
-    let caps = constitution.payload_caps();
-    let validated_reason = match payload.reason {
-        Some(r) => {
-            let trimmed = r.trim();
-            if trimmed.len() > caps.max_reason_bytes {
-                return Err(GovernorError::ReasonTooLong {
-                    len: trimmed.len(),
-                    max: caps.max_reason_bytes,
-                });
-            }
-            if payload.choice.is_blocking() && trimmed.is_empty() {
-                return Err(GovernorError::MissingReason(payload.choice));
-            }
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        }
-        None => {
-            if payload.choice.is_blocking() {
-                return Err(GovernorError::MissingReason(payload.choice));
-            }
-            None
-        }
-    };
+    let max_reason = ctx.constitution.payload_caps().max_reason_bytes;
+    let trimmed = payload.reason.as_deref().map(str::trim).unwrap_or("");
+    if trimmed.len() > max_reason {
+        return Err(GovernorError::ReasonTooLong {
+            len: trimmed.len(),
+            max: max_reason,
+        });
+    }
+    if trimmed.is_empty() && payload.choice.is_blocking() {
+        return Err(GovernorError::MissingReason(payload.choice));
+    }
+    let validated_reason = (!trimmed.is_empty()).then(|| trimmed.to_owned());
 
     // 5. Record ballot (checking duplicate) and update leaf tally.
-    let proposal_mut = state
-        .proposals
-        .get_mut(&payload.proposal_id)
-        .expect("checked above");
-    let leaf_state = proposal_mut
+    let leaf_state = proposal
         .leaves
         .get_mut(&target_sub_policy_id)
         .expect("checked above");
@@ -1280,47 +1213,30 @@ fn apply_vote(
             sub_policy_id: target_sub_policy_id,
         });
     }
-    let weight = *leaf_state
-        .weights
-        .get(&voter)
-        .expect("eligibility checked above");
+    let weight = leaf_state.weights[&voter];
     leaf_state
         .tally
-        .record_ballot(&leaf_spec, payload.choice, weight)?;
+        .record_ballot(leaf_spec, payload.choice, weight)?;
     leaf_state.ballots.insert(
-        voter.clone(),
+        voter,
         BallotRecord {
-            voter,
             choice: payload.choice,
             reason: validated_reason,
-            cast_at: event.timestamp,
+            cast_at: ctx.event.timestamp,
             weight,
         },
     );
 
     // 6. Re-evaluate active stage (with is_expired = false) and advance/resolve if decided.
-    evaluate_and_progress_proposal(
-        state,
-        &constitution,
-        &spec,
-        &payload.proposal_id,
-        false,
-        event,
-        ev_hash,
-        resolver,
-        effects,
-    )
+    evaluate_and_progress_proposal(state, ctx, spec, &payload.proposal_id, false, effects)
 }
 
 fn apply_proposal_expired(
     state: &mut State,
+    ctx: &ApplyCtx<'_>,
     payload: ProposalExpiredPayload,
-    event: &Event,
-    ev_hash: Hash,
-    resolver: &dyn WeightResolver,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let constitution = state.constitution()?.clone();
     let proposal = state
         .proposals
         .get(&payload.proposal_id)
@@ -1328,46 +1244,32 @@ fn apply_proposal_expired(
     if !proposal.status.is_pending() {
         return Err(GovernorError::ProposalNotPending(payload.proposal_id));
     }
-    if event.timestamp < proposal.stage_expires_at {
+    if ctx.event.timestamp < proposal.stage_expires_at {
         return Err(GovernorError::ProposalNotExpired {
             proposal: payload.proposal_id,
             expires_at: proposal.stage_expires_at,
-            now: event.timestamp,
+            now: ctx.event.timestamp,
         });
     }
-    let spec = constitution
+    let spec = ctx
+        .constitution
         .actions
         .get(&proposal.action_type)
-        .ok_or_else(|| GovernorError::UnknownAction(proposal.action_type.clone()))?
-        .clone();
+        .ok_or_else(|| GovernorError::UnknownAction(proposal.action_type.clone()))?;
 
-    evaluate_and_progress_proposal(
-        state,
-        &constitution,
-        &spec,
-        &payload.proposal_id,
-        true,
-        event,
-        ev_hash,
-        resolver,
-        effects,
-    )
+    evaluate_and_progress_proposal(state, ctx, spec, &payload.proposal_id, true, effects)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_and_progress_proposal(
     state: &mut State,
-    constitution: &Constitution,
+    ctx: &ApplyCtx<'_>,
     spec: &ActionSpec,
     proposal_id: &ProposalId,
     is_expired: bool,
-    event: &Event,
-    ev_hash: Hash,
-    resolver: &dyn WeightResolver,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let early_finalize = constitution.resolved_early_finalize(spec);
-    let default_quorum = constitution.default_quorum();
+    let early_finalize = ctx.constitution.resolved_early_finalize(spec);
+    let default_quorum = ctx.constitution.default_quorum();
 
     let (active_stage, stage_outcome) = {
         let proposal = state
@@ -1379,10 +1281,9 @@ fn evaluate_and_progress_proposal(
             .policy
             .stage_policy(stage_idx)
             .ok_or_else(|| GovernorError::InvalidPolicy("invalid stage".into()))?;
-        let indexed = stage_policy.collect_leaves(&prefix);
 
         let mut leaf_outcomes = BTreeMap::new();
-        for item in &indexed {
+        for item in stage_policy.collect_leaves(&prefix) {
             let ls = proposal
                 .leaves
                 .get_mut(&item.id)
@@ -1395,7 +1296,7 @@ fn evaluate_and_progress_proposal(
                 is_expired,
             )?;
             ls.outcome = out;
-            leaf_outcomes.insert(item.id.clone(), out);
+            leaf_outcomes.insert(item.id, out);
         }
 
         let outcome = evaluate_policy_tree(
@@ -1410,97 +1311,80 @@ fn evaluate_and_progress_proposal(
 
     match stage_outcome {
         PolicyOutcome::Pending => Ok(()),
-        PolicyOutcome::Passed => {
-            let total_stages = spec.policy.stage_count();
-            if active_stage + 1 < total_stages {
-                // Advance to next Sequential stage purely inside `apply_event`!
-                let next_stage = active_stage + 1;
-                let ttl = constitution.resolved_ttl(spec, &state.operational_params) as i64;
-                let open_res = {
-                    let proposal = state
-                        .proposals
-                        .get_mut(proposal_id)
-                        .expect("proposal exists");
-                    proposal.active_stage = next_stage;
-                    proposal.stage_opened_at = event.timestamp;
-                    proposal.stage_expires_at = event.timestamp.saturating_add(ttl);
-                    open_stage_leaves(
-                        &state.org_graph,
-                        spec,
-                        proposal,
-                        next_stage,
-                        event.timestamp,
-                        resolver,
-                    )
-                };
-                match open_res {
-                    Ok(()) => Ok(()),
-                    Err(GovernorError::InsufficientEligibleVoters(sub_id)) => {
-                        // §4.3 fail-closed: Stage 2+ pool exhaustion resolves Failed(InsufficientEligibleVoters)
-                        // and emits a human escalation alert.
-                        finalize_failed_proposal(
-                            state,
-                            constitution,
-                            spec,
-                            proposal_id,
-                            FailureReason::InsufficientEligibleVoters,
-                            false,
-                            event,
-                        );
-                        effects.push(Effect::HumanAlert {
-                            code: "stage_insufficient_eligible_voters".into(),
-                            message: format!(
-                                "Sequential proposal `{proposal_id}` stage {} leaf `{sub_id}` has insufficient eligible voters",
-                                next_stage + 1
-                            ),
-                            proposal_id: Some(proposal_id.clone()),
-                            seq: event.seq,
-                        });
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                // Final stage passed: resolve Passed and execute internal + outbox effects.
-                let passed_proposal = {
-                    let proposal = state
-                        .proposals
-                        .get_mut(proposal_id)
-                        .expect("proposal exists");
-                    proposal.status = ProposalStatus::Resolved {
-                        outcome: ResolvedOutcome::Passed,
-                        resolved_at: event.timestamp,
-                        resolved_seq: event.seq,
-                    };
-                    if let Some(dk) = proposal.dedup_key {
-                        state.active_dedup_keys.remove(&dk);
-                    }
-                    proposal.clone()
-                };
-                execute_passed_proposal(
-                    state,
-                    constitution,
+        PolicyOutcome::Passed if active_stage + 1 < spec.policy.stage_count() => {
+            // Advance to next Sequential stage purely inside `apply_event`.
+            let next_stage = active_stage + 1;
+            let ttl = ctx
+                .constitution
+                .resolved_ttl(spec, &state.operational_params) as i64;
+            let open_res = {
+                let proposal = state
+                    .proposals
+                    .get_mut(proposal_id)
+                    .expect("proposal exists");
+                proposal.active_stage = next_stage;
+                proposal.stage_opened_at = ctx.event.timestamp;
+                proposal.stage_expires_at = ctx.event.timestamp.saturating_add(ttl);
+                open_stage_leaves(
+                    &state.org_graph,
                     spec,
-                    &passed_proposal,
-                    event,
-                    ev_hash,
-                    effects,
+                    proposal,
+                    next_stage,
+                    ctx.event.timestamp,
+                    ctx.resolver,
                 )
+            };
+            match open_res {
+                Ok(()) => Ok(()),
+                Err(GovernorError::InsufficientEligibleVoters(sub_id)) => {
+                    // §4.3 fail-closed: Stage 2+ pool exhaustion resolves Failed(InsufficientEligibleVoters)
+                    // and emits a human escalation alert.
+                    finalize_failed_proposal(
+                        state,
+                        ctx,
+                        spec,
+                        proposal_id,
+                        FailureReason::InsufficientEligibleVoters,
+                        false,
+                    );
+                    effects.push(Effect::HumanAlert {
+                        code: "stage_insufficient_eligible_voters".into(),
+                        message: format!(
+                            "Sequential proposal `{proposal_id}` stage {} leaf `{sub_id}` has insufficient eligible voters",
+                            next_stage + 1
+                        ),
+                        proposal_id: Some(proposal_id.clone()),
+                        seq: ctx.event.seq,
+                    });
+                    Ok(())
+                }
+                Err(e) => Err(e),
             }
+        }
+        PolicyOutcome::Passed => {
+            // Final stage passed: resolve Passed and execute internal + outbox effects.
+            let passed_proposal = {
+                let proposal = state
+                    .proposals
+                    .get_mut(proposal_id)
+                    .expect("proposal exists");
+                proposal.status = ProposalStatus::Resolved {
+                    outcome: ResolvedOutcome::Passed,
+                    resolved_at: ctx.event.timestamp,
+                    resolved_seq: ctx.event.seq,
+                };
+                if let Some(dk) = proposal.dedup_key {
+                    state.active_dedup_keys.remove(&dk);
+                }
+                proposal.clone()
+            };
+            execute_passed_proposal(state, ctx, spec, &passed_proposal, effects)
         }
         PolicyOutcome::Failed {
             reason,
             block_driven,
         } => {
-            finalize_failed_proposal(
-                state,
-                constitution,
-                spec,
-                proposal_id,
-                reason,
-                block_driven,
-                event,
-            );
+            finalize_failed_proposal(state, ctx, spec, proposal_id, reason, block_driven);
             Ok(())
         }
     }
@@ -1508,14 +1392,13 @@ fn evaluate_and_progress_proposal(
 
 fn finalize_failed_proposal(
     state: &mut State,
-    constitution: &Constitution,
+    ctx: &ApplyCtx<'_>,
     spec: &ActionSpec,
     proposal_id: &ProposalId,
     reason: FailureReason,
     block_driven: bool,
-    event: &Event,
 ) {
-    let cooldown_secs = constitution.resolved_cooldown(spec) as i64;
+    let cooldown_secs = ctx.constitution.resolved_cooldown(spec) as i64;
     let proposal = state
         .proposals
         .get_mut(proposal_id)
@@ -1525,8 +1408,8 @@ fn finalize_failed_proposal(
             reason,
             block_driven,
         },
-        resolved_at: event.timestamp,
-        resolved_seq: event.seq,
+        resolved_at: ctx.event.timestamp,
+        resolved_seq: ctx.event.seq,
     };
     if let Some(dk) = proposal.dedup_key {
         state.active_dedup_keys.remove(&dk);
@@ -1539,74 +1422,46 @@ fn finalize_failed_proposal(
         };
         state
             .failure_cooldowns
-            .insert(ck, event.timestamp.saturating_add(cooldown_secs));
+            .insert(ck, ctx.event.timestamp.saturating_add(cooldown_secs));
     }
 }
 
 fn execute_passed_proposal(
     state: &mut State,
-    constitution: &Constitution,
+    ctx: &ApplyCtx<'_>,
     spec: &ActionSpec,
     proposal: &ProposalState,
-    event: &Event,
-    ev_hash: Hash,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let mut effect_index: u32 = 0;
-
     match &spec.kind {
         ActionKind::BuiltinSanction => {
-            let target = match proposal.params.get("target_agent") {
-                Some(TypedValue::AgentId(a)) => a.clone(),
-                _ => unreachable!("validated at proposal creation"),
-            };
-            let mode = match proposal.params.get("mode") {
-                Some(TypedValue::Enum(m)) => SanctionMode::from_str_variant(m)?,
-                _ => unreachable!("validated at proposal creation"),
-            };
+            let parsed = SanctionParams::parse(&proposal.params)?;
 
             // If target was already expelled by another proposal in the meantime, do nothing destructive.
-            let should_emit_revoke = if let Some(agent) = state.org_graph.agents.get_mut(&target) {
-                if agent.status.is_expelled() {
-                    None
-                } else {
-                    match mode {
-                        SanctionMode::Admonish => {
-                            agent.strikes = agent.strikes.saturating_add(1);
-                            if let Some(max_s) = constitution.max_strikes() {
-                                if agent.strikes >= max_s {
-                                    agent.status = AgentStatus::Expelled;
-                                    Some(agent.pubkey.clone())
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        SanctionMode::Suspend => {
-                            let duration = match proposal.params.get("duration_secs") {
-                                Some(TypedValue::U64(d)) => *d as i64,
-                                _ => unreachable!("validated at proposal creation"),
-                            };
-                            agent.strikes = agent.strikes.saturating_add(1);
-                            if let Some(max_s) = constitution.max_strikes() {
-                                if agent.strikes >= max_s {
-                                    agent.status = AgentStatus::Expelled;
-                                    Some(agent.pubkey.clone())
-                                } else {
-                                    let new_until = event.timestamp.saturating_add(duration);
-                                    let prev_until = match agent.status {
-                                        AgentStatus::Suspended { until } => until,
-                                        _ => i64::MIN,
-                                    };
-                                    agent.status = AgentStatus::Suspended {
-                                        until: prev_until.max(new_until),
-                                    };
-                                    None
-                                }
-                            } else {
-                                let new_until = event.timestamp.saturating_add(duration);
+            let revoked_pk = state
+                .org_graph
+                .agents
+                .get_mut(&parsed.target_agent)
+                .filter(|agent| !agent.status.is_expelled())
+                .and_then(|agent| match parsed.mode {
+                    SanctionMode::Expel => {
+                        agent.status = AgentStatus::Expelled;
+                        Some(agent.pubkey.clone())
+                    }
+                    SanctionMode::Admonish | SanctionMode::Suspend => {
+                        agent.strikes = agent.strikes.saturating_add(1);
+                        if ctx
+                            .constitution
+                            .max_strikes()
+                            .is_some_and(|max_s| agent.strikes >= max_s)
+                        {
+                            agent.status = AgentStatus::Expelled;
+                            Some(agent.pubkey.clone())
+                        } else {
+                            if let (SanctionMode::Suspend, Some(d)) =
+                                (parsed.mode, parsed.duration_secs)
+                            {
+                                let new_until = ctx.event.timestamp.saturating_add(d as i64);
                                 let prev_until = match agent.status {
                                     AgentStatus::Suspended { until } => until,
                                     _ => i64::MIN,
@@ -1614,90 +1469,65 @@ fn execute_passed_proposal(
                                 agent.status = AgentStatus::Suspended {
                                     until: prev_until.max(new_until),
                                 };
-                                None
                             }
-                        }
-                        SanctionMode::Expel => {
-                            agent.status = AgentStatus::Expelled;
-                            Some(agent.pubkey.clone())
+                            None
                         }
                     }
-                }
-            } else {
-                None
-            };
+                });
 
-            if let Some(revoked_pk) = should_emit_revoke {
-                state.revoked_pubkeys.insert(revoked_pk.clone());
+            if let Some(pk) = revoked_pk {
+                state.revoked_pubkeys.insert(pk.clone());
                 effects.push(Effect::RevokeAgent {
-                    agent_id: target,
-                    pubkey: revoked_pk,
-                    seq: event.seq,
+                    agent_id: parsed.target_agent,
+                    pubkey: pk,
+                    seq: ctx.event.seq,
                 });
             }
 
             // Also emit an ActionCommand outbox entry for external enforcement hooks (e.g., killing sandbox/token).
-            emit_action_command(
-                state,
-                proposal,
-                "builtin.sanction",
-                event,
-                ev_hash,
-                &mut effect_index,
-                effects,
-            )?;
+            emit_proposal_action(state, ctx, proposal, "builtin.sanction", effects)?;
         }
         ActionKind::BuiltinUpdateParam { .. } => {
-            let caps = constitution.payload_caps();
-            let field_name = match proposal.params.get("param") {
-                Some(TypedValue::Enum(s)) => s.as_str(),
-                _ => unreachable!("validated at proposal creation"),
-            };
-            let field = OperationalParamField::from_str_variant(field_name)?;
-            match field {
-                OperationalParamField::DefaultProposalTtlSecs => {
-                    if let Some(TypedValue::U64(v)) = proposal.params.get("u64_value") {
-                        state.operational_params.default_proposal_ttl_secs = *v;
+            let caps = ctx.constitution.payload_caps();
+            match UpdateParamRequest::parse(&proposal.params, &caps)? {
+                UpdateParamRequest::DefaultProposalTtlSecs(v) => {
+                    state.operational_params.default_proposal_ttl_secs = v;
+                }
+                UpdateParamRequest::List { field, op } => {
+                    let list = match field {
+                        OperationalParamField::BannedKeywords => {
+                            &mut state.operational_params.banned_keywords
+                        }
+                        OperationalParamField::OperationalRules => {
+                            &mut state.operational_params.operational_rules
+                        }
+                        OperationalParamField::DefaultProposalTtlSecs => unreachable!(),
+                    };
+                    match op {
+                        ListParamOp::Add(item) => {
+                            if !list.contains(&item) && list.len() < caps.max_list_items {
+                                list.push(item);
+                            }
+                        }
+                        ListParamOp::Remove(item) => list.retain(|x| x != &item),
+                        ListParamOp::Clear => list.clear(),
                     }
-                }
-                OperationalParamField::BannedKeywords => {
-                    apply_list_param_update(
-                        &mut state.operational_params.banned_keywords,
-                        &proposal.params,
-                        caps.max_list_items,
-                    );
-                }
-                OperationalParamField::OperationalRules => {
-                    apply_list_param_update(
-                        &mut state.operational_params.operational_rules,
-                        &proposal.params,
-                        caps.max_list_items,
-                    );
                 }
             }
         }
         ActionKind::BuiltinRegisterAgent { allowed_groups } => {
-            let agent_id = match proposal.params.get("agent_id") {
-                Some(TypedValue::AgentId(a)) => a.clone(),
-                _ => unreachable!("validated at proposal creation"),
-            };
-            let pubkey_bytes = match proposal.params.get("pubkey") {
-                Some(TypedValue::Bytes(b)) => b.clone(),
-                _ => unreachable!("validated at proposal creation"),
-            };
-            let groups: BTreeSet<GroupId> = match proposal.params.get("groups") {
-                Some(TypedValue::StringList(gs)) => gs.iter().cloned().map(GroupId::new).collect(),
-                _ => BTreeSet::new(),
-            };
+            let parsed = RegisterAgentParams::parse(&proposal.params)?;
             let reg = RegisterAgentPayload {
-                agent_id,
-                pubkey: PqcPublicKey::MlDsa65(pubkey_bytes),
-                groups,
+                agent_id: parsed.agent_id,
+                pubkey: parsed.pubkey,
+                groups: parsed.groups,
                 metadata: BTreeMap::new(),
             };
             // If concurrent mutations made registration invalid (e.g., duplicate key or new isolation),
             // emit a human alert rather than failing the already-decided vote replay.
-            if let Err(err) = apply_register_agent(state, reg, Some(allowed_groups)) {
+            if let Err(err) =
+                apply_register_agent(state, ctx.constitution, reg, Some(allowed_groups))
+            {
                 effects.push(Effect::HumanAlert {
                     code: "register_agent_conflict".into(),
                     message: format!(
@@ -1705,101 +1535,67 @@ fn execute_passed_proposal(
                         proposal.id
                     ),
                     proposal_id: Some(proposal.id.clone()),
-                    seq: event.seq,
+                    seq: ctx.event.seq,
                 });
             }
         }
         ActionKind::BuiltinEscalate => {
-            emit_action_command(
-                state,
-                proposal,
-                "builtin.escalate",
-                event,
-                ev_hash,
-                &mut effect_index,
-                effects,
-            )?;
+            emit_proposal_action(state, ctx, proposal, "builtin.escalate", effects)?;
         }
         ActionKind::ExternalHandler { handler_id } => {
-            emit_action_command(
-                state,
-                proposal,
-                handler_id,
-                event,
-                ev_hash,
-                &mut effect_index,
-                effects,
-            )?;
+            emit_proposal_action(state, ctx, proposal, handler_id, effects)?;
         }
     }
 
     Ok(())
 }
 
-fn apply_list_param_update(list: &mut Vec<String>, params: &TypedParams, max_items: usize) {
-    let op = match params.get("op") {
-        Some(TypedValue::Enum(s)) => s.as_str(),
-        _ => return,
-    };
-    match op {
-        "add" => {
-            if let Some(TypedValue::String(item)) = params.get("item")
-                && !list.contains(item)
-                && list.len() < max_items
-            {
-                list.push(item.clone());
-            }
-        }
-        "remove" => {
-            if let Some(TypedValue::String(item)) = params.get("item") {
-                list.retain(|x| x != item);
-            }
-        }
-        "clear" => list.clear(),
-        _ => {}
-    }
-}
-
-fn emit_action_command(
+fn emit_proposal_action(
     state: &mut State,
+    ctx: &ApplyCtx<'_>,
     proposal: &ProposalState,
     handler_id: &str,
-    event: &Event,
-    ev_hash: Hash,
-    effect_index: &mut u32,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let command_id = derive_command_id(event.seq, ev_hash, *effect_index)?;
-    *effect_index = effect_index
-        .checked_add(1)
-        .ok_or(GovernorError::ArithmeticOverflow)?;
-    let cmd = ActionCommand {
-        command_id,
-        proposal_id: Some(proposal.id.clone()),
-        action_type: proposal.action_type.clone(),
-        handler_id: handler_id.to_owned(),
-        params: proposal.params.clone(),
-        params_hash: proposal.params_hash.0,
-        resolving_seq: event.seq,
-        resolving_event_hash: ev_hash,
-    };
+    push_action_command(
+        state,
+        ctx,
+        ActionCommand {
+            command_id: derive_command_id(ctx.event.seq, ctx.ev_hash, 0)?,
+            proposal_id: Some(proposal.id.clone()),
+            action_type: proposal.action_type.clone(),
+            handler_id: handler_id.to_owned(),
+            params: proposal.params.clone(),
+            params_hash: proposal.params_hash.0,
+            resolving_seq: ctx.event.seq,
+            resolving_event_hash: ctx.ev_hash,
+        },
+        effects,
+    );
+    Ok(())
+}
+
+fn push_action_command(
+    state: &mut State,
+    ctx: &ApplyCtx<'_>,
+    cmd: ActionCommand,
+    effects: &mut Vec<Effect>,
+) {
     state.pending_effects.insert(
-        command_id,
+        cmd.command_id,
         PendingEffect {
             command: cmd.clone(),
-            emitted_at: event.timestamp,
+            emitted_at: ctx.event.timestamp,
         },
     );
     effects.push(Effect::DispatchAction(cmd));
-    Ok(())
 }
 
 fn apply_juror_replaced(
     state: &mut State,
+    ctx: &ApplyCtx<'_>,
     payload: JurorReplacedPayload,
-    event: &Event,
 ) -> Result<(), GovernorError> {
-    let constitution = state.constitution()?.clone();
     let proposal = state
         .proposals
         .get(&payload.proposal_id)
@@ -1808,7 +1604,8 @@ fn apply_juror_replaced(
         return Err(GovernorError::ProposalNotPending(payload.proposal_id));
     }
 
-    let spec = constitution
+    let spec = ctx
+        .constitution
         .actions
         .get(&proposal.action_type)
         .ok_or_else(|| GovernorError::UnknownAction(proposal.action_type.clone()))?;
@@ -1824,11 +1621,11 @@ fn apply_juror_replaced(
             "target leaf is not in the currently active stage".into(),
         ));
     }
-    if !leaf_state.is_sortition {
-        return Err(GovernorError::InvalidJurorReplacement(
+    let sortition = leaf_state.sortition.as_ref().ok_or_else(|| {
+        GovernorError::InvalidJurorReplacement(
             "JurorReplaced is only valid for sortition leaves".into(),
-        ));
-    }
+        )
+    })?;
     if !leaf_state.weights.contains_key(&payload.old_juror) {
         return Err(GovernorError::InvalidJurorReplacement(format!(
             "`{}` is not currently seated in `{}`",
@@ -1845,15 +1642,9 @@ fn apply_juror_replaced(
     // Verify replacement trigger condition.
     match payload.reason {
         JurorReplacementReason::SilentTimeout => {
-            let assigned_at = leaf_state
-                .seat_assigned_at
-                .get(&payload.old_juror)
-                .copied()
-                .ok_or_else(|| {
-                    GovernorError::InvalidJurorReplacement("missing seat_assigned_at".into())
-                })?;
-            let t_replace = constitution.resolved_t_replace(spec) as i64;
-            if event.timestamp.saturating_sub(assigned_at) < t_replace {
+            let assigned_at = sortition.seat_assigned_at[&payload.old_juror];
+            let t_replace = ctx.constitution.resolved_t_replace(spec) as i64;
+            if ctx.event.timestamp.saturating_sub(assigned_at) < t_replace {
                 return Err(GovernorError::InvalidJurorReplacement(format!(
                     "silent timeout T_replace ({t_replace}s) not yet elapsed for `{}`",
                     payload.old_juror
@@ -1876,19 +1667,13 @@ fn apply_juror_replaced(
     }
 
     // Deterministically compute exact #1 reserve candidate from the existing `sortition_seed`.
-    let (stage_policy, prefix) = spec
+    let leaf_spec = spec
         .policy
-        .stage_policy(proposal.active_stage)
-        .ok_or_else(|| GovernorError::InvalidPolicy("invalid active stage".into()))?;
-    let leaf_spec = stage_policy
-        .collect_leaves(&prefix)
-        .into_iter()
-        .find(|il| il.id == payload.sub_policy_id)
+        .find_stage_leaf(proposal.active_stage, &payload.sub_policy_id)
         .ok_or_else(|| GovernorError::InvalidSubPolicy {
             proposal: payload.proposal_id.clone(),
             sub_policy_id: payload.sub_policy_id.clone(),
-        })?
-        .leaf;
+        })?;
 
     let mut reserve = state
         .org_graph
@@ -1896,7 +1681,7 @@ fn apply_juror_replaced(
     for ex in &proposal.excluded_voters {
         reserve.remove(ex);
     }
-    for seated in &leaf_state.ever_seated {
+    for seated in &sortition.ever_seated {
         reserve.remove(seated);
     }
 
@@ -1918,23 +1703,23 @@ fn apply_juror_replaced(
     }
 
     // Perform 1-for-1 uncast seat swap preserving Weight::ONE and `eligible_weight`.
-    let prop_mut = state
+    let leaf_mut = state
         .proposals
         .get_mut(&payload.proposal_id)
-        .expect("checked above");
-    let leaf_mut = prop_mut
+        .expect("checked above")
         .leaves
         .get_mut(&payload.sub_policy_id)
         .expect("checked above");
     leaf_mut.weights.remove(&payload.old_juror);
-    leaf_mut.seat_assigned_at.remove(&payload.old_juror);
     leaf_mut
         .weights
         .insert(payload.new_juror.clone(), Weight::ONE);
-    leaf_mut
+    let sort_mut = leaf_mut.sortition.as_mut().expect("checked above");
+    sort_mut.seat_assigned_at.remove(&payload.old_juror);
+    sort_mut
         .seat_assigned_at
-        .insert(payload.new_juror.clone(), event.timestamp);
-    leaf_mut.ever_seated.insert(payload.new_juror);
+        .insert(payload.new_juror.clone(), ctx.event.timestamp);
+    sort_mut.ever_seated.insert(payload.new_juror);
 
     Ok(())
 }

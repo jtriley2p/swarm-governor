@@ -45,51 +45,16 @@ impl Weight {
     /// Strictly parses a non-negative integer or decimal string (up to 6 fractional digits)
     /// into a fixed-point `Weight` without using any floating-point arithmetic.
     pub fn parse_decimal(s: &str) -> Result<Self, GovernorError> {
-        let s = s.trim();
-        if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
-            return Err(GovernorError::InvalidWeight(s.to_owned()));
-        }
-
-        let (int_part, frac_part) = match s.split_once('.') {
-            Some((i, f)) => {
-                if i.is_empty() || f.is_empty() || f.contains('.') {
-                    return Err(GovernorError::InvalidWeight(s.to_owned()));
-                }
-                (i, f)
-            }
-            None => (s, ""),
-        };
-
-        if frac_part.len() > 6
-            || !int_part.bytes().all(|b| b.is_ascii_digit())
-            || !frac_part.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(GovernorError::InvalidWeight(s.to_owned()));
-        }
-
-        let whole: u64 = int_part
-            .parse()
-            .map_err(|_| GovernorError::InvalidWeight(s.to_owned()))?;
+        let (whole, frac, frac_len) = parse_unsigned_decimal(s, 6)
+            .ok_or_else(|| GovernorError::InvalidWeight(s.trim().to_owned()))?;
         let whole_scaled = whole
             .checked_mul(Self::SCALE)
-            .ok_or_else(|| GovernorError::InvalidWeight(s.to_owned()))?;
-
-        let frac_scaled: u64 = if frac_part.is_empty() {
-            0
-        } else {
-            let mut v: u64 = frac_part
-                .parse()
-                .map_err(|_| GovernorError::InvalidWeight(s.to_owned()))?;
-            for _ in 0..(6 - frac_part.len()) {
-                v *= 10;
-            }
-            v
-        };
-
+            .ok_or_else(|| GovernorError::InvalidWeight(s.trim().to_owned()))?;
+        let frac_scaled = frac * 10u64.pow((6 - frac_len) as u32);
         whole_scaled
             .checked_add(frac_scaled)
             .map(Weight)
-            .ok_or_else(|| GovernorError::InvalidWeight(s.to_owned()))
+            .ok_or_else(|| GovernorError::InvalidWeight(s.trim().to_owned()))
     }
 }
 
@@ -100,11 +65,8 @@ impl fmt::Display for Weight {
         if frac == 0 {
             write!(f, "{whole}")
         } else {
-            let mut buf = format!("{frac:06}");
-            while buf.ends_with('0') {
-                buf.pop();
-            }
-            write!(f, "{whole}.{buf}")
+            let s = format!("{frac:06}");
+            write!(f, "{whole}.{}", s.trim_end_matches('0'))
         }
     }
 }
@@ -191,96 +153,53 @@ impl Ratio {
         (self.num as u128) * 2 >= (self.den as u128)
     }
 
-    /// Returns `true` if `self > 1/2` (exact cross-multiplication).
-    #[inline]
-    pub const fn is_strictly_above_half(self) -> bool {
-        (self.num as u128) * 2 > (self.den as u128)
-    }
-
     /// Parses either a fraction string (`"3/5"`, `"2/3"`, `"5/7"`) or an exact decimal (`"0.6"`, `"1"`, `"0.75"`)
     /// into a GCD-normalized `Ratio` in `[0, 1]` without floating-point arithmetic.
     pub fn parse(s: &str) -> Result<Self, GovernorError> {
         let s = s.trim();
-        if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
-            return Err(GovernorError::InvalidRatio(s.to_owned()));
-        }
+        let err = || GovernorError::InvalidRatio(s.to_owned());
 
         if let Some((n_str, d_str)) = s.split_once('/') {
-            let n_str = n_str.trim();
-            let d_str = d_str.trim();
+            let (n_str, d_str) = (n_str.trim(), d_str.trim());
             if n_str.is_empty()
                 || d_str.is_empty()
                 || !n_str.bytes().all(|b| b.is_ascii_digit())
                 || !d_str.bytes().all(|b| b.is_ascii_digit())
             {
-                return Err(GovernorError::InvalidRatio(s.to_owned()));
+                return Err(err());
             }
-            let num: u64 = n_str
-                .parse()
-                .map_err(|_| GovernorError::InvalidRatio(s.to_owned()))?;
-            let den: u64 = d_str
-                .parse()
-                .map_err(|_| GovernorError::InvalidRatio(s.to_owned()))?;
+            let num: u64 = n_str.parse().map_err(|_| err())?;
+            let den: u64 = d_str.parse().map_err(|_| err())?;
             return Self::new(num, den);
         }
 
-        let (int_part, frac_part) = match s.split_once('.') {
-            Some((i, f)) => {
-                if i.is_empty() || f.is_empty() || f.contains('.') {
-                    return Err(GovernorError::InvalidRatio(s.to_owned()));
-                }
-                (i, f)
-            }
-            None => (s, ""),
-        };
-
-        if frac_part.len() > 18
-            || !int_part.bytes().all(|b| b.is_ascii_digit())
-            || !frac_part.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(GovernorError::InvalidRatio(s.to_owned()));
-        }
-
-        let den = 10u64
-            .checked_pow(frac_part.len() as u32)
-            .ok_or_else(|| GovernorError::InvalidRatio(s.to_owned()))?;
-        let whole: u64 = int_part
-            .parse()
-            .map_err(|_| GovernorError::InvalidRatio(s.to_owned()))?;
-        let frac: u64 = if frac_part.is_empty() {
-            0
-        } else {
-            frac_part
-                .parse()
-                .map_err(|_| GovernorError::InvalidRatio(s.to_owned()))?
-        };
+        let (whole, frac, frac_len) = parse_unsigned_decimal(s, 18).ok_or_else(err)?;
+        let den = 10u64.checked_pow(frac_len as u32).ok_or_else(err)?;
         let num = whole
             .checked_mul(den)
             .and_then(|v| v.checked_add(frac))
-            .ok_or_else(|| GovernorError::InvalidRatio(s.to_owned()))?;
+            .ok_or_else(err)?;
         Self::new(num, den)
+    }
+
+    fn cmp_ratio(self, lhs: u128, rhs: u128) -> Result<core::cmp::Ordering, GovernorError> {
+        let left = lhs
+            .checked_mul(self.den as u128)
+            .ok_or(GovernorError::ArithmeticOverflow)?;
+        let right = (self.num as u128)
+            .checked_mul(rhs)
+            .ok_or(GovernorError::ArithmeticOverflow)?;
+        Ok(left.cmp(&right))
     }
 
     /// Checked cross-multiplied comparison: returns `lhs / rhs >= self` (i.e. `lhs * den >= num * rhs`).
     pub fn met_inclusive(self, lhs: u128, rhs: u128) -> Result<bool, GovernorError> {
-        let left = lhs
-            .checked_mul(self.den as u128)
-            .ok_or(GovernorError::ArithmeticOverflow)?;
-        let right = (self.num as u128)
-            .checked_mul(rhs)
-            .ok_or(GovernorError::ArithmeticOverflow)?;
-        Ok(left >= right)
+        Ok(self.cmp_ratio(lhs, rhs)?.is_ge())
     }
 
     /// Checked cross-multiplied comparison: returns `lhs / rhs > self` (i.e. `lhs * den > num * rhs`).
     pub fn met_strict(self, lhs: u128, rhs: u128) -> Result<bool, GovernorError> {
-        let left = lhs
-            .checked_mul(self.den as u128)
-            .ok_or(GovernorError::ArithmeticOverflow)?;
-        let right = (self.num as u128)
-            .checked_mul(rhs)
-            .ok_or(GovernorError::ArithmeticOverflow)?;
-        Ok(left > right)
+        Ok(self.cmp_ratio(lhs, rhs)?.is_gt())
     }
 
     /// Enshrined threshold check for relative majority/supermajority:
@@ -354,4 +273,29 @@ pub const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
         b = t;
     }
     a
+}
+
+fn parse_unsigned_decimal(s: &str, max_frac_digits: usize) -> Option<(u64, u64, usize)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) if !i.is_empty() && !f.is_empty() => (i, f),
+        Some(_) => return None,
+        None => (s, ""),
+    };
+    if frac_part.len() > max_frac_digits
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole = int_part.parse().ok()?;
+    let frac = if frac_part.is_empty() {
+        0
+    } else {
+        frac_part.parse().ok()?
+    };
+    Some((whole, frac, frac_part.len()))
 }

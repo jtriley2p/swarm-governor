@@ -26,9 +26,9 @@ pub use canonical::{
     blake3_hash, canonical_hash, from_canonical_cbor, from_cbor, to_canonical_cbor,
 };
 pub use constitution::{
-    ActionKind, ActionSpec, Constitution, ConstitutionDefaults, ConstitutionInvariants,
-    EscalationRateLimit, OperationalParamField, OperationalParams, PayloadCaps, ProposerPolicy,
-    VoterExclusion,
+    ActionKind, ActionOverrides, ActionSpec, Constitution, ConstitutionDefaults,
+    ConstitutionInvariants, EscalationRateLimit, OperationalParamField, OperationalParams,
+    PayloadCaps, VoterExclusion,
 };
 pub use crypto::{PqcVerifier, RealPqcVerifier, command_signing_bytes, verify_signed_command};
 pub use engine::{
@@ -43,17 +43,17 @@ pub use graph::{
 };
 pub use math::{Ratio, Weight, gcd_u64};
 pub use state::{
-    BallotRecord, CooldownKey, GovernanceMode, HashBytes, LeafState, ProposalState, ProposalStatus,
-    RECENT_CHECKPOINTS_CAPACITY, ResolvedOutcome, State,
+    BallotRecord, CooldownKey, GovernanceMode, LeafState, ProposalState, ProposalStatus,
+    RECENT_CHECKPOINTS_CAPACITY, ResolvedOutcome, SortitionLeafState, State,
 };
 pub use types::{
     ActionCommand, ActionOutcomeStatus, ActionType, AgentId, BallotChoice, BallotVisibility,
     CanonicalBytes, CheckpointBody, CommandId, DigestAlg, Effect, Event, EventAuthor, EventKind,
-    EvidenceRef, GroupId, Hash, JurorReplacementReason, KeyId, ParamFieldSpec, ParamType,
-    ParamsSchema, PendingEffect, PqcPublicKey, PqcSignature, ProposalId, SanctionMode,
+    EvidenceRef, GroupId, Hash, HashBytes, JurorReplacementReason, KeyId, ParamFieldSpec,
+    ParamType, ParamsSchema, PendingEffect, PqcPublicKey, PqcSignature, ProposalId, SanctionMode,
     ServerEventMeta, SignedCommand, SubPolicyId, TypedParams, TypedValue, ZERO_HASH,
 };
 pub use voting::{
     FailureReason, IndexedLeaf, LeafPolicy, MAX_POLICY_COMPOUND_DEPTH, Policy, PolicyOutcome,
-    SortitionRule, TallyScore, evaluate_leaf, evaluate_policy_tree,
+    TallyScore, VoterTarget, VotingRule, evaluate_leaf, evaluate_policy_tree,
 };

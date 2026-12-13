@@ -72,11 +72,10 @@ impl Default for PayloadCaps {
     }
 }
 
-/// Optional Tier-2 constitution-wide overrides over core defaults.
+/// Shared Tier-2 (constitution-wide) and Tier-3 (per-action) optional policy overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConstitutionDefaults {
+pub struct ActionOverrides {
     pub ttl: Option<u64>,
-    pub quorum: Option<Ratio>,
     pub ballot_visibility_after_close: Option<BallotVisibility>,
     pub early_finalize: Option<bool>,
     pub cooldown: Option<u64>,
@@ -84,6 +83,14 @@ pub struct ConstitutionDefaults {
     pub revision_window: Option<u64>,
     pub t_replace: Option<u64>,
     pub max_active_proposals_per_agent: Option<u32>,
+}
+
+/// Optional Tier-2 constitution-wide overrides over core defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstitutionDefaults {
+    #[serde(flatten)]
+    pub overrides: ActionOverrides,
+    pub quorum: Option<Ratio>,
     /// Global-only cap on `AuthorityOver` weights (`0 < weight <= max_weight`).
     pub max_weight: Option<Weight>,
     /// Global-only auto-expulsion strike limit (`Some(None)` explicitly disables auto-expulsion).
@@ -147,13 +154,6 @@ impl OperationalParamField {
     }
 }
 
-/// Proposer eligibility rule for an action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProposerPolicy {
-    Group(GroupId),
-}
-
 /// Constitution-driven voter exclusion selector.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -189,20 +189,15 @@ pub struct ActionSpec {
     pub kind: ActionKind,
     /// Static constitutional scope matched by `AuthorityOver.scope` (never proposer-supplied).
     pub scope: Option<String>,
-    pub proposers: ProposerPolicy,
+    /// Group permitted to propose this action (may be `all_active`).
+    pub proposers: GroupId,
     pub policy: Policy,
     pub exclude_voters: Vec<VoterExclusion>,
     pub dedup_fields: Vec<String>,
     pub params_schema: ParamsSchema,
-    // Tier-3 per-action optional overrides:
-    pub ttl: Option<u64>,
-    pub ballot_visibility_after_close: Option<BallotVisibility>,
-    pub early_finalize: Option<bool>,
-    pub cooldown: Option<u64>,
-    pub max_revisions: Option<u32>,
-    pub revision_window: Option<u64>,
-    pub t_replace: Option<u64>,
-    pub max_active_proposals_per_agent: Option<u32>,
+    /// Tier-3 per-action optional overrides.
+    #[serde(flatten)]
+    pub overrides: ActionOverrides,
 }
 
 /// Immutable Deployment Constitution recorded inside Genesis Event #0.
@@ -257,58 +252,62 @@ impl Constitution {
 
     pub fn resolved_ttl(&self, action: &ActionSpec, op_params: &OperationalParams) -> u64 {
         action
+            .overrides
             .ttl
-            .or(self.defaults.ttl)
+            .or(self.defaults.overrides.ttl)
             .unwrap_or(op_params.default_proposal_ttl_secs)
     }
 
     pub fn resolved_visibility(&self, action: &ActionSpec) -> BallotVisibility {
-        action
-            .ballot_visibility_after_close
-            .or(self.defaults.ballot_visibility_after_close)
-            .unwrap_or(CORE_DEFAULT_VISIBILITY)
+        self.resolve_override(
+            action,
+            |o| o.ballot_visibility_after_close,
+            CORE_DEFAULT_VISIBILITY,
+        )
     }
 
     pub fn resolved_early_finalize(&self, action: &ActionSpec) -> bool {
-        action
-            .early_finalize
-            .or(self.defaults.early_finalize)
-            .unwrap_or(CORE_DEFAULT_EARLY_FINALIZE)
+        self.resolve_override(action, |o| o.early_finalize, CORE_DEFAULT_EARLY_FINALIZE)
     }
 
     pub fn resolved_cooldown(&self, action: &ActionSpec) -> u64 {
-        action
-            .cooldown
-            .or(self.defaults.cooldown)
-            .unwrap_or(CORE_DEFAULT_COOLDOWN_SECS)
+        self.resolve_override(action, |o| o.cooldown, CORE_DEFAULT_COOLDOWN_SECS)
     }
 
     pub fn resolved_max_revisions(&self, action: &ActionSpec) -> u32 {
-        action
-            .max_revisions
-            .or(self.defaults.max_revisions)
-            .unwrap_or(CORE_DEFAULT_MAX_REVISIONS)
+        self.resolve_override(action, |o| o.max_revisions, CORE_DEFAULT_MAX_REVISIONS)
     }
 
     pub fn resolved_revision_window(&self, action: &ActionSpec) -> u64 {
-        action
-            .revision_window
-            .or(self.defaults.revision_window)
-            .unwrap_or(CORE_DEFAULT_REVISION_WINDOW_SECS)
+        self.resolve_override(
+            action,
+            |o| o.revision_window,
+            CORE_DEFAULT_REVISION_WINDOW_SECS,
+        )
     }
 
     pub fn resolved_t_replace(&self, action: &ActionSpec) -> u64 {
-        action
-            .t_replace
-            .or(self.defaults.t_replace)
-            .unwrap_or(CORE_DEFAULT_T_REPLACE_SECS)
+        self.resolve_override(action, |o| o.t_replace, CORE_DEFAULT_T_REPLACE_SECS)
     }
 
     pub fn resolved_max_active_proposals(&self, action: &ActionSpec) -> u32 {
-        action
-            .max_active_proposals_per_agent
-            .or(self.defaults.max_active_proposals_per_agent)
-            .unwrap_or(CORE_DEFAULT_MAX_ACTIVE_PROPOSALS)
+        self.resolve_override(
+            action,
+            |o| o.max_active_proposals_per_agent,
+            CORE_DEFAULT_MAX_ACTIVE_PROPOSALS,
+        )
+    }
+
+    #[inline]
+    fn resolve_override<T>(
+        &self,
+        action: &ActionSpec,
+        pick: impl Fn(&ActionOverrides) -> Option<T>,
+        default: T,
+    ) -> T {
+        pick(&action.overrides)
+            .or_else(|| pick(&self.defaults.overrides))
+            .unwrap_or(default)
     }
 
     /// Validate all Genesis #0 constitutional invariants.
@@ -431,12 +430,13 @@ impl Constitution {
         spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
         // Proposer group must exist or be `all_active`.
-        match &spec.proposers {
-            ProposerPolicy::Group(g) => {
-                if !OrgGraph::is_all_active(g) && !self.swarm_graph_genesis.groups.contains_key(g) {
-                    return Err(GovernorError::UnknownGroup(g.clone()));
-                }
-            }
+        if !OrgGraph::is_all_active(&spec.proposers)
+            && !self
+                .swarm_graph_genesis
+                .groups
+                .contains_key(&spec.proposers)
+        {
+            return Err(GovernorError::UnknownGroup(spec.proposers.clone()));
         }
 
         // Policy tree validation (depth <= 2, valid ratios, valid groups/JuryPools).
@@ -499,12 +499,7 @@ impl Constitution {
             }
             ActionKind::BuiltinRegisterAgent { allowed_groups } => {
                 for g in allowed_groups {
-                    if OrgGraph::is_all_active(g) {
-                        return Err(GovernorError::ReservedGroupName(g.clone()));
-                    }
-                    if !self.swarm_graph_genesis.groups.contains_key(g) {
-                        return Err(GovernorError::UnknownGroup(g.clone()));
-                    }
+                    self.swarm_graph_genesis.ensure_concrete_group(g)?;
                     if self.swarm_graph_genesis.is_or_under_jury_pool(g) {
                         return Err(GovernorError::ImmutableGraphGuardrail(format!(
                             "builtin.register_agent `{action_type}` allowed_groups cannot contain JuryPool group `{g}`"
@@ -539,13 +534,175 @@ impl Constitution {
             ActionKind::BuiltinEscalate => {}
         }
 
-        if let Some(0) = spec.ttl {
+        if let Some(0) = spec.overrides.ttl {
             return Err(GovernorError::InvalidConstitution(format!(
                 "action `{action_type}` ttl must be > 0"
             )));
         }
 
         Ok(())
+    }
+}
+
+fn param_enum<'a>(params: &'a TypedParams, key: &str, msg: &str) -> Result<&'a str, GovernorError> {
+    match params.get(key) {
+        Some(TypedValue::Enum(s)) => Ok(s.as_str()),
+        _ => Err(GovernorError::InvalidParams(msg.into())),
+    }
+}
+
+/// Parsed typed parameters for `ActionKind::BuiltinSanction`.
+pub(crate) struct SanctionParams {
+    pub target_agent: AgentId,
+    pub mode: SanctionMode,
+    pub duration_secs: Option<u64>,
+}
+
+impl SanctionParams {
+    pub(crate) fn parse(params: &TypedParams) -> Result<Self, GovernorError> {
+        let target_agent = match params.get("target_agent") {
+            Some(TypedValue::AgentId(a)) => a.clone(),
+            _ => {
+                return Err(GovernorError::InvalidParams(
+                    "sanction requires AgentId `target_agent`".into(),
+                ));
+            }
+        };
+        let mode = SanctionMode::from_str_variant(param_enum(
+            params,
+            "mode",
+            "sanction requires enum `mode`",
+        )?)?;
+        let duration_secs = match params.get("duration_secs") {
+            None => None,
+            Some(TypedValue::U64(d)) => Some(*d),
+            Some(_) => {
+                return Err(GovernorError::InvalidParams(
+                    "`duration_secs` must be U64".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            target_agent,
+            mode,
+            duration_secs,
+        })
+    }
+}
+
+/// Parsed list operation for `ActionKind::BuiltinUpdateParam`.
+pub(crate) enum ListParamOp {
+    Add(String),
+    Remove(String),
+    Clear,
+}
+
+/// Parsed typed parameters for `ActionKind::BuiltinUpdateParam`.
+pub(crate) enum UpdateParamRequest {
+    DefaultProposalTtlSecs(u64),
+    List {
+        field: OperationalParamField,
+        op: ListParamOp,
+    },
+}
+
+impl UpdateParamRequest {
+    pub(crate) fn field(&self) -> OperationalParamField {
+        match self {
+            Self::DefaultProposalTtlSecs(_) => OperationalParamField::DefaultProposalTtlSecs,
+            Self::List { field, .. } => *field,
+        }
+    }
+
+    pub(crate) fn parse(params: &TypedParams, caps: &PayloadCaps) -> Result<Self, GovernorError> {
+        let field = OperationalParamField::from_str_variant(param_enum(
+            params,
+            "param",
+            "builtin.update_param requires enum `param`",
+        )?)?;
+        match field {
+            OperationalParamField::DefaultProposalTtlSecs => match params.get("u64_value") {
+                Some(TypedValue::U64(v)) => Ok(Self::DefaultProposalTtlSecs(*v)),
+                _ => Err(GovernorError::InvalidParams(
+                    "updating `default_proposal_ttl_secs` requires `u64_value`".into(),
+                )),
+            },
+            OperationalParamField::BannedKeywords | OperationalParamField::OperationalRules => {
+                let op_str = param_enum(
+                    params,
+                    "op",
+                    "updating list param requires enum `op` (add|remove|clear)",
+                )?;
+                let op = match op_str {
+                    "add" | "remove" => match params.get("item") {
+                        Some(TypedValue::String(s))
+                            if !s.trim().is_empty() && s.len() <= caps.max_list_item_bytes =>
+                        {
+                            if op_str == "add" {
+                                ListParamOp::Add(s.clone())
+                            } else {
+                                ListParamOp::Remove(s.clone())
+                            }
+                        }
+                        Some(TypedValue::String(_)) => {
+                            return Err(GovernorError::InvalidParams(
+                                "list `item` must be non-empty and within max_list_item_bytes"
+                                    .into(),
+                            ));
+                        }
+                        _ => {
+                            return Err(GovernorError::InvalidParams(
+                                "list `add`/`remove` requires string `item`".into(),
+                            ));
+                        }
+                    },
+                    "clear" => ListParamOp::Clear,
+                    other => {
+                        return Err(GovernorError::InvalidParams(format!(
+                            "invalid list op `{other}`"
+                        )));
+                    }
+                };
+                Ok(Self::List { field, op })
+            }
+        }
+    }
+}
+
+/// Parsed typed parameters for `ActionKind::BuiltinRegisterAgent`.
+pub(crate) struct RegisterAgentParams {
+    pub agent_id: AgentId,
+    pub pubkey: PqcPublicKey,
+    pub groups: BTreeSet<GroupId>,
+}
+
+impl RegisterAgentParams {
+    pub(crate) fn parse(params: &TypedParams) -> Result<Self, GovernorError> {
+        let agent_id = match params.get("agent_id") {
+            Some(TypedValue::AgentId(aid)) if !aid.as_str().trim().is_empty() => aid.clone(),
+            _ => {
+                return Err(GovernorError::InvalidParams(
+                    "builtin.register_agent requires non-empty `agent_id`".into(),
+                ));
+            }
+        };
+        let pubkey_bytes = match params.get("pubkey") {
+            Some(TypedValue::Bytes(b)) if !b.is_empty() => b.clone(),
+            _ => {
+                return Err(GovernorError::InvalidParams(
+                    "builtin.register_agent requires non-empty `pubkey` bytes".into(),
+                ));
+            }
+        };
+        let groups = match params.get("groups") {
+            Some(TypedValue::StringList(gs)) => gs.iter().cloned().map(GroupId::new).collect(),
+            _ => BTreeSet::new(),
+        };
+        Ok(Self {
+            agent_id,
+            pubkey: PqcPublicKey::MlDsa65(pubkey_bytes),
+            groups,
+        })
     }
 }
 
@@ -570,48 +727,31 @@ pub fn validate_action_params(
     // Validate every declared field.
     for (name, field_spec) in &spec.params_schema {
         match params.get(name) {
-            None => {
-                if field_spec.required {
-                    return Err(GovernorError::InvalidParams(format!(
-                        "missing required parameter `{name}`"
-                    )));
-                }
+            None if field_spec.required => {
+                return Err(GovernorError::InvalidParams(format!(
+                    "missing required parameter `{name}`"
+                )));
             }
+            None => {}
             Some(val) => validate_typed_value(name, val, &field_spec.ty, &caps)?,
         }
     }
 
-    // Kind-specific structural validation.
+    // Kind-specific structural validation via shared typed parsers.
     match &spec.kind {
         ActionKind::BuiltinSanction => {
-            let mode_str = match params.get("mode") {
-                Some(TypedValue::Enum(s)) => s.as_str(),
-                _ => {
-                    return Err(GovernorError::InvalidParams(
-                        "sanction requires enum `mode`".into(),
-                    ));
-                }
-            };
-            let mode = SanctionMode::from_str_variant(mode_str)?;
-            let duration = match params.get("duration_secs") {
-                None => None,
-                Some(TypedValue::U64(d)) => Some(*d),
-                Some(_) => {
-                    return Err(GovernorError::InvalidParams(
-                        "`duration_secs` must be U64".into(),
-                    ));
-                }
-            };
-            match mode {
+            let parsed = SanctionParams::parse(params)?;
+            match parsed.mode {
                 SanctionMode::Admonish | SanctionMode::Expel => {
-                    if duration.is_some() {
+                    if parsed.duration_secs.is_some() {
                         return Err(GovernorError::InvalidParams(format!(
-                            "`duration_secs` must be omitted for sanction mode `{mode_str}`"
+                            "`duration_secs` must be omitted for sanction mode `{:?}`",
+                            parsed.mode
                         )));
                     }
                 }
                 SanctionMode::Suspend => {
-                    let d = duration.ok_or_else(|| {
+                    let d = parsed.duration_secs.ok_or_else(|| {
                         GovernorError::InvalidParams(
                             "`duration_secs` is required for sanction mode `suspend`".into(),
                         )
@@ -629,103 +769,35 @@ pub fn validate_action_params(
             allowed_params,
             default_proposal_ttl_bounds,
         } => {
-            let field_name = match params.get("param") {
-                Some(TypedValue::Enum(s)) => s.as_str(),
-                _ => {
-                    return Err(GovernorError::InvalidParams(
-                        "builtin.update_param requires enum `param`".into(),
-                    ));
-                }
-            };
-            let field = OperationalParamField::from_str_variant(field_name)?;
-            if !allowed_params.contains(&field) {
+            let req = UpdateParamRequest::parse(params, &caps)?;
+            if !allowed_params.contains(&req.field()) {
                 return Err(GovernorError::InvalidParams(format!(
-                    "operational param `{field_name}` is not in action allowed_params"
+                    "operational param `{:?}` is not in action allowed_params",
+                    req.field()
                 )));
             }
-            match field {
-                OperationalParamField::DefaultProposalTtlSecs => {
-                    let val = match params.get("u64_value") {
-                        Some(TypedValue::U64(v)) => *v,
-                        _ => {
-                            return Err(GovernorError::InvalidParams(
-                                "updating `default_proposal_ttl_secs` requires `u64_value`".into(),
-                            ));
-                        }
-                    };
-                    if val == 0 {
-                        return Err(GovernorError::InvalidParams(
-                            "default_proposal_ttl_secs must be > 0".into(),
-                        ));
-                    }
-                    if let Some((min, max)) = default_proposal_ttl_bounds
-                        && (val < *min || val > *max)
-                    {
-                        return Err(GovernorError::InvalidParams(format!(
-                            "default_proposal_ttl_secs {val} outside bounds [{min}, {max}]"
-                        )));
-                    }
+            if let UpdateParamRequest::DefaultProposalTtlSecs(val) = req {
+                if val == 0 {
+                    return Err(GovernorError::InvalidParams(
+                        "default_proposal_ttl_secs must be > 0".into(),
+                    ));
                 }
-                OperationalParamField::BannedKeywords | OperationalParamField::OperationalRules => {
-                    let op = match params.get("op") {
-                        Some(TypedValue::Enum(s)) => s.as_str(),
-                        _ => {
-                            return Err(GovernorError::InvalidParams(
-                                "updating list param requires enum `op` (add|remove|clear)".into(),
-                            ));
-                        }
-                    };
-                    match op {
-                        "add" | "remove" => match params.get("item") {
-                            Some(TypedValue::String(s)) => {
-                                if s.trim().is_empty() || s.len() > caps.max_list_item_bytes {
-                                    return Err(GovernorError::InvalidParams(
-                                        "list `item` must be non-empty and within max_list_item_bytes"
-                                            .into(),
-                                    ));
-                                }
-                            }
-                            _ => {
-                                return Err(GovernorError::InvalidParams(
-                                    "list `add`/`remove` requires string `item`".into(),
-                                ));
-                            }
-                        },
-                        "clear" => {}
-                        other => {
-                            return Err(GovernorError::InvalidParams(format!(
-                                "invalid list op `{other}`"
-                            )));
-                        }
-                    }
+                if let Some((min, max)) = default_proposal_ttl_bounds
+                    && (val < *min || val > *max)
+                {
+                    return Err(GovernorError::InvalidParams(format!(
+                        "default_proposal_ttl_secs {val} outside bounds [{min}, {max}]"
+                    )));
                 }
             }
         }
         ActionKind::BuiltinRegisterAgent { allowed_groups } => {
-            match params.get("agent_id") {
-                Some(TypedValue::AgentId(aid)) if !aid.as_str().trim().is_empty() => {}
-                _ => {
-                    return Err(GovernorError::InvalidParams(
-                        "builtin.register_agent requires non-empty `agent_id`".into(),
-                    ));
-                }
-            }
-            match params.get("pubkey") {
-                Some(TypedValue::Bytes(b)) if !b.is_empty() => {}
-                _ => {
-                    return Err(GovernorError::InvalidParams(
-                        "builtin.register_agent requires non-empty `pubkey` bytes".into(),
-                    ));
-                }
-            }
-            if let Some(TypedValue::StringList(groups)) = params.get("groups") {
-                for g in groups {
-                    let gid = GroupId::new(g.clone());
-                    if !allowed_groups.contains(&gid) {
-                        return Err(GovernorError::ImmutableGraphGuardrail(format!(
-                            "group `{gid}` is not in action allowed_groups"
-                        )));
-                    }
+            let parsed = RegisterAgentParams::parse(params)?;
+            for gid in &parsed.groups {
+                if !allowed_groups.contains(gid) {
+                    return Err(GovernorError::ImmutableGraphGuardrail(format!(
+                        "group `{gid}` is not in action allowed_groups"
+                    )));
                 }
             }
         }

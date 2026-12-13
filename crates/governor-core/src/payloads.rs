@@ -17,14 +17,22 @@ pub struct GenesisPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmergencyPausePayload {
+pub struct ReasonPayload {
     pub reason: Option<String>,
 }
 
+pub type EmergencyPausePayload = ReasonPayload;
+pub type EmergencyResumePayload = ReasonPayload;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmergencyResumePayload {
+pub struct AgentReasonPayload {
+    pub agent_id: AgentId,
     pub reason: Option<String>,
 }
+
+pub type ExpelPayload = AgentReasonPayload;
+pub type LiftSanctionPayload = AgentReasonPayload;
+pub type ResetStrikesPayload = AgentReasonPayload;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterAgentPayload {
@@ -35,27 +43,9 @@ pub struct RegisterAgentPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExpelPayload {
-    pub agent_id: AgentId,
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RotateAgentKeyPayload {
     pub agent_id: AgentId,
     pub new_pubkey: PqcPublicKey,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiftSanctionPayload {
-    pub agent_id: AgentId,
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResetStrikesPayload {
-    pub agent_id: AgentId,
-    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

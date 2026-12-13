@@ -34,10 +34,9 @@ impl AgentStatus {
     }
 }
 
-/// Operational agent node in `OrgGraph`.
+/// Operational agent node in `OrgGraph` (keyed by `AgentId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentNode {
-    pub id: AgentId,
     pub pubkey: PqcPublicKey,
     pub status: AgentStatus,
     pub strikes: u32,
@@ -54,10 +53,9 @@ pub enum GroupKind {
     Council,
 }
 
-/// Organizational group node in `OrgGraph`.
+/// Organizational group node in `OrgGraph` (keyed by `GroupId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupNode {
-    pub id: GroupId,
     pub kind: GroupKind,
     pub metadata: BTreeMap<String, String>,
 }
@@ -83,7 +81,10 @@ pub struct AuthorityEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HumanGraphMutation {
-    AddGroup(GroupNode),
+    AddGroup {
+        id: GroupId,
+        group: GroupNode,
+    },
     AddMemberOf {
         agent_id: AgentId,
         group_id: GroupId,
@@ -149,6 +150,17 @@ impl OrgGraph {
         group_id.as_str() == ALL_ACTIVE_GROUP
     }
 
+    /// Ensure `group_id` is a concrete existing group node (not `all_active` and present in `self.groups`).
+    pub fn ensure_concrete_group(&self, group_id: &GroupId) -> Result<(), GovernorError> {
+        if Self::is_all_active(group_id) {
+            return Err(GovernorError::ReservedGroupName(group_id.clone()));
+        }
+        if !self.groups.contains_key(group_id) {
+            return Err(GovernorError::UnknownGroup(group_id.clone()));
+        }
+        Ok(())
+    }
+
     /// Validate all hard structural invariants on `OrgGraph`:
     /// 1. Reserved `all_active` never appears as a node or edge endpoint.
     /// 2. All edge endpoints refer to existing nodes; agent pubkeys are ML-DSA-65 and unique.
@@ -158,27 +170,15 @@ impl OrgGraph {
     /// 5. All `AuthorityOver` weights satisfy `0 < weight <= max_weight`.
     pub fn validate(&self, max_weight: Weight) -> Result<(), GovernorError> {
         // 1. Validate group nodes.
-        for (gid, node) in &self.groups {
+        for gid in self.groups.keys() {
             if Self::is_all_active(gid) {
                 return Err(GovernorError::ReservedGroupName(gid.clone()));
             }
-            if gid != &node.id {
-                return Err(GovernorError::InvalidConstitution(format!(
-                    "group map key `{gid}` mismatches node id `{}`",
-                    node.id
-                )));
-            }
         }
 
-        // 2. Validate agent nodes and public key uniqueness / algorithm.
+        // 2. Validate agent pubkey algorithm and uniqueness.
         let mut seen_pks = BTreeSet::new();
-        for (aid, node) in &self.agents {
-            if aid != &node.id {
-                return Err(GovernorError::InvalidConstitution(format!(
-                    "agent map key `{aid}` mismatches node id `{}`",
-                    node.id
-                )));
-            }
+        for node in self.agents.values() {
             if !matches!(node.pubkey, PqcPublicKey::MlDsa65(_)) {
                 return Err(GovernorError::SignatureAlgorithmMismatch);
             }
@@ -193,33 +193,15 @@ impl OrgGraph {
                 return Err(GovernorError::UnknownAgent(aid.clone()));
             }
             for gid in groups {
-                if Self::is_all_active(gid) {
-                    return Err(GovernorError::ReservedGroupName(gid.clone()));
-                }
-                if !self.groups.contains_key(gid) {
-                    return Err(GovernorError::UnknownGroup(gid.clone()));
-                }
+                self.ensure_concrete_group(gid)?;
             }
         }
 
-        // 4. Validate `SubGroupOf` endpoints and DAG acyclicity (Kahn's algorithm / DFS 3-color).
+        // 4. Validate `SubGroupOf` endpoints and DAG acyclicity (DFS 3-color).
         for (child, parents) in &self.sub_group_of {
-            if Self::is_all_active(child) {
-                return Err(GovernorError::ReservedGroupName(child.clone()));
-            }
-            if !self.groups.contains_key(child) {
-                return Err(GovernorError::UnknownGroup(child.clone()));
-            }
+            self.ensure_concrete_group(child)?;
             for parent in parents {
-                if Self::is_all_active(parent) {
-                    return Err(GovernorError::ReservedGroupName(parent.clone()));
-                }
-                if !self.groups.contains_key(parent) {
-                    return Err(GovernorError::UnknownGroup(parent.clone()));
-                }
-                if child == parent {
-                    return Err(GovernorError::SubGroupCycle(child.clone()));
-                }
+                self.ensure_concrete_group(parent)?;
             }
         }
         self.check_subgroup_dag()?;
@@ -232,21 +214,9 @@ impl OrgGraph {
                         return Err(GovernorError::UnknownAgent(aid.clone()));
                     }
                 }
-                AuthoritySource::Group(gid) => {
-                    if Self::is_all_active(gid) {
-                        return Err(GovernorError::ReservedGroupName(gid.clone()));
-                    }
-                    if !self.groups.contains_key(gid) {
-                        return Err(GovernorError::UnknownGroup(gid.clone()));
-                    }
-                }
+                AuthoritySource::Group(gid) => self.ensure_concrete_group(gid)?,
             }
-            if Self::is_all_active(&edge.target) {
-                return Err(GovernorError::ReservedGroupName(edge.target.clone()));
-            }
-            if !self.groups.contains_key(&edge.target) {
-                return Err(GovernorError::UnknownGroup(edge.target.clone()));
-            }
+            self.ensure_concrete_group(&edge.target)?;
             if edge.weight == Weight::ZERO || edge.weight > max_weight {
                 return Err(GovernorError::WeightOutOfBounds(edge.weight.raw()));
             }
@@ -254,18 +224,8 @@ impl OrgGraph {
 
         // 6. Validate `IsolatedFrom` endpoints, no self-loops, canonical ordering, and transitive disjointness.
         for (ga, gb) in &self.isolated_from {
-            if Self::is_all_active(ga) {
-                return Err(GovernorError::ReservedGroupName(ga.clone()));
-            }
-            if Self::is_all_active(gb) {
-                return Err(GovernorError::ReservedGroupName(gb.clone()));
-            }
-            if !self.groups.contains_key(ga) {
-                return Err(GovernorError::UnknownGroup(ga.clone()));
-            }
-            if !self.groups.contains_key(gb) {
-                return Err(GovernorError::UnknownGroup(gb.clone()));
-            }
+            self.ensure_concrete_group(ga)?;
+            self.ensure_concrete_group(gb)?;
             if ga == gb {
                 return Err(GovernorError::IsolationViolation(format!(
                     "IsolatedFrom self-loop on `{ga}`"
@@ -278,7 +238,6 @@ impl OrgGraph {
             }
         }
 
-        // Check every agent's transitive group membership against every `IsolatedFrom` pair.
         for aid in self.agents.keys() {
             let eff = self.effective_groups_of_agent(aid);
             for (ga, gb) in &self.isolated_from {
@@ -323,15 +282,14 @@ impl OrgGraph {
         Ok(())
     }
 
-    /// Return `group` and all of its transitive `SubGroupOf` ancestors.
-    pub fn group_ancestors(&self, group: &GroupId) -> BTreeSet<GroupId> {
+    fn collect_ancestors(&self, seeds: impl IntoIterator<Item = GroupId>) -> BTreeSet<GroupId> {
         let mut visited = BTreeSet::new();
-        if Self::is_all_active(group) || !self.groups.contains_key(group) {
-            return visited;
-        }
         let mut queue = VecDeque::new();
-        visited.insert(group.clone());
-        queue.push_back(group.clone());
+        for g in seeds {
+            if visited.insert(g.clone()) {
+                queue.push_back(g);
+            }
+        }
         while let Some(curr) = queue.pop_front() {
             if let Some(parents) = self.sub_group_of.get(&curr) {
                 for p in parents {
@@ -344,77 +302,53 @@ impl OrgGraph {
         visited
     }
 
+    /// Return `group` and all of its transitive `SubGroupOf` ancestors.
+    pub fn group_ancestors(&self, group: &GroupId) -> BTreeSet<GroupId> {
+        if Self::is_all_active(group) || !self.groups.contains_key(group) {
+            return BTreeSet::new();
+        }
+        self.collect_ancestors([group.clone()])
+    }
+
     /// Return all groups an agent belongs to directly (`MemberOf`) or transitively (`SubGroupOf`).
     pub fn effective_groups_of_agent(&self, agent_id: &AgentId) -> BTreeSet<GroupId> {
-        let mut result = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        if let Some(direct) = self.member_of.get(agent_id) {
-            for g in direct {
-                if result.insert(g.clone()) {
-                    queue.push_back(g.clone());
-                }
-            }
-        }
-        while let Some(curr) = queue.pop_front() {
-            if let Some(parents) = self.sub_group_of.get(&curr) {
-                for p in parents {
-                    if result.insert(p.clone()) {
-                        queue.push_back(p.clone());
-                    }
-                }
-            }
-        }
-        result
+        self.collect_ancestors(self.member_of.get(agent_id).into_iter().flatten().cloned())
     }
 
     /// Returns `true` if `group` is a `JuryPool` or has a `JuryPool` ancestor via `SubGroupOf`.
     pub fn is_or_under_jury_pool(&self, group: &GroupId) -> bool {
-        for anc in self.group_ancestors(group) {
-            if let Some(node) = self.groups.get(&anc)
-                && node.kind == GroupKind::JuryPool
-            {
-                return true;
-            }
-        }
-        false
+        self.group_ancestors(group).iter().any(|anc| {
+            self.groups
+                .get(anc)
+                .is_some_and(|n| n.kind == GroupKind::JuryPool)
+        })
     }
 
     /// Returns `true` if `agent_id` is currently `Active` and a member of `group_id`
     /// (including `all_active`, direct `MemberOf`, or transitive `SubGroupOf`).
     pub fn is_active_member_of(&self, agent_id: &AgentId, group_id: &GroupId) -> bool {
-        let Some(agent) = self.agents.get(agent_id) else {
-            return false;
-        };
-        if !agent.status.is_active() {
-            return false;
-        }
-        if Self::is_all_active(group_id) {
-            return true;
-        }
-        self.effective_groups_of_agent(agent_id).contains(group_id)
+        self.agents
+            .get(agent_id)
+            .is_some_and(|a| a.status.is_active())
+            && (Self::is_all_active(group_id)
+                || self.effective_groups_of_agent(agent_id).contains(group_id))
     }
 
     /// Return all `Active` agents belonging to `group_id` (directly, transitively via `SubGroupOf`,
     /// or via the built-in virtual group `all_active`).
     pub fn active_members_of_group(&self, group_id: &GroupId) -> BTreeSet<AgentId> {
-        if Self::is_all_active(group_id) {
-            return self
-                .agents
-                .values()
-                .filter(|a| a.status.is_active())
-                .map(|a| a.id.clone())
-                .collect();
-        }
+        let all = Self::is_all_active(group_id);
         self.agents
-            .values()
-            .filter(|a| {
-                a.status.is_active() && self.effective_groups_of_agent(&a.id).contains(group_id)
+            .iter()
+            .filter(|(id, a)| {
+                a.status.is_active()
+                    && (all || self.effective_groups_of_agent(id).contains(group_id))
             })
-            .map(|a| a.id.clone())
+            .map(|(id, _)| id.clone())
             .collect()
     }
 
-    /// Returns `true` if any agent's current or revoked public key matches `pubkey`.
+    /// Returns `true` if any agent's current public key matches `pubkey`.
     pub fn contains_pubkey(&self, pubkey: &PqcPublicKey) -> bool {
         self.agents.values().any(|a| &a.pubkey == pubkey)
     }
@@ -427,25 +361,16 @@ impl OrgGraph {
     ) -> Result<(), GovernorError> {
         let mut next = self.clone();
         match mutation {
-            HumanGraphMutation::AddGroup(group) => {
-                if Self::is_all_active(&group.id) {
-                    return Err(GovernorError::ReservedGroupName(group.id.clone()));
+            HumanGraphMutation::AddGroup { id, group } => {
+                if Self::is_all_active(id) {
+                    return Err(GovernorError::ReservedGroupName(id.clone()));
                 }
-                if next.groups.contains_key(&group.id) {
-                    return Err(GovernorError::DuplicateGroup(group.id.clone()));
+                if next.groups.contains_key(id) {
+                    return Err(GovernorError::DuplicateGroup(id.clone()));
                 }
-                next.groups.insert(group.id.clone(), group.clone());
+                next.groups.insert(id.clone(), group.clone());
             }
             HumanGraphMutation::AddMemberOf { agent_id, group_id } => {
-                if !next.agents.contains_key(agent_id) {
-                    return Err(GovernorError::UnknownAgent(agent_id.clone()));
-                }
-                if Self::is_all_active(group_id) {
-                    return Err(GovernorError::ReservedGroupName(group_id.clone()));
-                }
-                if !next.groups.contains_key(group_id) {
-                    return Err(GovernorError::UnknownGroup(group_id.clone()));
-                }
                 next.member_of
                     .entry(agent_id.clone())
                     .or_default()
@@ -463,18 +388,6 @@ impl OrgGraph {
                 }
             }
             HumanGraphMutation::AddSubGroupOf { child, parent } => {
-                if Self::is_all_active(child) {
-                    return Err(GovernorError::ReservedGroupName(child.clone()));
-                }
-                if Self::is_all_active(parent) {
-                    return Err(GovernorError::ReservedGroupName(parent.clone()));
-                }
-                if !next.groups.contains_key(child) {
-                    return Err(GovernorError::UnknownGroup(child.clone()));
-                }
-                if !next.groups.contains_key(parent) {
-                    return Err(GovernorError::UnknownGroup(parent.clone()));
-                }
                 next.sub_group_of
                     .entry(child.clone())
                     .or_default()
@@ -544,44 +457,42 @@ impl WeightResolver for DefaultWeightResolver {
         eligible: &BTreeSet<AgentId>,
     ) -> BTreeMap<AgentId, Weight> {
         let target_ancestors = graph.group_ancestors(ctx.target_group);
-        let mut weights = BTreeMap::new();
-
-        for agent_id in eligible {
-            if target_ancestors.is_empty() {
-                // Virtual group `all_active` cannot be an `AuthorityOver` target.
-                weights.insert(agent_id.clone(), Weight::ONE);
-                continue;
-            }
-            let agent_groups = graph.effective_groups_of_agent(agent_id);
-            let mut best: Option<Weight> = None;
-
-            for edge in &graph.authority_over {
-                if !target_ancestors.contains(&edge.target) {
-                    continue;
-                }
-                let scope_matches = match &edge.scope {
-                    None => true,
-                    Some(s) => ctx.action_scope == Some(s.as_str()),
-                };
-                if !scope_matches {
-                    continue;
-                }
-                let source_matches = match &edge.source {
-                    AuthoritySource::Agent(a) => a == agent_id,
-                    AuthoritySource::Group(g) => agent_groups.contains(g),
-                };
-                if source_matches {
-                    best = Some(match best {
-                        Some(prev) => prev.max(edge.weight),
-                        None => edge.weight,
-                    });
-                }
-            }
-
-            weights.insert(agent_id.clone(), best.unwrap_or(Weight::ONE));
+        if target_ancestors.is_empty() {
+            // Virtual group `all_active` cannot be an `AuthorityOver` target.
+            return eligible
+                .iter()
+                .map(|aid| (aid.clone(), Weight::ONE))
+                .collect();
         }
 
-        weights
+        let relevant_edges: Vec<&AuthorityEdge> = graph
+            .authority_over
+            .iter()
+            .filter(|edge| {
+                target_ancestors.contains(&edge.target)
+                    && edge
+                        .scope
+                        .as_deref()
+                        .is_none_or(|s| ctx.action_scope == Some(s))
+            })
+            .collect();
+
+        eligible
+            .iter()
+            .map(|agent_id| {
+                let agent_groups = graph.effective_groups_of_agent(agent_id);
+                let weight = relevant_edges
+                    .iter()
+                    .filter(|edge| match &edge.source {
+                        AuthoritySource::Agent(a) => a == agent_id,
+                        AuthoritySource::Group(g) => agent_groups.contains(g),
+                    })
+                    .map(|edge| edge.weight)
+                    .max()
+                    .unwrap_or(Weight::ONE);
+                (agent_id.clone(), weight)
+            })
+            .collect()
     }
 }
 

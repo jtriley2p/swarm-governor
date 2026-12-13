@@ -1,138 +1,14 @@
 //! Comprehensive integration tests for `OrgGraph` invariants, `WeightResolver`,
 //! and the two-stage `ingest` / `apply_event` lifecycle FSM.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
+use common::{TestHarness, add_agent, add_group, sanction_schema};
 use governor_core::crypto::MockPqcVerifier;
 use governor_core::payloads::*;
 use governor_core::*;
-
-struct TestHarness {
-    state: State,
-    events: Vec<Event>,
-    root_key_id: KeyId,
-    root_pk: PqcPublicKey,
-    server_pk: PqcPublicKey,
-    server_cp_pk: PqcPublicKey,
-    agent_pks: BTreeMap<AgentId, PqcPublicKey>,
-    now: i64,
-    entropy_counter: u64,
-}
-
-impl TestHarness {
-    fn new_with_constitution(
-        mut constitution: Constitution,
-        root_key_id: KeyId,
-        root_pk: PqcPublicKey,
-        server_pk: PqcPublicKey,
-        server_cp_pk: PqcPublicKey,
-    ) -> Self {
-        let agent_pks: BTreeMap<AgentId, PqcPublicKey> = constitution
-            .swarm_graph_genesis
-            .agents
-            .iter()
-            .map(|(id, node)| (id.clone(), node.pubkey.clone()))
-            .collect();
-        constitution
-            .human_root_pubkeys
-            .insert(root_key_id.clone(), root_pk.clone());
-        constitution.server_pubkey = server_pk.clone();
-        constitution.server_checkpoint_pubkey = server_cp_pk.clone();
-
-        let payload = CanonicalBytes(to_canonical_cbor(&GenesisPayload { constitution }).unwrap());
-        let mut cmd = SignedCommand {
-            author: EventAuthor::HumanRoot(root_key_id.clone()),
-            author_nonce: 0,
-            recent_checkpoint: ZERO_HASH,
-            kind: EventKind::Genesis,
-            payload,
-            author_sig: PqcSignature::SlhDsa(vec![]),
-        };
-        MockPqcVerifier::sign_command(&mut cmd, &root_pk).unwrap();
-
-        let verifier = MockPqcVerifier;
-        let state = State::uninitialized();
-        let ev = ingest(&state, cmd, 1_000, [0u8; 32], &verifier).unwrap();
-        let (next, effects) = apply_event(&state, &ev, &verifier).unwrap();
-        assert!(effects.is_empty());
-
-        Self {
-            state: next,
-            events: vec![ev],
-            root_key_id,
-            root_pk,
-            server_pk,
-            server_cp_pk,
-            agent_pks,
-            now: 1_000,
-            entropy_counter: 1,
-        }
-    }
-
-    fn next_entropy(&mut self) -> [u8; 32] {
-        self.entropy_counter += 1;
-        blake3_hash(&self.entropy_counter.to_le_bytes())
-    }
-
-    fn submit<T: serde::Serialize>(
-        &mut self,
-        author: EventAuthor,
-        kind: EventKind,
-        body: &T,
-    ) -> Result<(Event, Vec<Effect>), GovernorError> {
-        let pk = match &author {
-            EventAuthor::HumanRoot(_) => self.root_pk.clone(),
-            EventAuthor::Server => {
-                if kind == EventKind::Checkpoint {
-                    self.server_cp_pk.clone()
-                } else {
-                    self.server_pk.clone()
-                }
-            }
-            EventAuthor::Agent(id) => self
-                .agent_pks
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| MockPqcVerifier::ml_dsa_pubkey("unknown")),
-        };
-        let mut cmd = SignedCommand {
-            author: author.clone(),
-            author_nonce: self.state.expected_next_nonce(&author),
-            recent_checkpoint: self.state.latest_checkpoint_hash().unwrap_or(ZERO_HASH),
-            kind,
-            payload: CanonicalBytes(to_canonical_cbor(body)?),
-            author_sig: PqcSignature::MlDsa65(vec![]),
-        };
-        MockPqcVerifier::sign_command(&mut cmd, &pk)?;
-        let entropy = self.next_entropy();
-        let ev = ingest(&self.state, cmd, self.now, entropy, &MockPqcVerifier)?;
-        let (next, effects) = apply_event(&self.state, &ev, &MockPqcVerifier)?;
-        self.state = next;
-        self.events.push(ev.clone());
-        Ok((ev, effects))
-    }
-
-    fn emit_checkpoint(&mut self) -> Event {
-        let body = CheckpointBody {
-            checkpoint_id: self.state.last_checkpoint_id + 1,
-            covers_seq: self.state.last_seq,
-            covers_head_hash: self.state.head_hash.0,
-            state_root_hash: self.state.state_root_hash().unwrap(),
-        };
-        self.submit(EventAuthor::Server, EventKind::Checkpoint, &body)
-            .unwrap()
-            .0
-    }
-
-    fn verify_full_replay(&self) {
-        let replayed = verify_event_chain(&self.events, &MockPqcVerifier).unwrap();
-        assert_eq!(
-            replayed.state_root_hash().unwrap(),
-            self.state.state_root_hash().unwrap()
-        );
-        assert_eq!(replayed, self.state);
-    }
-}
 
 fn base_graph_and_constitution() -> (
     Constitution,
@@ -154,14 +30,7 @@ fn base_graph_and_constitution() -> (
         ("council", GroupKind::Council),
         ("jury_pool", GroupKind::JuryPool),
     ] {
-        graph.groups.insert(
-            GroupId::new(gid),
-            GroupNode {
-                id: GroupId::new(gid),
-                kind,
-                metadata: BTreeMap::new(),
-            },
-        );
+        add_group(&mut graph, gid, kind);
     }
     // pod_a and pod_b are SubGroupOf workers.
     graph.sub_group_of.insert(
@@ -179,30 +48,17 @@ fn base_graph_and_constitution() -> (
 
     // Add 4 workers (w1, w2 in pod_a; w3, w4 in pod_b; w2 double-linked into pod_b too)
     for (id, groups) in [
-        ("w1", vec!["pod_a"]),
-        ("w2", vec!["pod_a", "pod_b", "council"]),
-        ("w3", vec!["pod_b"]),
-        ("w4", vec!["pod_b"]),
-        ("j1", vec!["jury_pool"]),
-        ("j2", vec!["jury_pool"]),
-        ("j3", vec!["jury_pool"]),
-        ("j4", vec!["jury_pool"]),
-        ("j5", vec!["jury_pool"]),
+        ("w1", &["pod_a"][..]),
+        ("w2", &["pod_a", "pod_b", "council"][..]),
+        ("w3", &["pod_b"][..]),
+        ("w4", &["pod_b"][..]),
+        ("j1", &["jury_pool"][..]),
+        ("j2", &["jury_pool"][..]),
+        ("j3", &["jury_pool"][..]),
+        ("j4", &["jury_pool"][..]),
+        ("j5", &["jury_pool"][..]),
     ] {
-        let aid = AgentId::new(id);
-        graph.agents.insert(
-            aid.clone(),
-            AgentNode {
-                id: aid.clone(),
-                pubkey: MockPqcVerifier::ml_dsa_pubkey(id),
-                status: AgentStatus::Active,
-                strikes: 0,
-                metadata: BTreeMap::new(),
-            },
-        );
-        graph
-            .member_of
-            .insert(aid, groups.into_iter().map(GroupId::new).collect());
+        add_agent(&mut graph, id, MockPqcVerifier::ml_dsa_pubkey(id), groups);
     }
 
     // AuthorityOver: council has weight 3.0 over workers scoped to "ops"
@@ -216,81 +72,55 @@ fn base_graph_and_constitution() -> (
     let mut actions = BTreeMap::new();
 
     // 1. Graduated sanction via sortition jury (k=3, 2/3)
-    let mut sanction_schema = ParamsSchema::new();
-    sanction_schema.insert(
-        "target_agent".into(),
-        ParamFieldSpec {
-            ty: ParamType::AgentId,
-            required: true,
-        },
-    );
-    sanction_schema.insert(
-        "mode".into(),
-        ParamFieldSpec {
-            ty: ParamType::Enum {
-                variants: vec!["admonish".into(), "suspend".into(), "expel".into()],
-            },
-            required: true,
-        },
-    );
-    sanction_schema.insert(
-        "duration_secs".into(),
-        ParamFieldSpec {
-            ty: ParamType::U64 {
-                min: Some(60),
-                max: Some(86400),
-            },
-            required: false,
-        },
-    );
     actions.insert(
         ActionType::new("sanction_agent"),
         ActionSpec {
             kind: ActionKind::BuiltinSanction,
             scope: None,
-            proposers: ProposerPolicy::Group(GroupId::new(ALL_ACTIVE_GROUP)),
-            policy: Policy::Leaf(LeafPolicy::Sortition {
-                pool: GroupId::new("jury_pool"),
-                k: 3,
-                rule: SortitionRule::RelativeMajority {
+            proposers: GroupId::new(ALL_ACTIVE_GROUP),
+            policy: Policy::Leaf(LeafPolicy::sortition(
+                "jury_pool",
+                3,
+                VotingRule::RelativeMajority {
                     threshold: Ratio::new(2, 3).unwrap(),
                     quorum: Some(Ratio::new(2, 3).unwrap()),
                 },
-            }),
+            )),
             exclude_voters: vec![VoterExclusion::Proposer],
             dedup_fields: vec!["target_agent".into()],
-            params_schema: sanction_schema,
-            ttl: Some(300),
-            ballot_visibility_after_close: Some(BallotVisibility::TallyOnly),
-            early_finalize: Some(true),
-            cooldown: Some(120),
-            max_revisions: None,
-            revision_window: None,
-            t_replace: Some(60),
-            max_active_proposals_per_agent: None,
+            params_schema: sanction_schema(),
+            overrides: ActionOverrides {
+                ttl: Some(300),
+                ballot_visibility_after_close: Some(BallotVisibility::TallyOnly),
+                early_finalize: Some(true),
+                cooldown: Some(120),
+                t_replace: Some(60),
+                ..Default::default()
+            },
         },
     );
 
     // 2. Consensus action on pod_a for testing `supersedes` & `Block`
-    let mut change_schema = ParamsSchema::new();
-    change_schema.insert(
-        "artifact_id".into(),
-        ParamFieldSpec {
-            ty: ParamType::String {
-                max_bytes: Some(128),
+    let change_schema = BTreeMap::from([
+        (
+            "artifact_id".into(),
+            ParamFieldSpec {
+                ty: ParamType::String {
+                    max_bytes: Some(128),
+                },
+                required: true,
             },
-            required: true,
-        },
-    );
-    change_schema.insert(
-        "patch".into(),
-        ParamFieldSpec {
-            ty: ParamType::String {
-                max_bytes: Some(512),
+        ),
+        (
+            "patch".into(),
+            ParamFieldSpec {
+                ty: ParamType::String {
+                    max_bytes: Some(512),
+                },
+                required: true,
             },
-            required: true,
-        },
-    );
+        ),
+    ]);
     actions.insert(
         ActionType::new("pod_consensus"),
         ActionSpec {
@@ -298,23 +128,26 @@ fn base_graph_and_constitution() -> (
                 handler_id: "domain.apply_patch".into(),
             },
             scope: Some("ops".into()),
-            proposers: ProposerPolicy::Group(GroupId::new("pod_a")),
-            policy: Policy::Leaf(LeafPolicy::Consensus {
-                group: GroupId::new("pod_a"),
-                quorum: Some(Ratio::ONE),
-                min_support: Ratio::HALF,
-            }),
+            proposers: GroupId::new("pod_a"),
+            policy: Policy::Leaf(LeafPolicy::group(
+                "pod_a",
+                VotingRule::Consensus {
+                    quorum: Some(Ratio::ONE),
+                    min_support: Ratio::HALF,
+                },
+            )),
             exclude_voters: vec![], // proposer can vote!
             dedup_fields: vec!["artifact_id".into()],
             params_schema: change_schema.clone(),
-            ttl: Some(300),
-            ballot_visibility_after_close: Some(BallotVisibility::Public),
-            early_finalize: Some(true),
-            cooldown: Some(300),
-            max_revisions: Some(2),
-            revision_window: Some(600),
-            t_replace: None,
-            max_active_proposals_per_agent: None,
+            overrides: ActionOverrides {
+                ttl: Some(300),
+                ballot_visibility_after_close: Some(BallotVisibility::Public),
+                early_finalize: Some(true),
+                cooldown: Some(300),
+                max_revisions: Some(2),
+                revision_window: Some(600),
+                ..Default::default()
+            },
         },
     );
 
@@ -326,30 +159,31 @@ fn base_graph_and_constitution() -> (
                 handler_id: "domain.bicameral".into(),
             },
             scope: Some("ops".into()),
-            proposers: ProposerPolicy::Group(GroupId::new("workers")),
+            proposers: GroupId::new("workers"),
             policy: Policy::All(vec![
-                Policy::Leaf(LeafPolicy::RelativeMajority {
-                    group: GroupId::new("pod_a"),
-                    threshold: Ratio::HALF,
-                    quorum: Some(Ratio::HALF),
-                }),
-                Policy::Leaf(LeafPolicy::RelativeMajority {
-                    group: GroupId::new("pod_b"),
-                    threshold: Ratio::HALF,
-                    quorum: Some(Ratio::HALF),
-                }),
+                Policy::Leaf(LeafPolicy::group(
+                    "pod_a",
+                    VotingRule::RelativeMajority {
+                        threshold: Ratio::HALF,
+                        quorum: Some(Ratio::HALF),
+                    },
+                )),
+                Policy::Leaf(LeafPolicy::group(
+                    "pod_b",
+                    VotingRule::RelativeMajority {
+                        threshold: Ratio::HALF,
+                        quorum: Some(Ratio::HALF),
+                    },
+                )),
             ]),
             exclude_voters: vec![],
             dedup_fields: vec![],
             params_schema: change_schema.clone(),
-            ttl: Some(300),
-            ballot_visibility_after_close: None,
-            early_finalize: Some(true),
-            cooldown: None,
-            max_revisions: None,
-            revision_window: None,
-            t_replace: None,
-            max_active_proposals_per_agent: None,
+            overrides: ActionOverrides {
+                ttl: Some(300),
+                early_finalize: Some(true),
+                ..Default::default()
+            },
         },
     );
 
@@ -361,79 +195,79 @@ fn base_graph_and_constitution() -> (
                 handler_id: "domain.staged".into(),
             },
             scope: None,
-            proposers: ProposerPolicy::Group(GroupId::new("pod_a")),
+            proposers: GroupId::new("pod_a"),
             policy: Policy::Sequential(vec![
-                Policy::Leaf(LeafPolicy::RelativeMajority {
-                    group: GroupId::new("pod_a"),
-                    threshold: Ratio::HALF,
-                    quorum: Some(Ratio::HALF),
-                }),
-                Policy::Leaf(LeafPolicy::Sortition {
-                    pool: GroupId::new("jury_pool"),
-                    k: 3,
-                    rule: SortitionRule::RelativeMajority {
+                Policy::Leaf(LeafPolicy::group(
+                    "pod_a",
+                    VotingRule::RelativeMajority {
+                        threshold: Ratio::HALF,
+                        quorum: Some(Ratio::HALF),
+                    },
+                )),
+                Policy::Leaf(LeafPolicy::sortition(
+                    "jury_pool",
+                    3,
+                    VotingRule::RelativeMajority {
                         threshold: Ratio::HALF,
                         quorum: Some(Ratio::new(2, 3).unwrap()),
                     },
-                }),
+                )),
             ]),
             exclude_voters: vec![],
             dedup_fields: vec![],
             params_schema: change_schema,
-            ttl: Some(100),
-            ballot_visibility_after_close: None,
-            early_finalize: Some(true),
-            cooldown: None,
-            max_revisions: None,
-            revision_window: None,
-            t_replace: None,
-            max_active_proposals_per_agent: None,
+            overrides: ActionOverrides {
+                ttl: Some(100),
+                early_finalize: Some(true),
+                ..Default::default()
+            },
         },
     );
 
     // 5. Collective-choice OperationalParams update
-    let mut param_schema = ParamsSchema::new();
-    param_schema.insert(
-        "param".into(),
-        ParamFieldSpec {
-            ty: ParamType::Enum {
-                variants: vec![
-                    "default_proposal_ttl_secs".into(),
-                    "banned_keywords".into(),
-                    "operational_rules".into(),
-                ],
+    let param_schema = BTreeMap::from([
+        (
+            "param".into(),
+            ParamFieldSpec {
+                ty: ParamType::Enum {
+                    variants: vec![
+                        "default_proposal_ttl_secs".into(),
+                        "banned_keywords".into(),
+                        "operational_rules".into(),
+                    ],
+                },
+                required: true,
             },
-            required: true,
-        },
-    );
-    param_schema.insert(
-        "u64_value".into(),
-        ParamFieldSpec {
-            ty: ParamType::U64 {
-                min: Some(60),
-                max: Some(3600),
+        ),
+        (
+            "u64_value".into(),
+            ParamFieldSpec {
+                ty: ParamType::U64 {
+                    min: Some(60),
+                    max: Some(3600),
+                },
+                required: false,
             },
-            required: false,
-        },
-    );
-    param_schema.insert(
-        "op".into(),
-        ParamFieldSpec {
-            ty: ParamType::Enum {
-                variants: vec!["add".into(), "remove".into(), "clear".into()],
+        ),
+        (
+            "op".into(),
+            ParamFieldSpec {
+                ty: ParamType::Enum {
+                    variants: vec!["add".into(), "remove".into(), "clear".into()],
+                },
+                required: false,
             },
-            required: false,
-        },
-    );
-    param_schema.insert(
-        "item".into(),
-        ParamFieldSpec {
-            ty: ParamType::String {
-                max_bytes: Some(256),
+        ),
+        (
+            "item".into(),
+            ParamFieldSpec {
+                ty: ParamType::String {
+                    max_bytes: Some(256),
+                },
+                required: false,
             },
-            required: false,
-        },
-    );
+        ),
+    ]);
     actions.insert(
         ActionType::new("update_param"),
         ActionSpec {
@@ -445,23 +279,22 @@ fn base_graph_and_constitution() -> (
                 default_proposal_ttl_bounds: Some((60, 1800)),
             },
             scope: None,
-            proposers: ProposerPolicy::Group(GroupId::new(ALL_ACTIVE_GROUP)),
-            policy: Policy::Leaf(LeafPolicy::RelativeMajority {
-                group: GroupId::new("pod_a"),
-                threshold: Ratio::HALF,
-                quorum: Some(Ratio::HALF),
-            }),
+            proposers: GroupId::new(ALL_ACTIVE_GROUP),
+            policy: Policy::Leaf(LeafPolicy::group(
+                "pod_a",
+                VotingRule::RelativeMajority {
+                    threshold: Ratio::HALF,
+                    quorum: Some(Ratio::HALF),
+                },
+            )),
             exclude_voters: vec![],
             dedup_fields: vec![],
             params_schema: param_schema,
-            ttl: None,
-            ballot_visibility_after_close: Some(BallotVisibility::Public),
-            early_finalize: Some(true),
-            cooldown: None,
-            max_revisions: None,
-            revision_window: None,
-            t_replace: None,
-            max_active_proposals_per_agent: None,
+            overrides: ActionOverrides {
+                ballot_visibility_after_close: Some(BallotVisibility::Public),
+                early_finalize: Some(true),
+                ..Default::default()
+            },
         },
     );
 
@@ -567,7 +400,7 @@ fn org_graph_hard_invariants_and_weight_resolution() {
 #[test]
 fn graduated_sanctions_auto_expel_and_suspension_lifted() {
     let (c, rid, rpk, spk, scpk) = base_graph_and_constitution();
-    let mut h = TestHarness::new_with_constitution(c, rid, rpk, spk, scpk);
+    let mut h = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
 
     // Strike 1: Suspend w4 for 120s.
     let mut params = TypedParams::new();
@@ -795,7 +628,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
 #[test]
 fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
     let (c, rid, rpk, spk, scpk) = base_graph_and_constitution();
-    let mut h = TestHarness::new_with_constitution(c, rid, rpk, spk, scpk);
+    let mut h = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
 
     let mut params = TypedParams::new();
     params.insert(
@@ -974,7 +807,7 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
 #[test]
 fn supersedes_block_revision_and_cooldown_waiver() {
     let (c, rid, rpk, spk, scpk) = base_graph_and_constitution();
-    let mut h = TestHarness::new_with_constitution(c, rid, rpk, spk, scpk);
+    let mut h = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
 
     let mut params_v1 = TypedParams::new();
     params_v1.insert("artifact_id".into(), TypedValue::String("doc-1".into()));
@@ -1114,7 +947,7 @@ fn supersedes_block_revision_and_cooldown_waiver() {
 #[test]
 fn multi_seat_sub_policy_targeting_and_sequential_stages() {
     let (c, rid, rpk, spk, scpk) = base_graph_and_constitution();
-    let mut h = TestHarness::new_with_constitution(c, rid, rpk, spk, scpk);
+    let mut h = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
 
     let mut params = TypedParams::new();
     params.insert("artifact_id".into(), TypedValue::String("cfg-1".into()));
@@ -1271,7 +1104,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
 #[test]
 fn escalation_rate_limit_pause_rotate_key_and_checkpoint_ring_buffer() {
     let (c, rid, rpk, spk, scpk) = base_graph_and_constitution();
-    let mut h = TestHarness::new_with_constitution(c, rid, rpk, spk, scpk);
+    let mut h = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
 
     // Default escalation_rate_limit = 3 per 600s.
     for i in 0..3 {

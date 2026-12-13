@@ -13,6 +13,17 @@ pub type Hash = [u8; 32];
 /// All-zero 32-byte sentinel hash (used for Genesis #0 `prev_hash` and `recent_checkpoint`).
 pub const ZERO_HASH: Hash = [0u8; 32];
 
+/// Wrapper for 32-byte hashes serialized compactly as CBOR byte strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HashBytes(#[serde(with = "bytes32")] pub Hash);
+
+impl Default for HashBytes {
+    fn default() -> Self {
+        Self(ZERO_HASH)
+    }
+}
+
 /// Helper macro for strongly-typed string identifiers.
 macro_rules! string_id {
     ($name:ident, $doc:expr) => {
@@ -298,8 +309,7 @@ pub struct SignedCommand {
 /// Host-supplied deterministic replay metadata attached outside `SignedCommand.payload`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerEventMeta {
-    #[serde(with = "opt_bytes_32")]
-    pub sortition_seed: Option<[u8; 32]>,
+    pub sortition_seed: Option<HashBytes>,
 }
 
 /// Sequenced event committed into the linear hash chain.
@@ -403,36 +413,5 @@ pub(crate) mod bytes32 {
         buf.as_slice()
             .try_into()
             .map_err(|_| serde::de::Error::custom("expected 32-byte array"))
-    }
-}
-
-mod opt_bytes_32 {
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(val: &Option<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match val {
-            Some(bytes) => serde_bytes::serialize(bytes.as_slice(), serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<[u8; 32]>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let opt: Option<serde_bytes::ByteBuf> = serde::Deserialize::deserialize(deserializer)?;
-        match opt {
-            None => Ok(None),
-            Some(buf) => {
-                let arr: [u8; 32] = buf
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| serde::de::Error::custom("expected 32-byte array"))?;
-                Ok(Some(arr))
-            }
-        }
     }
 }

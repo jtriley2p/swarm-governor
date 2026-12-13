@@ -111,11 +111,13 @@ fn canonical_cbor_sorts_keys_rfc8949_and_forbids_floats() {
 
 #[test]
 fn abstain_and_stand_aside_count_toward_quorum() {
-    let leaf = LeafPolicy::RelativeMajority {
-        group: GroupId::new("g"),
-        threshold: Ratio::HALF,
-        quorum: Some(Ratio::new(3, 5).unwrap()),
-    };
+    let leaf = LeafPolicy::group(
+        "g",
+        VotingRule::RelativeMajority {
+            threshold: Ratio::HALF,
+            quorum: Some(Ratio::new(3, 5).unwrap()),
+        },
+    );
     let mut tally = TallyScore::new(5 * Weight::ONE.as_u128());
     // 1 Approve + 2 Abstain => cast = 3/5 (meets quorum!), approve=1 > reject=0 => Passed at expiry.
     tally
@@ -151,11 +153,13 @@ fn abstain_and_stand_aside_count_toward_quorum() {
     );
 
     // Consensus: StandAside counts toward quorum while min_support checks approve / eligible.
-    let cons = LeafPolicy::Consensus {
-        group: GroupId::new("g"),
-        quorum: Some(Ratio::new(4, 5).unwrap()),
-        min_support: Ratio::new(2, 5).unwrap(),
-    };
+    let cons = LeafPolicy::group(
+        "g",
+        VotingRule::Consensus {
+            quorum: Some(Ratio::new(4, 5).unwrap()),
+            min_support: Ratio::new(2, 5).unwrap(),
+        },
+    );
     let mut ct = TallyScore::new(5 * Weight::ONE.as_u128());
     ct.record_ballot(&cons, BallotChoice::Support, Weight::ONE)
         .unwrap();
@@ -186,10 +190,7 @@ fn abstain_and_stand_aside_count_toward_quorum() {
 
 #[test]
 fn sociocracy_lazy_consensus_and_block_precedence() {
-    let soc = LeafPolicy::Sociocracy {
-        group: GroupId::new("pod"),
-        quorum: None, // defaults to 0/1 lazy consensus
-    };
+    let soc = LeafPolicy::group("pod", VotingRule::Sociocracy { quorum: None });
     let tally = TallyScore::new(5 * Weight::ONE.as_u128());
     // While uncast > 0 and not expired: MUST stay Pending!
     assert_eq!(
@@ -228,11 +229,13 @@ fn sociocracy_lazy_consensus_and_block_precedence() {
     );
 
     // Consensus Block precedence over NoQuorum & InsufficientSupport.
-    let cons = LeafPolicy::Consensus {
-        group: GroupId::new("pod"),
-        quorum: Some(Ratio::new(4, 5).unwrap()),
-        min_support: Ratio::new(3, 5).unwrap(),
-    };
+    let cons = LeafPolicy::group(
+        "pod",
+        VotingRule::Consensus {
+            quorum: Some(Ratio::new(4, 5).unwrap()),
+            min_support: Ratio::new(3, 5).unwrap(),
+        },
+    );
     let mut cblocked = TallyScore::new(5 * Weight::ONE.as_u128());
     cblocked
         .record_ballot(&cons, BallotChoice::Block, Weight::ONE)
@@ -249,10 +252,10 @@ fn sociocracy_lazy_consensus_and_block_precedence() {
 #[test]
 fn weighted_combine_boundary_clamping_and_strict_majority_tie_fail() {
     let leaf = || {
-        Policy::Leaf(LeafPolicy::Sociocracy {
-            group: GroupId::new("g"),
-            quorum: None,
-        })
+        Policy::Leaf(LeafPolicy::group(
+            "g",
+            VotingRule::Sociocracy { quorum: None },
+        ))
     };
     let wc = Policy::WeightedCombine(vec![
         (leaf(), Weight::from_int(2).unwrap()),
@@ -309,17 +312,18 @@ fn policy_depth_limit_enforced() {
     graph.groups.insert(
         GroupId::new("g"),
         GroupNode {
-            id: GroupId::new("g"),
             kind: GroupKind::Pod,
             metadata: BTreeMap::new(),
         },
     );
 
-    let leaf = Policy::Leaf(LeafPolicy::RelativeMajority {
-        group: GroupId::new("g"),
-        threshold: Ratio::HALF,
-        quorum: None,
-    });
+    let leaf = Policy::Leaf(LeafPolicy::group(
+        "g",
+        VotingRule::RelativeMajority {
+            threshold: Ratio::HALF,
+            quorum: None,
+        },
+    ));
     // Depth 2: Sequential -> All -> Leaf (VALID)
     let depth2 = Policy::Sequential(vec![Policy::All(vec![leaf.clone()]), leaf.clone()]);
     assert!(depth2.validate(&graph).is_ok());
@@ -352,11 +356,13 @@ proptest! {
             Ratio::new(2, 3).unwrap(),
             Ratio::new(5, 7).unwrap(),
         ];
-        let leaf = LeafPolicy::RelativeMajority {
-            group: GroupId::new("g"),
-            threshold: thresholds[tau_idx],
-            quorum: Some(Ratio::HALF),
-        };
+        let leaf = LeafPolicy::group(
+            "g",
+            VotingRule::RelativeMajority {
+                threshold: thresholds[tau_idx],
+                quorum: Some(Ratio::HALF),
+            },
+        );
         let eligible: u128 = ballots.iter().map(|(w, _)| *w as u128).sum();
 
         let mut forward = TallyScore::new(eligible);
@@ -390,18 +396,19 @@ proptest! {
             Ratio::new(5, 7).unwrap(),
         ];
         let eligible = approve + reject + extra;
-        let leaf = if is_abs {
-            LeafPolicy::AbsoluteThreshold {
-                group: GroupId::new("g"),
-                threshold: thresholds[tau_idx],
-            }
-        } else {
-            LeafPolicy::RelativeMajority {
-                group: GroupId::new("g"),
-                threshold: thresholds[tau_idx],
-                quorum: Some(Ratio::HALF),
-            }
-        };
+        let leaf = LeafPolicy::group(
+            "g",
+            if is_abs {
+                VotingRule::AbsoluteThreshold {
+                    threshold: thresholds[tau_idx],
+                }
+            } else {
+                VotingRule::RelativeMajority {
+                    threshold: thresholds[tau_idx],
+                    quorum: Some(Ratio::HALF),
+                }
+            },
+        );
 
         let before = TallyScore {
             block_count: 0,
@@ -440,11 +447,13 @@ proptest! {
             cast_weight: voters * w,
             eligible_weight: voters * w,
         };
-        let leaf = LeafPolicy::RelativeMajority {
-            group: GroupId::new("g"),
-            threshold: Ratio::new(5, 7).unwrap(),
-            quorum: Some(Ratio::new(2, 3).unwrap()),
-        };
+        let leaf = LeafPolicy::group(
+            "g",
+            VotingRule::RelativeMajority {
+                threshold: Ratio::new(5, 7).unwrap(),
+                quorum: Some(Ratio::new(2, 3).unwrap()),
+            },
+        );
         let res = evaluate_leaf(&leaf, &tally, Ratio::HALF, true, true);
         prop_assert!(res.is_ok());
     }
