@@ -1,0 +1,40 @@
+[package]
+name = "governor-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP server, unified local PQC signer, persistent ledger, scheduler, and action effect runtime for Swarm Governor."
+
+[[bin]]
+name = "governor"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+governor-core = { path = "../governor-core" }
+governor-std = { path = "../governor-std" }
+hex.workspace = true
+ml-dsa = { workspace = true, default-features = false, features = ["alloc"] }
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+slh-dsa.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+governor-core = { path = "../governor-core", features = ["test-utils"] }
+tempfile = "3.20"

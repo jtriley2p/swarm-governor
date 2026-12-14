@@ -1,0 +1,1073 @@
+//! Core Phase 2 runtime (`GovernorRuntime`):
+//! - Serializes `ingest` -> durable SQLite WAL persist -> `apply_event` -> effect handling.
+//! - Crash recovery: replays event log from Genesis #0 and automatically re-dispatches all
+//!   remaining entries in `State.pending_effects`.
+//! - Authenticated per-agent MCP session manager (ML-DSA-65 challenge-response handshake,
+//!   immediate session termination on `Expel`, forced re-handshake on `RotateAgentKey`).
+//! - Background scheduler (`tick(now)` + loop):
+//!   - Proposal TTL expiry (`ProposalExpired`)
+//!   - Sortition juror replacement (`JurorReplaced` for `SilentTimeout` and immediate `VoterSanctioned`,
+//!     plus human alert on reserve exhaustion when quorum becomes unreachable)
+//!   - Temporary suspension expiry (`SuspensionLifted`)
+//!   - Periodic & post-resolution SLH-DSA `Checkpoint` events + compact ML-DSA-65 `AgentCheckpointHeader`
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use governor_core::payloads::{
+    ActionOutcomePayload, JurorReplacedPayload, ProposalExpiredPayload, SuspensionLiftedPayload,
+};
+use governor_core::{
+    ActionCommand, AgentId, AgentStatus, CanonicalBytes, CheckpointBody, CommandId, Effect, Event,
+    EventAuthor, EventKind, GovernanceMode, GovernorEngine, Hash, JurorReplacementReason,
+    PqcSignature, ProposalId, SignedCommand, State, SubPolicyId, canonical_hash, event_hash,
+    from_cbor, rank_sortition_candidates, to_canonical_cbor,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use tracing::{error, info, warn};
+
+use crate::dispatcher::{
+    DispatcherConfig, HandlerRegistry, SignedActionDispatch, dispatch_with_retry,
+};
+use crate::error::{McpError, McpResult};
+use crate::evidence::EvidenceSource;
+use crate::keys::{
+    AgentCheckpointHeader, DispatchProof, MlDsa65Seed, RevocationReceipt, SlhDsaSeed, random_bytes,
+    verify_session_auth,
+};
+use crate::projection::sortition_leaf_can_still_pass;
+use crate::store::EventStore;
+
+/// Current Unix epoch seconds.
+pub fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Broadcast notification emitted when an agent is expelled or rotated (for `governor signer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AgentLifecycleNotice {
+    Expelled { agent_id: AgentId, seq: u64 },
+    KeyRotated { agent_id: AgentId, seq: u64 },
+}
+
+/// Background scheduler configuration (§6.2, §9 #4).
+#[derive(Debug, Clone, Copy)]
+pub struct SchedulerConfig {
+    /// Emit a periodic SLH-DSA `Checkpoint` after this many non-checkpoint events.
+    pub checkpoint_every_n_events: u64,
+    /// Emit a periodic SLH-DSA `Checkpoint` after this many seconds (if new events exist).
+    pub checkpoint_interval_secs: i64,
+    /// Polling interval for the background scheduler loop.
+    pub tick_interval: Duration,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            checkpoint_every_n_events: 50,
+            checkpoint_interval_secs: 60,
+            tick_interval: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Result of committing a `SignedCommand` into the persistent ledger.
+#[derive(Debug, Clone)]
+pub struct CommitResult {
+    pub event: Event,
+    pub event_hash: Hash,
+    pub effects: Vec<Effect>,
+}
+
+/// Outstanding ML-DSA-65 session handshake challenge.
+#[derive(Debug, Clone)]
+struct PendingChallenge {
+    agent_id: AgentId,
+    challenge: Hash,
+    expires_at: i64,
+}
+
+/// Authenticated per-agent MCP session entry.
+#[derive(Debug, Clone)]
+pub struct AgentSession {
+    pub session_token: String,
+    pub agent_id: AgentId,
+    pub created_at: i64,
+    pub pubkey_snapshot: governor_core::PqcPublicKey,
+}
+
+#[derive(Default)]
+struct SessionManager {
+    challenges: BTreeMap<String, PendingChallenge>,
+    sessions: BTreeMap<String, AgentSession>,
+    rehandshake_tokens: BTreeSet<String>,
+}
+
+impl SessionManager {
+    fn issue_challenge(&mut self, agent_id: AgentId, now: i64) -> McpResult<(String, Hash, i64)> {
+        // Prune expired challenges opportunistically.
+        self.challenges.retain(|_, c| c.expires_at > now);
+        let challenge_id = hex::encode(random_bytes::<16>()?);
+        let challenge = random_bytes::<32>()?;
+        let expires_at = now.saturating_add(120);
+        self.challenges.insert(
+            challenge_id.clone(),
+            PendingChallenge {
+                agent_id,
+                challenge,
+                expires_at,
+            },
+        );
+        Ok((challenge_id, challenge, expires_at))
+    }
+
+    fn verify_and_create_session(
+        &mut self,
+        state: &State,
+        agent_id: &AgentId,
+        challenge_id: &str,
+        signature: &[u8],
+        now: i64,
+    ) -> McpResult<AgentSession> {
+        let pending = self
+            .challenges
+            .remove(challenge_id)
+            .ok_or_else(|| McpError::Auth("unknown or already-consumed challenge_id".into()))?;
+        if pending.expires_at < now {
+            return Err(McpError::Auth("challenge expired".into()));
+        }
+        if &pending.agent_id != agent_id {
+            return Err(McpError::Auth("challenge agent_id mismatch".into()));
+        }
+        let agent = state
+            .org_graph
+            .agents
+            .get(agent_id)
+            .ok_or_else(|| McpError::Auth(format!("unknown agent `{agent_id}`")))?;
+        if agent.status.is_expelled() {
+            return Err(McpError::Forbidden(format!(
+                "agent `{agent_id}` is permanently expelled"
+            )));
+        }
+        verify_session_auth(agent_id, pending.challenge, signature, &agent.pubkey)?;
+
+        let session_token = hex::encode(random_bytes::<32>()?);
+        let session = AgentSession {
+            session_token: session_token.clone(),
+            agent_id: agent_id.clone(),
+            created_at: now,
+            pubkey_snapshot: agent.pubkey.clone(),
+        };
+        self.sessions.insert(session_token, session.clone());
+        Ok(session)
+    }
+
+    fn validate_session(&self, state: &State, token: &str) -> McpResult<AgentId> {
+        if self.rehandshake_tokens.contains(token) {
+            return Err(McpError::RehandshakeRequired(
+                "agent key rotated; session re-handshake required".into(),
+            ));
+        }
+        let session = self
+            .sessions
+            .get(token)
+            .ok_or_else(|| McpError::Auth("invalid or terminated MCP session token".into()))?;
+        let agent = state
+            .org_graph
+            .agents
+            .get(&session.agent_id)
+            .ok_or_else(|| McpError::Forbidden("agent no longer exists".into()))?;
+        if agent.status.is_expelled() {
+            return Err(McpError::Forbidden(format!(
+                "agent `{}` is permanently expelled",
+                session.agent_id
+            )));
+        }
+        if agent.pubkey != session.pubkey_snapshot {
+            return Err(McpError::RehandshakeRequired(
+                "agent public key changed; re-handshake required".into(),
+            ));
+        }
+        Ok(session.agent_id.clone())
+    }
+
+    fn revoke_agent_sessions(&mut self, agent_id: &AgentId) -> usize {
+        let tokens: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| &s.agent_id == agent_id)
+            .map(|(t, _)| t.clone())
+            .collect();
+        let count = tokens.len();
+        for t in tokens {
+            self.sessions.remove(&t);
+            self.rehandshake_tokens.remove(&t);
+        }
+        self.challenges.retain(|_, c| &c.agent_id != agent_id);
+        count
+    }
+
+    fn force_rehandshake_agent(&mut self, agent_id: &AgentId) -> usize {
+        let tokens: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| &s.agent_id == agent_id)
+            .map(|(t, _)| t.clone())
+            .collect();
+        let count = tokens.len();
+        for t in tokens {
+            self.sessions.remove(&t);
+            self.rehandshake_tokens.insert(t);
+        }
+        count
+    }
+
+    fn active_session_count(&self, agent_id: &AgentId) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| &s.agent_id == agent_id)
+            .count()
+    }
+}
+
+/// Complete Phase 2 governance runtime coordinating ledger, state, sessions, scheduler, and dispatcher.
+pub struct GovernorRuntime {
+    engine: Arc<GovernorEngine>,
+    store: Arc<EventStore>,
+    state: Arc<RwLock<State>>,
+    commit_lock: tokio::sync::Mutex<()>,
+    server_op_key: MlDsa65Seed,
+    server_cp_key: SlhDsaSeed,
+    registry: Arc<HandlerRegistry>,
+    dispatcher_cfg: DispatcherConfig,
+    evidence_source: EvidenceSource,
+    sessions: Arc<RwLock<SessionManager>>,
+    cached_agent_checkpoint: Arc<RwLock<AgentCheckpointHeader>>,
+    scheduler_cfg: SchedulerConfig,
+    last_checkpoint_covers_seq: Arc<AtomicU64>,
+    last_checkpoint_at: Arc<AtomicI64>,
+    exhausted_alerts_sent: Arc<Mutex<BTreeSet<(ProposalId, SubPolicyId)>>>,
+    in_flight_dispatches: Arc<Mutex<BTreeSet<CommandId>>>,
+    lifecycle_tx: broadcast::Sender<AgentLifecycleNotice>,
+}
+
+impl GovernorRuntime {
+    /// Open an initialized ledger, replay from Genesis #0 through `engine`,
+    /// verify server keys match the Constitution, and prepare crash-recovery state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        engine: Arc<GovernorEngine>,
+        store: Arc<EventStore>,
+        server_op_key: MlDsa65Seed,
+        server_cp_key: SlhDsaSeed,
+        registry: Arc<HandlerRegistry>,
+        dispatcher_cfg: DispatcherConfig,
+        scheduler_cfg: SchedulerConfig,
+        evidence_source: EvidenceSource,
+    ) -> McpResult<Arc<Self>> {
+        let (state, events) = store.replay_state(&engine)?;
+        if !state.is_initialized() {
+            return Err(McpError::Config(
+                "ledger is uninitialized (no Genesis Event #0); run `governor init` first".into(),
+            ));
+        }
+
+        let constitution = state.constitution()?;
+        if server_op_key.public_key() != constitution.server_pubkey {
+            return Err(McpError::Key(
+                "loaded server operational ML-DSA-65 key does not match Constitution.server_pubkey"
+                    .into(),
+            ));
+        }
+        if server_cp_key.public_key() != constitution.server_checkpoint_pubkey {
+            return Err(McpError::Key(
+                "loaded server checkpoint SLH-DSA key does not match Constitution.server_checkpoint_pubkey"
+                    .into(),
+            ));
+        }
+
+        // Reconstruct initial compact agent checkpoint header from the latest Checkpoint event
+        // (or Genesis #0 event_hash with checkpoint_id = 0 if no Checkpoint event has run yet).
+        let mut last_cp_covers_seq = 0u64;
+        let mut last_cp_ts = state.last_timestamp;
+        let mut last_cp_id = 0u64;
+        let mut last_cp_hash = state
+            .latest_checkpoint_hash()
+            .ok_or_else(|| McpError::Storage("missing genesis checkpoint hash".into()))?;
+
+        for ev in events.iter().rev() {
+            if ev.command.kind == EventKind::Checkpoint {
+                let body: CheckpointBody = from_cbor(ev.command.payload.as_slice())?;
+                last_cp_covers_seq = body.covers_seq;
+                last_cp_ts = ev.timestamp;
+                last_cp_id = body.checkpoint_id;
+                last_cp_hash = canonical_hash(&body)?;
+                break;
+            }
+        }
+
+        let agent_cp = AgentCheckpointHeader::sign(last_cp_id, last_cp_hash, last_cp_ts, &server_op_key)?;
+        let (lifecycle_tx, _) = broadcast::channel(256);
+
+        Ok(Arc::new(Self {
+            engine,
+            store,
+            state: Arc::new(RwLock::new(state)),
+            commit_lock: tokio::sync::Mutex::new(()),
+            server_op_key,
+            server_cp_key,
+            registry,
+            dispatcher_cfg,
+            evidence_source,
+            sessions: Arc::new(RwLock::new(SessionManager::default())),
+            cached_agent_checkpoint: Arc::new(RwLock::new(agent_cp)),
+            scheduler_cfg,
+            last_checkpoint_covers_seq: Arc::new(AtomicU64::new(last_cp_covers_seq)),
+            last_checkpoint_at: Arc::new(AtomicI64::new(last_cp_ts)),
+            exhausted_alerts_sent: Arc::new(Mutex::new(BTreeSet::new())),
+            in_flight_dispatches: Arc::new(Mutex::new(BTreeSet::new())),
+            lifecycle_tx,
+        }))
+    }
+
+    pub fn engine(&self) -> &Arc<GovernorEngine> {
+        &self.engine
+    }
+
+    pub fn store(&self) -> &Arc<EventStore> {
+        &self.store
+    }
+
+    pub fn state_snapshot(&self) -> State {
+        self.state.read().unwrap().clone()
+    }
+
+    pub fn evidence_source(&self) -> &EvidenceSource {
+        &self.evidence_source
+    }
+
+    pub fn agent_checkpoint_header(&self) -> AgentCheckpointHeader {
+        self.cached_agent_checkpoint.read().unwrap().clone()
+    }
+
+    pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<AgentLifecycleNotice> {
+        self.lifecycle_tx.subscribe()
+    }
+
+    pub fn active_session_count(&self, agent_id: &AgentId) -> usize {
+        self.sessions.read().unwrap().active_session_count(agent_id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Authenticated Per-Agent Session Handshake (§5.2)
+    // -----------------------------------------------------------------------
+
+    pub fn issue_auth_challenge(
+        &self,
+        agent_id: AgentId,
+        now: i64,
+    ) -> McpResult<(String, Hash, i64)> {
+        let st = self.state.read().unwrap();
+        let agent = st
+            .org_graph
+            .agents
+            .get(&agent_id)
+            .ok_or_else(|| McpError::Auth(format!("unknown agent `{agent_id}`")))?;
+        if agent.status.is_expelled() {
+            return Err(McpError::Forbidden(format!(
+                "agent `{agent_id}` is permanently expelled"
+            )));
+        }
+        self.sessions.write().unwrap().issue_challenge(agent_id, now)
+    }
+
+    pub fn verify_auth_challenge(
+        &self,
+        agent_id: &AgentId,
+        challenge_id: &str,
+        signature: &[u8],
+        now: i64,
+    ) -> McpResult<(AgentSession, u64, AgentCheckpointHeader)> {
+        let st = self.state.read().unwrap();
+        let session = self.sessions.write().unwrap().verify_and_create_session(
+            &st,
+            agent_id,
+            challenge_id,
+            signature,
+            now,
+        )?;
+        let last_nonce = st.last_nonce(&EventAuthor::Agent(agent_id.clone()));
+        let cp = self.agent_checkpoint_header();
+        Ok((session, last_nonce, cp))
+    }
+
+    pub fn authenticate_session(&self, token: &str) -> McpResult<AgentId> {
+        let st = self.state.read().unwrap();
+        self.sessions.read().unwrap().validate_session(&st, token)
+    }
+
+    // -----------------------------------------------------------------------
+    // Crash Recovery & Pending Effect Dispatch (§7.2)
+    // -----------------------------------------------------------------------
+
+    /// Spawn async dispatch tasks for every pending effect still in `State.pending_effects`
+    /// (called automatically on server startup and on `EmergencyResume`).
+    pub fn spawn_pending_effect_recovery(self: &Arc<Self>) -> usize {
+        let (mode, pending): (GovernanceMode, Vec<ActionCommand>) = {
+            let st = self.state.read().unwrap();
+            (
+                st.mode,
+                st.pending_effects
+                    .values()
+                    .map(|p| p.command.clone())
+                    .collect(),
+            )
+        };
+        if mode == GovernanceMode::Paused {
+            return 0;
+        }
+        let mut spawned = 0;
+        for cmd in pending {
+            if self.spawn_action_dispatch(cmd) {
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    fn spawn_action_dispatch(self: &Arc<Self>, cmd: ActionCommand) -> bool {
+        {
+            let mut inflight = self.in_flight_dispatches.lock().unwrap();
+            if !inflight.insert(cmd.command_id) {
+                return false;
+            }
+        }
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            runtime.execute_and_record_action(cmd).await;
+        });
+        true
+    }
+
+    /// Execute one pending `ActionCommand` synchronously (awaiting completion and recording `ActionOutcome`).
+    pub async fn execute_and_record_action(self: &Arc<Self>, cmd: ActionCommand) {
+        let cmd_id = cmd.command_id;
+        let state_root = match self.state.read().unwrap().state_root_hash() {
+            Ok(h) => h,
+            Err(e) => {
+                error!(command_id = %cmd_id, error = %e, "failed computing state_root_hash for DispatchProof");
+                self.in_flight_dispatches.lock().unwrap().remove(&cmd_id);
+                return;
+            }
+        };
+        let proof = match DispatchProof::sign(&cmd, state_root, &self.server_op_key) {
+            Ok(p) => p,
+            Err(e) => {
+                error!(command_id = %cmd_id, error = %e, "failed signing DispatchProof");
+                self.in_flight_dispatches.lock().unwrap().remove(&cmd_id);
+                return;
+            }
+        };
+
+        let dispatch = SignedActionDispatch {
+            command: cmd,
+            dispatch_proof: proof,
+        };
+        let (status, detail) =
+            dispatch_with_retry(&self.registry, &dispatch, self.dispatcher_cfg).await;
+
+        let now = unix_now_secs();
+        let outcome_payload = ActionOutcomePayload {
+            command_id: cmd_id,
+            status,
+            detail,
+        };
+        if let Err(e) = self
+            .submit_server_operational(EventKind::ActionOutcome, &outcome_payload, now)
+            .await
+        {
+            warn!(
+                command_id = %cmd_id,
+                error = %e,
+                "failed recording ActionOutcome event (may already be cleared)"
+            );
+        }
+
+        self.in_flight_dispatches.lock().unwrap().remove(&cmd_id);
+    }
+
+    // -----------------------------------------------------------------------
+    // Atomic Command Ingestion -> Durable Persist -> Apply -> Effects
+    // -----------------------------------------------------------------------
+
+    /// Internal single-event atomic commit (non-recursive; does not auto-emit follow-up
+    /// checkpoints or juror replacements).
+    async fn commit_command_once(
+        self: &Arc<Self>,
+        cmd: SignedCommand,
+        now: i64,
+    ) -> McpResult<(CommitResult, bool, bool, bool)> {
+        let _guard = self.commit_lock.lock().await;
+        let current = self.state.read().unwrap().clone();
+        let effective_now = now.max(current.last_timestamp);
+        let entropy = random_bytes::<32>()?;
+
+        // Stage 1: pure core validation & event construction.
+        let event = self.engine.ingest(&current, cmd, effective_now, entropy)?;
+        // Stage 2: pure core replay check before persistence.
+        let (next_state, effects) = self.engine.apply_event(&current, &event)?;
+
+        // Durable WAL append BEFORE updating in-memory state.
+        let ev_hash = self.store.append_event(&event)?;
+
+        // Detect proposal resolution, resume-from-pause, and sanction transitions.
+        let proposal_resolved = current.proposals.iter().any(|(pid, prev_p)| {
+            prev_p.status.is_pending()
+                && next_state
+                    .proposals
+                    .get(pid)
+                    .is_some_and(|np| !np.status.is_pending())
+        });
+        let resumed_from_pause = current.mode == GovernanceMode::Paused
+            && next_state.mode == GovernanceMode::Active;
+        let sanctioned_agents_changed = next_state.org_graph.agents.iter().any(|(aid, na)| {
+            current
+                .org_graph
+                .agents
+                .get(aid)
+                .is_some_and(|pa| pa.status.is_active() && !na.status.is_active())
+        });
+
+        // If this was a Checkpoint event, refresh the compact agent checkpoint header.
+        if event.command.kind == EventKind::Checkpoint {
+            let body: CheckpointBody = from_cbor(event.command.payload.as_slice())?;
+            let cp_hash = canonical_hash(&body)?;
+            let header = AgentCheckpointHeader::sign(
+                body.checkpoint_id,
+                cp_hash,
+                event.timestamp,
+                &self.server_op_key,
+            )?;
+            *self.cached_agent_checkpoint.write().unwrap() = header;
+            self.last_checkpoint_covers_seq
+                .store(body.covers_seq, Ordering::SeqCst);
+            self.last_checkpoint_at
+                .store(event.timestamp, Ordering::SeqCst);
+        }
+
+        // Swap live state atomically.
+        *self.state.write().unwrap() = next_state;
+
+        // Handle immediate synchronous effects (session revocation, re-handshake, alerts).
+        let mut to_dispatch = Vec::new();
+        let paused_now = self.state.read().unwrap().mode == GovernanceMode::Paused;
+        for eff in &effects {
+            match eff {
+                Effect::RevokeAgent {
+                    agent_id,
+                    pubkey,
+                    seq,
+                } => {
+                    let killed = self
+                        .sessions
+                        .write()
+                        .unwrap()
+                        .revoke_agent_sessions(agent_id);
+                    info!(agent_id = %agent_id, killed_sessions = killed, seq, "revoked expelled agent sessions");
+                    if let Ok(receipt) = RevocationReceipt::sign(
+                        agent_id.clone(),
+                        pubkey,
+                        *seq,
+                        event.timestamp,
+                        &self.server_op_key,
+                    ) {
+                        let _ = self.store.record_revocation_receipt(&receipt);
+                    }
+                    let _ = self.lifecycle_tx.send(AgentLifecycleNotice::Expelled {
+                        agent_id: agent_id.clone(),
+                        seq: *seq,
+                    });
+                }
+                Effect::ForceRehandshake { agent_id, seq } => {
+                    let invalidated = self
+                        .sessions
+                        .write()
+                        .unwrap()
+                        .force_rehandshake_agent(agent_id);
+                    info!(agent_id = %agent_id, invalidated_sessions = invalidated, seq, "forced re-handshake after RotateAgentKey");
+                    let _ = self.lifecycle_tx.send(AgentLifecycleNotice::KeyRotated {
+                        agent_id: agent_id.clone(),
+                        seq: *seq,
+                    });
+                }
+                Effect::HumanAlert {
+                    code,
+                    message,
+                    proposal_id,
+                    seq,
+                } => {
+                    warn!(code, message, proposal_id = ?proposal_id, seq, "HUMAN ALERT recorded");
+                    let _ = self.store.record_alert(
+                        code,
+                        message,
+                        proposal_id.as_ref(),
+                        *seq,
+                        event.timestamp,
+                    );
+                }
+                Effect::DispatchAction(action_cmd) => {
+                    if !paused_now {
+                        to_dispatch.push(action_cmd.clone());
+                    }
+                }
+            }
+        }
+
+        for action_cmd in to_dispatch {
+            self.spawn_action_dispatch(action_cmd);
+        }
+
+        Ok((
+            CommitResult {
+                event,
+                event_hash: ev_hash,
+                effects,
+            },
+            proposal_resolved,
+            resumed_from_pause,
+            sanctioned_agents_changed,
+        ))
+    }
+
+    /// Validate, durably persist, apply, and process effects for any `SignedCommand`
+    /// (`Agent`, `HumanRoot`, or `Server`), triggering immediate sanctioned-juror swaps
+    /// and post-resolution / periodic SLH-DSA checkpoints.
+    pub async fn submit_signed_command(
+        self: &Arc<Self>,
+        cmd: SignedCommand,
+        now: i64,
+    ) -> McpResult<CommitResult> {
+        let (commit_res, proposal_resolved, resumed_from_pause, sanctioned_agents_changed) =
+            self.commit_command_once(cmd, now).await?;
+
+        if resumed_from_pause {
+            self.spawn_pending_effect_recovery();
+        }
+
+        // Immediate VoterSanctioned replacement for any unvoted sortition juror (§4.3).
+        if sanctioned_agents_changed {
+            let _ = self
+                .replace_eligible_jurors(commit_res.event.timestamp, true)
+                .await;
+        }
+
+        // Post-resolution or event-count-threshold SLH-DSA Checkpoint (§6.2).
+        if commit_res.event.command.kind != EventKind::Checkpoint {
+            let last_seq = self.state.read().unwrap().last_seq;
+            let last_covers = self.last_checkpoint_covers_seq.load(Ordering::SeqCst);
+            let delta = last_seq.saturating_sub(last_covers);
+            if proposal_resolved
+                || (self.scheduler_cfg.checkpoint_every_n_events > 0
+                    && delta >= self.scheduler_cfg.checkpoint_every_n_events)
+            {
+                let _ = self.emit_checkpoint(commit_res.event.timestamp).await;
+            }
+        }
+
+        Ok(commit_res)
+    }
+
+    /// Author and commit a `Server`-signed operational command (ML-DSA-65).
+    pub async fn submit_server_operational<T: Serialize>(
+        self: &Arc<Self>,
+        kind: EventKind,
+        payload: &T,
+        now: i64,
+    ) -> McpResult<CommitResult> {
+        let (nonce, recent_cp) = {
+            let st = self.state.read().unwrap();
+            (
+                st.expected_next_nonce(&EventAuthor::Server),
+                st.latest_checkpoint_hash()
+                    .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
+            )
+        };
+        let mut cmd = SignedCommand {
+            author: EventAuthor::Server,
+            author_nonce: nonce,
+            recent_checkpoint: recent_cp,
+            kind,
+            payload: CanonicalBytes(to_canonical_cbor(payload)?),
+            author_sig: PqcSignature::MlDsa65(Vec::new()),
+        };
+        self.server_op_key.sign_command(&mut cmd)?;
+        let (commit_res, proposal_resolved, _, sanctioned_changed) =
+            self.commit_command_once(cmd, now).await?;
+
+        if sanctioned_changed && kind != EventKind::JurorReplaced {
+            let _ = self
+                .replace_eligible_jurors(commit_res.event.timestamp, true)
+                .await;
+        }
+        if proposal_resolved {
+            let _ = self.emit_checkpoint(commit_res.event.timestamp).await;
+        }
+        Ok(commit_res)
+    }
+
+    /// Author and commit a `Server`-signed SLH-DSA `Checkpoint` event (§6.2).
+    pub async fn emit_checkpoint(self: &Arc<Self>, now: i64) -> McpResult<CommitResult> {
+        let (nonce, recent_cp, body) = {
+            let st = self.state.read().unwrap();
+            let body = CheckpointBody {
+                checkpoint_id: st.last_checkpoint_id + 1,
+                covers_seq: st.last_seq,
+                covers_head_hash: st.head_hash.0,
+                state_root_hash: st.state_root_hash()?,
+            };
+            (
+                st.expected_next_nonce(&EventAuthor::Server),
+                st.latest_checkpoint_hash()
+                    .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
+                body,
+            )
+        };
+        let mut cmd = SignedCommand {
+            author: EventAuthor::Server,
+            author_nonce: nonce,
+            recent_checkpoint: recent_cp,
+            kind: EventKind::Checkpoint,
+            payload: CanonicalBytes(to_canonical_cbor(&body)?),
+            author_sig: PqcSignature::SlhDsa(Vec::new()),
+        };
+        self.server_cp_key.sign_command(&mut cmd)?;
+        let (commit_res, _, _, _) = self.commit_command_once(cmd, now).await?;
+        Ok(commit_res)
+    }
+
+    // -----------------------------------------------------------------------
+    // Background Scheduler (§4.3, §6.2, §9 #4)
+    // -----------------------------------------------------------------------
+
+    /// Spawn the background scheduler loop (TTL expiry, juror replacements,
+    /// suspension expiry, periodic SLH-DSA checkpoints).
+    pub fn spawn_scheduler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let runtime = Arc::clone(self);
+        let interval = runtime.scheduler_cfg.tick_interval;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                ticker.tick().await;
+                let now = unix_now_secs();
+                if let Err(e) = runtime.scheduler_tick(now).await {
+                    warn!(error = %e, "scheduler tick encountered error");
+                }
+            }
+        })
+    }
+
+    /// Deterministic single scheduler pass at timestamp `now` (callable directly from tests!).
+    pub async fn scheduler_tick(self: &Arc<Self>, now: i64) -> McpResult<SchedulerTickSummary> {
+        let mut summary = SchedulerTickSummary::default();
+
+        // 1. Lift expired temporary suspensions (`SuspensionLifted`).
+        let expired_suspensions: Vec<AgentId> = {
+            let st = self.state.read().unwrap();
+            st.org_graph
+                .agents
+                .iter()
+                .filter_map(|(aid, node)| match node.status {
+                    AgentStatus::Suspended { until } if now >= until => Some(aid.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for agent_id in expired_suspensions {
+            if self
+                .submit_server_operational(
+                    EventKind::SuspensionLifted,
+                    &SuspensionLiftedPayload { agent_id },
+                    now,
+                )
+                .await
+                .is_ok()
+            {
+                summary.suspensions_lifted += 1;
+            }
+        }
+
+        // 2. Replace silent or sanctioned unvoted sortition jurors (`JurorReplaced`).
+        summary.jurors_replaced += self.replace_eligible_jurors(now, false).await?;
+
+        // 3. Expire proposals past `stage_expires_at` (`ProposalExpired`).
+        let expired_proposals: Vec<ProposalId> = {
+            let st = self.state.read().unwrap();
+            st.proposals
+                .values()
+                .filter(|p| p.status.is_pending() && now >= p.stage_expires_at)
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        for proposal_id in expired_proposals {
+            if self
+                .submit_server_operational(
+                    EventKind::ProposalExpired,
+                    &ProposalExpiredPayload { proposal_id },
+                    now,
+                )
+                .await
+                .is_ok()
+            {
+                summary.proposals_expired += 1;
+            }
+        }
+
+        // 4. Periodic SLH-DSA checkpoint if interval elapsed and new events exist.
+        let (last_seq, last_covers, last_cp_at) = {
+            let st = self.state.read().unwrap();
+            (
+                st.last_seq,
+                self.last_checkpoint_covers_seq.load(Ordering::SeqCst),
+                self.last_checkpoint_at.load(Ordering::SeqCst),
+            )
+        };
+        if last_seq > last_covers
+            && self.scheduler_cfg.checkpoint_interval_secs > 0
+            && now.saturating_sub(last_cp_at) >= self.scheduler_cfg.checkpoint_interval_secs
+            && self.emit_checkpoint(now).await.is_ok()
+        {
+            summary.checkpoints_emitted += 1;
+        }
+
+        Ok(summary)
+    }
+
+    async fn replace_eligible_jurors(
+        self: &Arc<Self>,
+        now: i64,
+        sanctioned_only: bool,
+    ) -> McpResult<usize> {
+        let mut replaced_count = 0usize;
+
+        // Loop because each replacement updates state & `ever_seated`.
+        loop {
+            let next_action = {
+                let st = self.state.read().unwrap();
+                let constitution = st.constitution()?;
+                find_next_juror_replacement(&st, constitution, &self.engine, now, sanctioned_only)
+            };
+
+            match next_action {
+                NextJurorAction::None => break,
+                NextJurorAction::Replace(payload) => {
+                    let (nonce, recent_cp) = {
+                        let st = self.state.read().unwrap();
+                        (
+                            st.expected_next_nonce(&EventAuthor::Server),
+                            st.latest_checkpoint_hash().ok_or_else(|| {
+                                McpError::Storage("missing recent checkpoint".into())
+                            })?,
+                        )
+                    };
+                    let mut cmd = SignedCommand {
+                        author: EventAuthor::Server,
+                        author_nonce: nonce,
+                        recent_checkpoint: recent_cp,
+                        kind: EventKind::JurorReplaced,
+                        payload: CanonicalBytes(to_canonical_cbor(&payload)?),
+                        author_sig: PqcSignature::MlDsa65(Vec::new()),
+                    };
+                    self.server_op_key.sign_command(&mut cmd)?;
+                    match self.commit_command_once(cmd, now).await {
+                        Ok(_) => replaced_count += 1,
+                        Err(e) => {
+                            warn!(error = %e, "JurorReplaced submission failed");
+                            break;
+                        }
+                    }
+                }
+                NextJurorAction::ReserveExhausted {
+                    proposal_id,
+                    sub_policy_id,
+                    quorum_unreachable,
+                    seq,
+                } => {
+                    if quorum_unreachable {
+                        let key = (proposal_id.clone(), sub_policy_id.clone());
+                        let should_alert = self.exhausted_alerts_sent.lock().unwrap().insert(key);
+                        if should_alert {
+                            let msg = format!(
+                                "Sortition reserve exhausted on proposal `{proposal_id}` leaf `{sub_policy_id}` and remaining active seats cannot reach quorum"
+                            );
+                            warn!("{msg}");
+                            let _ = self.store.record_alert(
+                                "sortition_reserve_exhausted",
+                                &msg,
+                                Some(&proposal_id),
+                                seq,
+                                now,
+                            );
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        Ok(replaced_count)
+    }
+}
+
+/// Summary of actions taken during a single `scheduler_tick`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerTickSummary {
+    pub suspensions_lifted: usize,
+    pub jurors_replaced: usize,
+    pub proposals_expired: usize,
+    pub checkpoints_emitted: usize,
+}
+
+enum NextJurorAction {
+    None,
+    Replace(JurorReplacedPayload),
+    ReserveExhausted {
+        proposal_id: ProposalId,
+        sub_policy_id: SubPolicyId,
+        quorum_unreachable: bool,
+        seq: u64,
+    },
+}
+
+fn find_next_juror_replacement(
+    state: &State,
+    constitution: &governor_core::Constitution,
+    engine: &GovernorEngine,
+    now: i64,
+    sanctioned_only: bool,
+) -> NextJurorAction {
+    let mut exhausted: Option<NextJurorAction> = None;
+
+    for proposal in state.proposals.values() {
+        if !proposal.status.is_pending() {
+            continue;
+        }
+        let Some(spec) = constitution.actions.get(&proposal.action_type) else {
+            continue;
+        };
+        let Some(seed) = proposal.sortition_seed.map(|h| h.0) else {
+            continue;
+        };
+        let t_replace = constitution.resolved_t_replace(spec) as i64;
+
+        for (sub_id, leaf_state) in proposal.active_leaves() {
+            let Some(ref sort) = leaf_state.sortition else {
+                continue;
+            };
+            let Some(leaf_spec) = spec.policy.find_stage_leaf(proposal.active_stage, sub_id) else {
+                continue;
+            };
+
+            for old_juror in leaf_state.weights.keys() {
+                if leaf_state.ballots.contains_key(old_juror) {
+                    continue;
+                }
+                let reason = match state.org_graph.agents.get(old_juror) {
+                    Some(node) if !node.status.is_active() => {
+                        Some(JurorReplacementReason::VoterSanctioned)
+                    }
+                    Some(_) if !sanctioned_only => {
+                        let assigned_at = sort.seat_assigned_at.get(old_juror).copied().unwrap_or(now);
+                        if now.saturating_sub(assigned_at) >= t_replace {
+                            Some(JurorReplacementReason::SilentTimeout)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let Some(reason) = reason else {
+                    continue;
+                };
+
+                let mut reserve = state
+                    .org_graph
+                    .active_members_of_group(leaf_spec.target_group());
+                for ex in &proposal.excluded_voters {
+                    reserve.remove(ex);
+                }
+                for seated in &sort.ever_seated {
+                    reserve.remove(seated);
+                }
+
+                let ranked = rank_sortition_candidates(&seed, &proposal.id, sub_id, &reserve);
+                if let Some(new_juror) = ranked.into_iter().next() {
+                    return NextJurorAction::Replace(JurorReplacedPayload {
+                        proposal_id: proposal.id.clone(),
+                        sub_policy_id: sub_id.clone(),
+                        old_juror: old_juror.clone(),
+                        new_juror,
+                        reason,
+                    });
+                } else if exhausted.is_none() {
+                    let can_pass = sortition_leaf_can_still_pass(
+                        state,
+                        engine,
+                        spec,
+                        sub_id,
+                        proposal.active_stage,
+                        leaf_state,
+                    );
+                    exhausted = Some(NextJurorAction::ReserveExhausted {
+                        proposal_id: proposal.id.clone(),
+                        sub_policy_id: sub_id.clone(),
+                        quorum_unreachable: !can_pass,
+                        seq: state.last_seq,
+                    });
+                }
+            }
+        }
+    }
+
+    exhausted.unwrap_or(NextJurorAction::None)
+}
+
+/// Helper: extract all `Checkpoint` events with raw `covers_seq`/`state_root_hash` for the admin/auditor API.
+pub fn extract_raw_checkpoints(events: &[Event]) -> McpResult<Vec<AdminCheckpointRecord>> {
+    let mut out = Vec::new();
+    for ev in events {
+        if ev.command.kind == EventKind::Checkpoint {
+            let body: CheckpointBody = from_cbor(ev.command.payload.as_slice())?;
+            let cp_hash = canonical_hash(&body)?;
+            out.push(AdminCheckpointRecord {
+                seq: ev.seq,
+                timestamp: ev.timestamp,
+                checkpoint_id: body.checkpoint_id,
+                covers_seq: body.covers_seq,
+                covers_head_hash_hex: hex::encode(body.covers_head_hash),
+                state_root_hash_hex: hex::encode(body.state_root_hash),
+                checkpoint_hash_hex: hex::encode(cp_hash),
+                event_hash_hex: hex::encode(event_hash(ev)?),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminCheckpointRecord {
+    pub seq: u64,
+    pub timestamp: i64,
+    pub checkpoint_id: u64,
+    pub covers_seq: u64,
+    pub covers_head_hash_hex: String,
+    pub state_root_hash_hex: String,
+    pub checkpoint_hash_hex: String,
+    pub event_hash_hex: String,
+}

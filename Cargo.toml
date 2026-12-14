@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/governor-core",
     "crates/governor-std",
+    "crates/governor-mcp",
 ]
 
 [workspace.package]
@@ -11,15 +12,30 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
 blake3 = "1.8"
 ciborium = "0.2"
+clap = { version = "4.5", features = ["derive", "env"] }
+getrandom = "0.4"
+hex = "0.4"
 ml-dsa = "0.1"
 proptest = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.11"
 slh-dsa = "0.2"
 thiserror = "2.0"
+tokio = { version = "1.45", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+zeroize = { version = "1.9", features = ["derive"] }
 
 [profile.dev.package.slh-dsa]
 opt-level = 3
