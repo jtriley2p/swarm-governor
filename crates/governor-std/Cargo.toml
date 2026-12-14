@@ -1,0 +1,16 @@
+[package]
+name = "governor-std"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standard library of deterministic governance plugins (voting rules, action modules, weight resolvers, and proposal guards) for governor-core."
+
+[dependencies]
+governor-core = { path = "../governor-core" }
+serde.workspace = true
+
+[dev-dependencies]
+governor-core = { path = "../governor-core", features = ["test-utils"] }
+ml-dsa = { workspace = true, default-features = false, features = ["alloc"] }
+proptest.workspace = true
+slh-dsa.workspace = true

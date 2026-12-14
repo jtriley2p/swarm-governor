@@ -3,11 +3,10 @@
 use thiserror::Error;
 
 use crate::types::{
-    ActionType, AgentId, BallotChoice, CommandId, EventKind, GroupId, KeyId, ProposalId,
-    SubPolicyId,
+    ActionType, AgentId, CommandId, EventKind, GroupId, KeyId, ProposalId, SubPolicyId,
 };
 
-/// All errors returned by the deterministic governance core.
+/// All errors returned by the deterministic governance core and registered plugins.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum GovernorError {
     // --- Lifecycle & Initialization ---
@@ -19,6 +18,26 @@ pub enum GovernorError {
     SystemPaused,
     #[error("governance system is not currently paused")]
     SystemNotPaused,
+
+    // --- Plugin Registry & Manifest ---
+    #[error("missing required plugin `{0}`")]
+    MissingPlugin(String),
+    #[error("plugin version mismatch for `{id}`: expected `{expected}`, got `{got}`")]
+    PluginVersionMismatch {
+        id: String,
+        expected: String,
+        got: String,
+    },
+    #[error("invalid plugin config for `{plugin}`: {message}")]
+    InvalidPluginConfig { plugin: String, message: String },
+    #[error("action module `{module}` rejected command: {message}")]
+    ActionRejected { module: String, message: String },
+    #[error("proposal guard `{guard}` rejected proposal: {message}")]
+    GuardRejected {
+        guard: String,
+        message: String,
+        retry_after: Option<i64>,
+    },
 
     // --- Canonical Encoding & Serialization ---
     #[error("canonical CBOR encoding error: {0}")]
@@ -86,7 +105,7 @@ pub enum GovernorError {
     #[error("invalid policy tree: {0}")]
     InvalidPolicy(String),
 
-    // --- Agent Status & Sanctions ---
+    // --- Agent Lifecycle Status ---
     #[error("agent `{0}` is not Active")]
     AgentNotActive(AgentId),
     #[error("agent `{0}` is permanently Expelled")]
@@ -100,7 +119,7 @@ pub enum GovernorError {
         now: i64,
     },
 
-    // --- Proposals & Docket Protections ---
+    // --- Proposals & Kernel Safety Valve ---
     #[error("unknown action type: {0}")]
     UnknownAction(ActionType),
     #[error("agent `{agent}` is not authorized to propose action `{action}`")]
@@ -109,14 +128,6 @@ pub enum GovernorError {
     InvalidParams(String),
     #[error("insufficient eligible voters for policy leaf `{0}`")]
     InsufficientEligibleVoters(SubPolicyId),
-    #[error("duplicate PENDING proposal with same dedup_key for action `{0}`")]
-    DuplicatePendingDedupKey(ActionType),
-    #[error("active proposal cap exceeded for agent `{0}`")]
-    ActiveProposalCapExceeded(AgentId),
-    #[error("post-failure cooldown active until {retry_after}")]
-    CooldownActive { retry_after: i64 },
-    #[error("invalid supersedes reference: {0}")]
-    InvalidSupersedes(String),
     #[error("escalation rate limit exceeded; retry after {retry_after}")]
     EscalationRateLimited { retry_after: i64 },
     #[error("human escalation is disabled by constitution")]
@@ -156,13 +167,10 @@ pub enum GovernorError {
         proposal: ProposalId,
         sub_policy_id: SubPolicyId,
     },
-    #[error("ballot choice `{choice:?}` is not permitted for this policy (allowed: {allowed:?})")]
-    InvalidBallotChoice {
-        choice: BallotChoice,
-        allowed: Vec<BallotChoice>,
-    },
-    #[error("non-empty reason is required for `{0:?}`")]
-    MissingReason(BallotChoice),
+    #[error("invalid ballot: {0}")]
+    InvalidBallot(String),
+    #[error("non-empty reason is required for ballot `{0}`")]
+    MissingReason(String),
     #[error("reason exceeds max_reason_bytes ({len} > {max})")]
     ReasonTooLong { len: usize, max: usize },
 

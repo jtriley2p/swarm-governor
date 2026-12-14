@@ -1,0 +1,167 @@
+//! `std.register_agent` — agent-governed registration with non-`JuryPool` `allowed_groups` guardrail.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use governor_core::payloads::RegisterAgentPayload;
+use governor_core::{
+    ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
+    Effect, ExecutionContext, GovernorError, GroupId, PluginSpec, PqcPublicKey, ProposalState,
+    State, TypedParams, TypedValue, from_cbor, to_canonical_cbor,
+};
+use serde::{Deserialize, Serialize};
+
+pub const ACTION_REGISTER_AGENT: &str = "std.register_agent";
+
+/// Per-action config for `std.register_agent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterAgentActionConfig {
+    /// Explicit allowlist of non-`JuryPool` groups an agent-governed registration may assign.
+    #[serde(default)]
+    pub allowed_groups: BTreeSet<GroupId>,
+}
+
+impl RegisterAgentActionConfig {
+    pub fn spec(allowed_groups: BTreeSet<GroupId>) -> Result<PluginSpec, GovernorError> {
+        PluginSpec::from_config(ACTION_REGISTER_AGENT, &Self { allowed_groups })
+    }
+}
+
+struct ParsedRegisterAgentParams {
+    agent_id: AgentId,
+    pubkey: PqcPublicKey,
+    groups: BTreeSet<GroupId>,
+}
+
+impl ParsedRegisterAgentParams {
+    fn parse(params: &TypedParams) -> Result<Self, GovernorError> {
+        let agent_id = match params.get("agent_id") {
+            Some(TypedValue::AgentId(aid)) if !aid.as_str().trim().is_empty() => aid.clone(),
+            _ => {
+                return Err(GovernorError::InvalidParams(
+                    "std.register_agent requires non-empty `agent_id`".into(),
+                ));
+            }
+        };
+        let pubkey_bytes = match params.get("pubkey") {
+            Some(TypedValue::Bytes(b)) if !b.is_empty() => b.clone(),
+            _ => {
+                return Err(GovernorError::InvalidParams(
+                    "std.register_agent requires non-empty `pubkey` bytes".into(),
+                ));
+            }
+        };
+        let groups = match params.get("groups") {
+            Some(TypedValue::StringList(gs)) => gs.iter().cloned().map(GroupId::new).collect(),
+            _ => BTreeSet::new(),
+        };
+        Ok(Self {
+            agent_id,
+            pubkey: PqcPublicKey::MlDsa65(pubkey_bytes),
+            groups,
+        })
+    }
+}
+
+/// Standard agent-governed registration [`ActionModule`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RegisterAgentActionModule;
+
+impl ActionModule for RegisterAgentActionModule {
+    fn id(&self) -> &'static str {
+        ACTION_REGISTER_AGENT
+    }
+
+    fn compile_action_config(&self, raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+        let cfg: RegisterAgentActionConfig = if raw.is_null() {
+            RegisterAgentActionConfig::default()
+        } else {
+            raw.deserialize_into()
+                .map_err(|e| GovernorError::InvalidPluginConfig {
+                    plugin: self.id().to_owned(),
+                    message: e.to_string(),
+                })?
+        };
+        Ok(CanonicalBytes(to_canonical_cbor(&cfg)?))
+    }
+
+    fn validate_action_spec(
+        &self,
+        constitution: &Constitution,
+        action_type: &ActionType,
+        spec: &ActionSpec,
+    ) -> Result<(), GovernorError> {
+        let cfg: RegisterAgentActionConfig =
+            from_cbor(spec.module.config.as_slice()).map_err(|e| {
+                GovernorError::InvalidPluginConfig {
+                    plugin: self.id().to_owned(),
+                    message: e.to_string(),
+                }
+            })?;
+        for g in &cfg.allowed_groups {
+            constitution.swarm_graph_genesis.ensure_concrete_group(g)?;
+            if constitution.swarm_graph_genesis.is_or_under_jury_pool(g) {
+                return Err(GovernorError::ImmutableGraphGuardrail(format!(
+                    "std.register_agent `{action_type}` allowed_groups cannot contain JuryPool group `{g}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_proposal(
+        &self,
+        state: &State,
+        spec: &ActionSpec,
+        _proposer: &AgentId,
+        params: &TypedParams,
+    ) -> Result<(), GovernorError> {
+        let cfg: RegisterAgentActionConfig = from_cbor(spec.module.config.as_slice())?;
+        let parsed = ParsedRegisterAgentParams::parse(params)?;
+
+        for gid in &parsed.groups {
+            if !cfg.allowed_groups.contains(gid) {
+                return Err(GovernorError::ImmutableGraphGuardrail(format!(
+                    "group `{gid}` is not in action allowed_groups"
+                )));
+            }
+        }
+        if state.org_graph.agents.contains_key(&parsed.agent_id) {
+            return Err(GovernorError::DuplicateAgent(parsed.agent_id));
+        }
+        state.validate_new_agent_pubkey(&parsed.pubkey)?;
+        Ok(())
+    }
+
+    fn execute(
+        &self,
+        state: &mut State,
+        ctx: &ExecutionContext<'_>,
+        spec: &ActionSpec,
+        proposal: &ProposalState,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), GovernorError> {
+        let cfg: RegisterAgentActionConfig = from_cbor(spec.module.config.as_slice())?;
+        let parsed = ParsedRegisterAgentParams::parse(&proposal.params)?;
+        let reg = RegisterAgentPayload {
+            agent_id: parsed.agent_id,
+            pubkey: parsed.pubkey,
+            groups: parsed.groups,
+            metadata: BTreeMap::new(),
+        };
+        // If concurrent mutations made registration invalid (e.g., duplicate key or new isolation),
+        // emit a human alert rather than failing replay of an already-decided vote.
+        if let Err(err) = state.register_agent(reg, Some(&cfg.allowed_groups)) {
+            effects.push(Effect::HumanAlert {
+                code: "register_agent_conflict".into(),
+                message: format!(
+                    "passed RegisterAgent proposal `{}` could not be applied: {err}",
+                    proposal.id
+                ),
+                proposal_id: Some(proposal.id.clone()),
+                seq: ctx.resolving_seq,
+            });
+        }
+        Ok(())
+    }
+}

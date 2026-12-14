@@ -3,12 +3,17 @@
 //! Zero floating-point arithmetic is used anywhere in `governor-core`.
 
 use core::fmt;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::GovernorError;
 
 /// Fixed-point voter/authority weight scaled by `10^6` (`1.0 == Weight(1_000_000)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// Serializes compactly as its raw scaled `u64` in Canonical CBOR, and deserializes from
+/// either a raw scaled `u64` or an exact decimal string (e.g., `"10.0"`, `"1.5"`).
+/// Floating-point inputs are strictly rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Weight(pub u64);
 
@@ -58,16 +63,60 @@ impl Weight {
     }
 }
 
+impl<'de> Deserialize<'de> for Weight {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WeightVisitor;
+
+        impl<'de> Visitor<'de> for WeightVisitor {
+            type Value = Weight;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a raw scaled u64 weight or an exact decimal string like \"1.5\"")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Weight(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v)
+                    .map(Weight)
+                    .map_err(|_| E::custom(format!("weight must be non-negative, got {v}")))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Weight::parse_decimal(v).map_err(E::custom)
+            }
+
+            fn visit_f32<E: de::Error>(self, _v: f32) -> Result<Self::Value, E> {
+                Err(E::custom("floating-point values are forbidden in Weight"))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Err(E::custom("floating-point values are forbidden in Weight"))
+            }
+        }
+
+        deserializer.deserialize_any(WeightVisitor)
+    }
+}
+
+/// Format a scaled `u128` weight accumulator (scaled by `Weight::SCALE == 10^6`) as an exact decimal string.
+pub fn format_scaled_u128(val: u128) -> String {
+    let scale = Weight::SCALE as u128;
+    let whole = val / scale;
+    let frac = val % scale;
+    if frac == 0 {
+        format!("{whole}")
+    } else {
+        let s = format!("{frac:06}");
+        format!("{whole}.{}", s.trim_end_matches('0'))
+    }
+}
+
 impl fmt::Display for Weight {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let whole = self.0 / Self::SCALE;
-        let frac = self.0 % Self::SCALE;
-        if frac == 0 {
-            write!(f, "{whole}")
-        } else {
-            let s = format!("{frac:06}");
-            write!(f, "{whole}.{}", s.trim_end_matches('0'))
-        }
+        f.write_str(&format_scaled_u128(self.as_u128()))
     }
 }
 
@@ -77,7 +126,11 @@ impl fmt::Display for Weight {
 /// - `den > 0`
 /// - `num <= den`
 /// - `gcd(num, den) == 1` (with `0` canonically normalized to `0/1`)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Serializes as `{ num, den }` in Canonical CBOR, and deserializes from `{ num, den }`,
+/// exact fraction/decimal strings (`"2/3"`, `"0.6"`), or exact integers `0` / `1`.
+/// Floating-point inputs are strictly rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct Ratio {
     num: u64,
     den: u64,
@@ -242,6 +295,79 @@ impl Ratio {
         } else {
             self.met_inclusive(approve, eligible)
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for Ratio {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RatioVisitor;
+
+        impl<'de> Visitor<'de> for RatioVisitor {
+            type Value = Ratio;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ratio string (e.g. \"2/3\" or \"0.6\"), integer 0 or 1, or { num, den } map")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ratio::parse(v).map_err(E::custom)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                match v {
+                    0 => Ok(Ratio::ZERO),
+                    1 => Ok(Ratio::ONE),
+                    other => Err(E::custom(format!("ratio integer must be 0 or 1, got {other}"))),
+                }
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                match v {
+                    0 => Ok(Ratio::ZERO),
+                    1 => Ok(Ratio::ONE),
+                    other => Err(E::custom(format!("ratio integer must be 0 or 1, got {other}"))),
+                }
+            }
+
+            fn visit_f32<E: de::Error>(self, _v: f32) -> Result<Self::Value, E> {
+                Err(E::custom("floating-point values are forbidden in Ratio"))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Err(E::custom("floating-point values are forbidden in Ratio"))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut num: Option<u64> = None;
+                let mut den: Option<u64> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "num" => {
+                            if num.is_some() {
+                                return Err(de::Error::duplicate_field("num"));
+                            }
+                            num = Some(map.next_value()?);
+                        }
+                        "den" => {
+                            if den.is_some() {
+                                return Err(de::Error::duplicate_field("den"));
+                            }
+                            den = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(other, &["num", "den"]));
+                        }
+                    }
+                }
+                let num = num.ok_or_else(|| de::Error::missing_field("num"))?;
+                let den = den.ok_or_else(|| de::Error::missing_field("den"))?;
+                let ratio = Ratio { num, den };
+                ratio.validate().map_err(de::Error::custom)?;
+                Ok(ratio)
+            }
+        }
+
+        deserializer.deserialize_any(RatioVisitor)
     }
 }
 

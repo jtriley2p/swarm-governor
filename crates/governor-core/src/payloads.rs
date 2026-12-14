@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::constitution::Constitution;
 use crate::graph::HumanGraphMutation;
+use crate::plugin::BallotValue;
 use crate::types::{
-    ActionOutcomeStatus, ActionType, AgentId, BallotChoice, CommandId, EvidenceRef, GroupId,
+    ActionOutcomeStatus, ActionType, AgentId, CommandId, EvidenceRef, GroupId,
     JurorReplacementReason, PqcPublicKey, ProposalId, SubPolicyId, TypedParams,
 };
 
@@ -64,7 +65,7 @@ pub struct ProposalPayload {
 pub struct VotePayload {
     pub proposal_id: ProposalId,
     pub sub_policy_id: Option<SubPolicyId>,
-    pub choice: BallotChoice,
+    pub value: BallotValue,
     pub reason: Option<String>,
 }
 

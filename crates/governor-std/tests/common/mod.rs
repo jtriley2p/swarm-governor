@@ -1,12 +1,19 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use governor_core::crypto::MockPqcVerifier;
 use governor_core::payloads::GenesisPayload;
 use governor_core::*;
+use governor_std::{
+    ActiveProposalCapConfig, CooldownAndRevisionsConfig, DEFAULT_COOLDOWN_SECS,
+    DEFAULT_MAX_ACTIVE_PROPOSALS, DEFAULT_MAX_REVISIONS, DEFAULT_REVISION_WINDOW_SECS,
+    standard_engine,
+};
 
 pub struct TestHarness {
+    pub engine: GovernorEngine,
     pub state: State,
     pub events: Vec<Event>,
     pub root_key_id: KeyId,
@@ -20,6 +27,27 @@ pub struct TestHarness {
 
 impl TestHarness {
     pub fn new(
+        constitution: Constitution,
+        root_key_id: KeyId,
+        root_pk: PqcPublicKey,
+        server_pk: PqcPublicKey,
+        server_cp_pk: PqcPublicKey,
+        start_now: i64,
+    ) -> Self {
+        let engine = standard_engine(Arc::new(MockPqcVerifier));
+        Self::with_engine(
+            engine,
+            constitution,
+            root_key_id,
+            root_pk,
+            server_pk,
+            server_cp_pk,
+            start_now,
+        )
+    }
+
+    pub fn with_engine(
+        engine: GovernorEngine,
         mut constitution: Constitution,
         root_key_id: KeyId,
         root_pk: PqcPublicKey,
@@ -38,6 +66,9 @@ impl TestHarness {
             .insert(root_key_id.clone(), root_pk.clone());
         constitution.server_pubkey = server_pk.clone();
         constitution.server_checkpoint_pubkey = server_cp_pk.clone();
+        if constitution.plugin_manifest.is_empty() {
+            engine.populate_manifest(&mut constitution).unwrap();
+        }
 
         let payload = CanonicalBytes(to_canonical_cbor(&GenesisPayload { constitution }).unwrap());
         let mut cmd = SignedCommand {
@@ -50,13 +81,13 @@ impl TestHarness {
         };
         MockPqcVerifier::sign_command(&mut cmd, &root_pk).unwrap();
 
-        let verifier = MockPqcVerifier;
         let state = State::uninitialized();
-        let ev = ingest(&state, cmd, start_now, [0u8; 32], &verifier).unwrap();
-        let (next, effects) = apply_event(&state, &ev, &verifier).unwrap();
+        let ev = engine.ingest(&state, cmd, start_now, [0u8; 32]).unwrap();
+        let (next, effects) = engine.apply_event(&state, &ev).unwrap();
         assert!(effects.is_empty());
 
         Self {
+            engine,
             state: next,
             events: vec![ev],
             root_key_id,
@@ -80,7 +111,8 @@ impl TestHarness {
         let server_pk = MockPqcVerifier::ml_dsa_pubkey("server");
         let server_cp_pk = MockPqcVerifier::slh_dsa_pubkey("server-cp");
         let constitution = Constitution {
-            constitution_version: 1,
+            constitution_version: CONSTITUTION_VERSION,
+            plugin_manifest: PluginManifest::new(),
             human_root_pubkeys: BTreeMap::from([(root_id.clone(), root_pk.clone())]),
             server_pubkey: server_pk.clone(),
             server_checkpoint_pubkey: server_cp_pk.clone(),
@@ -91,7 +123,8 @@ impl TestHarness {
                 always_allow_human_escalation: true,
                 protected_rules: vec!["never_disable_human_escalation".into()],
             },
-            operational_params_genesis: OperationalParams::default(),
+            module_genesis: BTreeMap::new(),
+            default_guards: standard_default_guards(),
             actions,
         };
         Self::new(
@@ -135,8 +168,8 @@ impl TestHarness {
         };
         MockPqcVerifier::sign_command(&mut cmd, &pk)?;
         let entropy = self.next_entropy();
-        let ev = ingest(&self.state, cmd, self.now, entropy, &MockPqcVerifier)?;
-        let (next, effects) = apply_event(&self.state, &ev, &MockPqcVerifier)?;
+        let ev = self.engine.ingest(&self.state, cmd, self.now, entropy)?;
+        let (next, effects) = self.engine.apply_event(&self.state, &ev)?;
         self.state = next;
         self.events.push(ev.clone());
         Ok((ev, effects))
@@ -155,13 +188,25 @@ impl TestHarness {
     }
 
     pub fn verify_full_replay(&self) {
-        let replayed = verify_event_chain(&self.events, &MockPqcVerifier).unwrap();
+        let replayed = self.engine.verify_event_chain(&self.events).unwrap();
         assert_eq!(
             replayed.state_root_hash().unwrap(),
             self.state.state_root_hash().unwrap()
         );
         assert_eq!(replayed, self.state);
     }
+}
+
+pub fn standard_default_guards() -> Vec<PluginSpec> {
+    vec![
+        ActiveProposalCapConfig::spec(DEFAULT_MAX_ACTIVE_PROPOSALS).unwrap(),
+        CooldownAndRevisionsConfig::spec(
+            DEFAULT_COOLDOWN_SECS,
+            DEFAULT_MAX_REVISIONS,
+            DEFAULT_REVISION_WINDOW_SECS,
+        )
+        .unwrap(),
+    ]
 }
 
 pub fn add_group(graph: &mut OrgGraph, id: &str, kind: GroupKind) {

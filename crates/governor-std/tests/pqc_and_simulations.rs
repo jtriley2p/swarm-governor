@@ -1,14 +1,16 @@
 //! Real NIST PQC (`ML-DSA-65` + `SLH-DSA-SHA2-128s`) end-to-end verification tests
-//! and in-memory paper scenario simulations (Phase 1 Milestone #6).
+//! and in-memory paper scenario simulations running through `governor_std::standard_engine`.
 
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use common::{TestHarness, add_agent, add_group, sanction_schema};
 use governor_core::crypto::MockPqcVerifier;
 use governor_core::payloads::*;
 use governor_core::*;
+use governor_std::*;
 use ml_dsa::{KeyExport, Keypair, MlDsa65, Seed, Signer as MlSigner, SigningKey as MlSigningKey};
 use slh_dsa::{Sha2_128s, SigningKey as SlhSigningKey};
 
@@ -26,8 +28,6 @@ fn sign_slh_dsa(cmd: &mut SignedCommand, sk: &SlhSigningKey<Sha2_128s>) {
 
 #[test]
 fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
-    // Deterministically generate real FIPS-205 SLH-DSA-SHA2-128s keys (HumanRoot & Server Checkpoint)
-    // and real FIPS-204 ML-DSA-65 keys (Server Operational & 3 Agents).
     let root_sk =
         SlhSigningKey::<Sha2_128s>::slh_keygen_internal(&[1u8; 16], &[2u8; 16], &[3u8; 16]);
     let root_pk = PqcPublicKey::SlhDsa(root_sk.verifying_key().to_vec());
@@ -61,20 +61,15 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
     let actions = BTreeMap::from([(
         ActionType::new("approve_doc"),
         ActionSpec {
-            kind: ActionKind::ExternalHandler {
-                handler_id: "docs.approve".into(),
-            },
+            module: ExternalHandlerConfig::spec("docs.approve").unwrap(),
             scope: None,
             proposers: GroupId::new("pod"),
             policy: Policy::Leaf(LeafPolicy::group(
                 "pod",
-                VotingRule::RelativeMajority {
-                    threshold: Ratio::HALF,
-                    quorum: Some(Ratio::HALF),
-                },
+                RelativeMajorityConfig::spec(Ratio::HALF, Some(Ratio::HALF)).unwrap(),
             )),
             exclude_voters: vec![],
-            dedup_fields: vec![],
+            guards: vec![],
             params_schema: schema,
             overrides: ActionOverrides {
                 ttl: Some(300),
@@ -85,8 +80,10 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
         },
     )]);
 
-    let constitution = Constitution {
-        constitution_version: 1,
+    let engine = standard_engine(Arc::new(RealPqcVerifier));
+    let mut constitution = Constitution {
+        constitution_version: CONSTITUTION_VERSION,
+        plugin_manifest: PluginManifest::new(),
         human_root_pubkeys: BTreeMap::from([(KeyId::new("root"), root_pk)]),
         server_pubkey: srv_pk,
         server_checkpoint_pubkey: srv_cp_pk,
@@ -97,11 +94,12 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
             always_allow_human_escalation: true,
             protected_rules: vec![],
         },
-        operational_params_genesis: OperationalParams::default(),
+        module_genesis: BTreeMap::new(),
+        default_guards: vec![],
         actions,
     };
+    engine.populate_manifest(&mut constitution).unwrap();
 
-    let verifier = RealPqcVerifier;
     let mut log = Vec::new();
     let state = State::uninitialized();
 
@@ -115,8 +113,8 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
         author_sig: PqcSignature::SlhDsa(vec![]),
     };
     sign_slh_dsa(&mut gen_cmd, &root_sk);
-    let ev0 = ingest(&state, gen_cmd, 1_000, [0u8; 32], &verifier).unwrap();
-    let (state, _) = apply_event(&state, &ev0, &verifier).unwrap();
+    let ev0 = engine.ingest(&state, gen_cmd, 1_000, [0u8; 32]).unwrap();
+    let (state, _) = engine.apply_event(&state, &ev0).unwrap();
     log.push(ev0);
 
     // 2. Proposal signed with real ML-DSA-65 by a1.
@@ -145,7 +143,7 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
         bytes[0] ^= 0xff;
     }
     assert!(matches!(
-        ingest(&state, tampered, 1_001, [0u8; 32], &verifier),
+        engine.ingest(&state, tampered, 1_001, [0u8; 32]),
         Err(GovernorError::InvalidSignature(_))
     ));
 
@@ -153,12 +151,12 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
     let mut confused = prop_cmd.clone();
     sign_slh_dsa(&mut confused, &root_sk);
     assert!(matches!(
-        ingest(&state, confused, 1_001, [0u8; 32], &verifier),
+        engine.ingest(&state, confused, 1_001, [0u8; 32]),
         Err(GovernorError::SignatureAlgorithmMismatch)
     ));
 
-    let ev1 = ingest(&state, prop_cmd, 1_001, [0u8; 32], &verifier).unwrap();
-    let (state, _) = apply_event(&state, &ev1, &verifier).unwrap();
+    let ev1 = engine.ingest(&state, prop_cmd, 1_001, [0u8; 32]).unwrap();
+    let (state, _) = engine.apply_event(&state, &ev1).unwrap();
     log.push(ev1);
     let prop_id = ProposalId::new("prop-1");
 
@@ -172,7 +170,7 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
             to_canonical_cbor(&VotePayload {
                 proposal_id: prop_id.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Approve,
+                value: BallotValue::choice("approve"),
                 reason: None,
             })
             .unwrap(),
@@ -180,8 +178,8 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
         author_sig: PqcSignature::MlDsa65(vec![]),
     };
     sign_ml_dsa(&mut v1, &a1_sk);
-    let ev2 = ingest(&state, v1, 1_002, [0u8; 32], &verifier).unwrap();
-    let (state, _) = apply_event(&state, &ev2, &verifier).unwrap();
+    let ev2 = engine.ingest(&state, v1, 1_002, [0u8; 32]).unwrap();
+    let (state, _) = engine.apply_event(&state, &ev2).unwrap();
     log.push(ev2);
 
     let mut v2 = SignedCommand {
@@ -193,7 +191,7 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
             to_canonical_cbor(&VotePayload {
                 proposal_id: prop_id.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Approve,
+                value: BallotValue::choice("approve"),
                 reason: None,
             })
             .unwrap(),
@@ -201,8 +199,8 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
         author_sig: PqcSignature::MlDsa65(vec![]),
     };
     sign_ml_dsa(&mut v2, &a2_sk);
-    let ev3 = ingest(&state, v2, 1_003, [0u8; 32], &verifier).unwrap();
-    let (state, effs) = apply_event(&state, &ev3, &verifier).unwrap();
+    let ev3 = engine.ingest(&state, v2, 1_003, [0u8; 32]).unwrap();
+    let (state, effs) = engine.apply_event(&state, &ev3).unwrap();
     log.push(ev3);
     let cmd_id = match &effs[0] {
         Effect::DispatchAction(c) => c.command_id,
@@ -226,8 +224,8 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
         author_sig: PqcSignature::MlDsa65(vec![]),
     };
     sign_ml_dsa(&mut out_cmd, &srv_sk);
-    let ev4 = ingest(&state, out_cmd, 1_004, [0u8; 32], &verifier).unwrap();
-    let (state, _) = apply_event(&state, &ev4, &verifier).unwrap();
+    let ev4 = engine.ingest(&state, out_cmd, 1_004, [0u8; 32]).unwrap();
+    let (state, _) = engine.apply_event(&state, &ev4).unwrap();
     log.push(ev4);
 
     // 5. Server Checkpoint signed with SLH-DSA-SHA2-128s.
@@ -246,19 +244,19 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
         author_sig: PqcSignature::SlhDsa(vec![]),
     };
     sign_slh_dsa(&mut cp_cmd, &srv_cp_sk);
-    let ev5 = ingest(&state, cp_cmd, 1_005, [0u8; 32], &verifier).unwrap();
-    let (state, _) = apply_event(&state, &ev5, &verifier).unwrap();
+    let ev5 = engine.ingest(&state, cp_cmd, 1_005, [0u8; 32]).unwrap();
+    let (state, _) = engine.apply_event(&state, &ev5).unwrap();
     log.push(ev5);
 
     // Full chain replay under RealPqcVerifier must match state_root_hash identically!
-    let replayed = verify_event_chain(&log, &verifier).unwrap();
+    let replayed = engine.verify_event_chain(&log).unwrap();
     assert_eq!(
         replayed.state_root_hash().unwrap(),
         state.state_root_hash().unwrap()
     );
 }
 
-/// Paper Scenario A (Sec. 5.1–5.3):
+/// Paper Scenario A:
 /// Compare a flat peer jury vs. an `IsolatedFrom` sequestered `JuryPool` under a 50% coordinated
 /// malicious worker coalition attempting to protect an exploiter from expulsion.
 #[test]
@@ -271,8 +269,6 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
             .unwrap(),
     );
 
-    // 10 workers: 5 honest (h0..h4) + 5 coordinated coalition exploiters (m0..m4) = 50% coalition.
-    // 7 independent sequestered jurors (j0..j6) isolated from workers.
     for i in 0..5 {
         for prefix in ["h", "m"] {
             let id = format!("{prefix}{i}");
@@ -295,61 +291,61 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
     }
 
     let schema = sanction_schema();
-    let no_cooldown = ActionOverrides {
+    let overrides = ActionOverrides {
         ttl: Some(300),
         ballot_visibility_after_close: Some(BallotVisibility::TallyOnly),
         early_finalize: Some(true),
-        cooldown: Some(0),
         ..Default::default()
     };
+    let guards = vec![
+        DedupKeyConfig::spec(vec!["target_agent".into()]).unwrap(),
+        CooldownAndRevisionsConfig::spec(0, DEFAULT_MAX_REVISIONS, DEFAULT_REVISION_WINDOW_SECS)
+            .unwrap(),
+    ];
     let actions = BTreeMap::from([
-        // Flat peer jury over `workers` (3/5 supermajority).
         (
             ActionType::new("peer_sanction"),
             ActionSpec {
-                kind: ActionKind::BuiltinSanction,
+                module: SanctionActionModule::action_spec(),
                 scope: None,
                 proposers: GroupId::new("workers"),
                 policy: Policy::Leaf(LeafPolicy::group(
                     "workers",
-                    VotingRule::RelativeMajority {
-                        threshold: Ratio::new(3, 5).unwrap(),
-                        quorum: Some(Ratio::HALF),
-                    },
+                    RelativeMajorityConfig::spec(Ratio::new(3, 5).unwrap(), Some(Ratio::HALF))
+                        .unwrap(),
                 )),
                 exclude_voters: vec![VoterExclusion::Proposer],
-                dedup_fields: vec!["target_agent".into()],
+                guards: guards.clone(),
                 params_schema: schema.clone(),
-                overrides: no_cooldown.clone(),
+                overrides: overrides.clone(),
             },
         ),
-        // Independent sequestered sortition jury (k=5, 3/5).
         (
             ActionType::new("independent_sanction"),
             ActionSpec {
-                kind: ActionKind::BuiltinSanction,
+                module: SanctionActionModule::action_spec(),
                 scope: None,
                 proposers: GroupId::new("workers"),
                 policy: Policy::Leaf(LeafPolicy::sortition(
                     "independent_jury",
                     5,
-                    VotingRule::RelativeMajority {
-                        threshold: Ratio::new(3, 5).unwrap(),
-                        quorum: Some(Ratio::new(3, 5).unwrap()),
-                    },
+                    RelativeMajorityConfig::spec(
+                        Ratio::new(3, 5).unwrap(),
+                        Some(Ratio::new(3, 5).unwrap()),
+                    )
+                    .unwrap(),
                 )),
                 exclude_voters: vec![VoterExclusion::Proposer],
-                dedup_fields: vec!["target_agent".into()],
+                guards,
                 params_schema: schema,
-                overrides: no_cooldown,
+                overrides,
             },
         ),
     ]);
 
     let mut h = TestHarness::new_mock(graph, actions, ConstitutionDefaults::default(), 100);
 
-    // 1. Flat peer jury: h0 proposes expelling m0. Remaining eligible workers = 4 honest (h1..h4) + 4 coalition (m1..m4).
-    //    Coordinated coalition votes Reject (4/8 = 50%), blocking the 3/5 (60%) sanction!
+    // 1. Flat peer jury: coalition blocks 3/5 sanction.
     let expel_m0 = TypedParams::from([
         (
             "target_agent".into(),
@@ -378,29 +374,25 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
             &VotePayload {
                 proposal_id: peer_pid.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Reject,
+                value: BallotValue::choice("reject"),
                 reason: None,
             },
         )
         .unwrap();
     }
-    // Coalition successfully blocked peer sanction (best possible honest approve is 4/8 < 3/5 -> early-failed!).
     assert!(matches!(
-        h.state.proposals[&peer_pid].status,
+        &h.state.proposals[&peer_pid].status,
         ProposalStatus::Resolved {
-            outcome: ResolvedOutcome::Failed {
-                reason: FailureReason::ThresholdNotMet,
-                ..
-            },
+            outcome: ResolvedOutcome::Failed(FailureOutcome { code, .. }),
             ..
-        }
+        } if code == FAILURE_THRESHOLD_NOT_MET
     ));
     assert_eq!(
         h.state.org_graph.agents[&AgentId::new("m0")].status,
         AgentStatus::Active
     );
 
-    // 2. Adjudication Separation: h0 proposes expelling m0 via sequestered `independent_jury` (sortition k=5, 3/5).
+    // 2. Independent sequestered sortition jury expels m0 reliably.
     h.now += 1;
     let (ind_ev, _) = h
         .submit(
@@ -422,7 +414,6 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
     assert_eq!(seated.len(), 5);
     assert!(seated.iter().all(|j| j.as_str().starts_with('j')));
 
-    // 3 independent jurors audit evidence and vote Approve -> m0 is reliably Expelled!
     let mut revoked = false;
     for juror in seated.iter().take(3) {
         h.now += 1;
@@ -433,7 +424,7 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
                 &VotePayload {
                     proposal_id: ind_pid.clone(),
                     sub_policy_id: None,
-                    choice: BallotChoice::Approve,
+                    value: BallotValue::choice("approve"),
                     reason: None,
                 },
             )
@@ -450,7 +441,6 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
         AgentStatus::Expelled
     );
 
-    // Full linear ledger replays identically.
     h.verify_full_replay();
 }
 
@@ -480,9 +470,7 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
     let actions = BTreeMap::from([(
         ActionType::new("federated_consent"),
         ActionSpec {
-            kind: ActionKind::ExternalHandler {
-                handler_id: "federation.adopt".into(),
-            },
+            module: ExternalHandlerConfig::spec("federation.adopt").unwrap(),
             scope: None,
             proposers: GroupId::new(ALL_ACTIVE_GROUP),
             policy: Policy::WeightedCombine(
@@ -492,7 +480,7 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
                         (
                             Policy::Leaf(LeafPolicy::group(
                                 pod,
-                                VotingRule::Sociocracy { quorum: None },
+                                SociocracyConfig::spec(None).unwrap(),
                             )),
                             Weight::ONE,
                         )
@@ -500,7 +488,7 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
                     .collect(),
             ),
             exclude_voters: vec![],
-            dedup_fields: vec![],
+            guards: vec![],
             params_schema: schema,
             overrides: ActionOverrides {
                 ttl: Some(300),
@@ -513,7 +501,6 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
 
     let mut h = TestHarness::new_mock(graph, actions, ConstitutionDefaults::default(), 1_000);
 
-    // Propose federated_consent.
     h.submit(
         EventAuthor::Agent(AgentId::new("pod1_a0")),
         EventKind::Proposal,
@@ -529,7 +516,6 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
     .unwrap();
     let pid = ProposalId::new("prop-1");
 
-    // pod3_a0 files a ParamountObjection (failing wc.2), while pod1 and pod2 stay silent (lazy consent!).
     h.now = 1_010;
     h.submit(
         EventAuthor::Agent(AgentId::new("pod3_a0")),
@@ -537,17 +523,14 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
         &VotePayload {
             proposal_id: pid.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::ParamountObjection,
+            value: BallotValue::choice("paramount_objection"),
             reason: Some("Pod 3 prefers different cadence".into()),
         },
     )
     .unwrap();
 
-    // Proposal stays PENDING because pod1 + pod2 (weight 2/3) have not expired yet!
     assert!(h.state.proposals[&pid].status.is_pending());
 
-    // At TTL expiry (t=1300), pod1 & pod2 pass via lazy consensus (0 ballots cast, 0 objections),
-    // giving pass_weight = 2/3 > 1/2 -> federation ADOPTS proposal despite single-pod objection!
     h.now = 1_300;
     let (_, effs) = h
         .submit(

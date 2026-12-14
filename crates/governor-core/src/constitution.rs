@@ -1,38 +1,34 @@
-//! Immutable Genesis `Constitution`, 3-tier default resolution, `OperationalParams`, and schema validation.
+//! Immutable Genesis `Constitution` (v2), kernel-owned defaults, and generic `params_schema` validation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::canonical::PluginSpec;
 use crate::error::GovernorError;
 use crate::graph::OrgGraph;
 use crate::math::{Ratio, Weight};
+use crate::plugin::PluginManifest;
 use crate::types::{
-    ActionType, AgentId, BallotVisibility, EvidenceRef, GroupId, KeyId, ParamFieldSpec, ParamType,
-    ParamsSchema, PqcPublicKey, SanctionMode, TypedParams, TypedValue,
+    ActionType, AgentId, BallotVisibility, CanonicalBytes, EvidenceRef, GroupId, KeyId, ParamType,
+    ParamsSchema, PqcPublicKey, TypedParams, TypedValue,
 };
 use crate::voting::Policy;
 
 /// Supported constitution schema version.
-pub const CONSTITUTION_VERSION: u32 = 1;
+pub const CONSTITUTION_VERSION: u32 = 2;
 
-// --- Tier 1: Core Enshrined Defaults ---
+// --- Tier 1: Core Enshrined Kernel Defaults ---
 pub const CORE_DEFAULT_TTL_SECS: u64 = 300;
 pub const CORE_DEFAULT_QUORUM: Ratio = Ratio::HALF;
 pub const CORE_DEFAULT_VISIBILITY: BallotVisibility = BallotVisibility::TallyOnly;
 pub const CORE_DEFAULT_EARLY_FINALIZE: bool = true;
-pub const CORE_DEFAULT_COOLDOWN_SECS: u64 = 300;
-pub const CORE_DEFAULT_MAX_REVISIONS: u32 = 3;
-pub const CORE_DEFAULT_REVISION_WINDOW_SECS: u64 = 900;
 pub const CORE_DEFAULT_T_REPLACE_SECS: u64 = 60;
-pub const CORE_DEFAULT_MAX_ACTIVE_PROPOSALS: u32 = 5;
 pub const CORE_DEFAULT_MAX_WEIGHT: Weight = Weight::DEFAULT_MAX;
-pub const CORE_DEFAULT_MAX_STRIKES: Option<u32> = Some(3);
-pub const CORE_DEFAULT_SUSPEND_BOUNDS: (u64, u64) = (60, 86_400);
 pub const CORE_DEFAULT_ESCALATION_MAX_COUNT: u32 = 3;
 pub const CORE_DEFAULT_ESCALATION_WINDOW_SECS: u64 = 600;
 
-/// Rolling-window anti-DoS rate limit for `builtin.escalate` (per `AgentId`).
+/// Rolling-window anti-DoS rate limit for human escalations (per `AgentId`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscalationRateLimit {
     pub max_count: u32,
@@ -72,20 +68,16 @@ impl Default for PayloadCaps {
     }
 }
 
-/// Shared Tier-2 (constitution-wide) and Tier-3 (per-action) optional policy overrides.
+/// Shared Tier-2 (constitution-wide) and Tier-3 (per-action) kernel-owned policy overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionOverrides {
     pub ttl: Option<u64>,
     pub ballot_visibility_after_close: Option<BallotVisibility>,
     pub early_finalize: Option<bool>,
-    pub cooldown: Option<u64>,
-    pub max_revisions: Option<u32>,
-    pub revision_window: Option<u64>,
     pub t_replace: Option<u64>,
-    pub max_active_proposals_per_agent: Option<u32>,
 }
 
-/// Optional Tier-2 constitution-wide overrides over core defaults.
+/// Optional Tier-2 constitution-wide overrides over core kernel defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConstitutionDefaults {
     #[serde(flatten)]
@@ -93,65 +85,21 @@ pub struct ConstitutionDefaults {
     pub quorum: Option<Ratio>,
     /// Global-only cap on `AuthorityOver` weights (`0 < weight <= max_weight`).
     pub max_weight: Option<Weight>,
-    /// Global-only auto-expulsion strike limit (`Some(None)` explicitly disables auto-expulsion).
-    pub max_strikes: Option<Option<u32>>,
-    /// Global-only `(min_secs, max_secs)` bounds on `suspend` sanction duration.
-    pub suspend_duration_bounds: Option<(u64, u64)>,
-    /// Global-only per-agent rolling rate limit for `builtin.escalate`.
+    /// Global-only per-agent rolling rate limit for human escalations.
     pub escalation_rate_limit: Option<EscalationRateLimit>,
     /// Optional override for pure structural payload caps.
     pub payload_caps: Option<PayloadCaps>,
 }
 
-/// Immutable constitutional invariants (unreachable by `OperationalParams`).
+/// Immutable constitutional invariants enforced by the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConstitutionInvariants {
-    /// Must always be `false` in v1 (agents cannot amend the constitution at runtime).
+    /// Must always be `false` (agents cannot amend the constitution at runtime).
     pub mutable_constitution: bool,
-    /// When `true`, `Active` agents can always submit `Escalate` (subject to rate limit).
+    /// When `true`, `Active` agents can always submit direct `EventKind::Escalate` (subject to rate limit).
     pub always_allow_human_escalation: bool,
-    /// Immutable rules structurally unreachable by `builtin.update_param`.
+    /// Immutable rules structurally unreachable by operational action modules.
     pub protected_rules: Vec<String>,
-}
-
-/// Fixed, typed operational parameters mutable only via bounded `builtin.update_param`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OperationalParams {
-    pub default_proposal_ttl_secs: u64,
-    pub banned_keywords: Vec<String>,
-    pub operational_rules: Vec<String>,
-}
-
-impl Default for OperationalParams {
-    fn default() -> Self {
-        Self {
-            default_proposal_ttl_secs: CORE_DEFAULT_TTL_SECS,
-            banned_keywords: Vec::new(),
-            operational_rules: Vec::new(),
-        }
-    }
-}
-
-/// Strongly-typed field selector for `builtin.update_param` allowlists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperationalParamField {
-    DefaultProposalTtlSecs,
-    BannedKeywords,
-    OperationalRules,
-}
-
-impl OperationalParamField {
-    pub fn from_str_variant(s: &str) -> Result<Self, GovernorError> {
-        match s {
-            "default_proposal_ttl_secs" => Ok(Self::DefaultProposalTtlSecs),
-            "banned_keywords" => Ok(Self::BannedKeywords),
-            "operational_rules" => Ok(Self::OperationalRules),
-            other => Err(GovernorError::InvalidParams(format!(
-                "unknown operational param field `{other}`"
-            ))),
-        }
-    }
 }
 
 /// Constitution-driven voter exclusion selector.
@@ -164,38 +112,21 @@ pub enum VoterExclusion {
     ParamField(String),
 }
 
-/// Action kind inside the closed constitutional Action Registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionKind {
-    BuiltinEscalate,
-    BuiltinSanction,
-    BuiltinUpdateParam {
-        allowed_params: BTreeSet<OperationalParamField>,
-        default_proposal_ttl_bounds: Option<(u64, u64)>,
-    },
-    BuiltinRegisterAgent {
-        /// Explicit allowlist of non-`JuryPool` groups an agent-governed registration may assign.
-        allowed_groups: BTreeSet<GroupId>,
-    },
-    ExternalHandler {
-        handler_id: String,
-    },
-}
-
 /// Constitutional specification for a registered action type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionSpec {
-    pub kind: ActionKind,
+    /// Registered [`crate::plugin::ActionModule`] ID and compiled per-action CBOR config.
+    pub module: PluginSpec,
     /// Static constitutional scope matched by `AuthorityOver.scope` (never proposer-supplied).
     pub scope: Option<String>,
     /// Group permitted to propose this action (may be `all_active`).
     pub proposers: GroupId,
     pub policy: Policy,
     pub exclude_voters: Vec<VoterExclusion>,
-    pub dedup_fields: Vec<String>,
+    /// Per-action [`crate::plugin::ProposalGuard`] overrides/additions over `Constitution.default_guards`.
+    pub guards: Vec<PluginSpec>,
     pub params_schema: ParamsSchema,
-    /// Tier-3 per-action optional overrides.
+    /// Tier-3 per-action optional kernel overrides.
     #[serde(flatten)]
     pub overrides: ActionOverrides,
 }
@@ -204,6 +135,8 @@ pub struct ActionSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Constitution {
     pub constitution_version: u32,
+    /// Fail-closed manifest mapping each required plugin ID to its exact expected version.
+    pub plugin_manifest: PluginManifest,
     /// `1-of-N` SLH-DSA trust roots for human operators.
     pub human_root_pubkeys: BTreeMap<KeyId, PqcPublicKey>,
     /// ML-DSA-65 verifying key for `Server` operational events, `DispatchProof`, and agent checkpoints.
@@ -213,27 +146,18 @@ pub struct Constitution {
     pub swarm_graph_genesis: OrgGraph,
     pub defaults: ConstitutionDefaults,
     pub invariants: ConstitutionInvariants,
-    pub operational_params_genesis: OperationalParams,
+    /// Module-level genesis configs keyed by `ActionModule::id()`.
+    pub module_genesis: BTreeMap<String, CanonicalBytes>,
+    /// Default proposal guards applied to all actions (overridable per action by matching `kind`).
+    pub default_guards: Vec<PluginSpec>,
     pub actions: BTreeMap<ActionType, ActionSpec>,
 }
 
 impl Constitution {
-    // --- Effective Global Setting Accessors ---
+    // --- Effective Global Kernel Setting Accessors ---
 
     pub fn max_weight(&self) -> Weight {
         self.defaults.max_weight.unwrap_or(CORE_DEFAULT_MAX_WEIGHT)
-    }
-
-    pub fn max_strikes(&self) -> Option<u32> {
-        self.defaults
-            .max_strikes
-            .unwrap_or(CORE_DEFAULT_MAX_STRIKES)
-    }
-
-    pub fn suspend_duration_bounds(&self) -> (u64, u64) {
-        self.defaults
-            .suspend_duration_bounds
-            .unwrap_or(CORE_DEFAULT_SUSPEND_BOUNDS)
     }
 
     pub fn escalation_rate_limit(&self) -> EscalationRateLimit {
@@ -248,14 +172,10 @@ impl Constitution {
         self.defaults.quorum.unwrap_or(CORE_DEFAULT_QUORUM)
     }
 
-    // --- 3-Tier Per-Action Setting Accessors ---
+    // --- 3-Tier Per-Action Kernel Setting Accessors ---
 
-    pub fn resolved_ttl(&self, action: &ActionSpec, op_params: &OperationalParams) -> u64 {
-        action
-            .overrides
-            .ttl
-            .or(self.defaults.overrides.ttl)
-            .unwrap_or(op_params.default_proposal_ttl_secs)
+    pub fn resolved_ttl(&self, action: &ActionSpec) -> u64 {
+        self.resolve_override(action, |o| o.ttl, CORE_DEFAULT_TTL_SECS)
     }
 
     pub fn resolved_visibility(&self, action: &ActionSpec) -> BallotVisibility {
@@ -270,32 +190,31 @@ impl Constitution {
         self.resolve_override(action, |o| o.early_finalize, CORE_DEFAULT_EARLY_FINALIZE)
     }
 
-    pub fn resolved_cooldown(&self, action: &ActionSpec) -> u64 {
-        self.resolve_override(action, |o| o.cooldown, CORE_DEFAULT_COOLDOWN_SECS)
-    }
-
-    pub fn resolved_max_revisions(&self, action: &ActionSpec) -> u32 {
-        self.resolve_override(action, |o| o.max_revisions, CORE_DEFAULT_MAX_REVISIONS)
-    }
-
-    pub fn resolved_revision_window(&self, action: &ActionSpec) -> u64 {
-        self.resolve_override(
-            action,
-            |o| o.revision_window,
-            CORE_DEFAULT_REVISION_WINDOW_SECS,
-        )
-    }
-
     pub fn resolved_t_replace(&self, action: &ActionSpec) -> u64 {
         self.resolve_override(action, |o| o.t_replace, CORE_DEFAULT_T_REPLACE_SECS)
     }
 
-    pub fn resolved_max_active_proposals(&self, action: &ActionSpec) -> u32 {
-        self.resolve_override(
-            action,
-            |o| o.max_active_proposals_per_agent,
-            CORE_DEFAULT_MAX_ACTIVE_PROPOSALS,
-        )
+    /// Resolve the effective ordered list of [`PluginSpec`] guards for `action`:
+    /// starts with `self.default_guards` (replacing any entry whose `kind` appears in
+    /// `action.guards`), then appends any additional guards from `action.guards`.
+    pub fn effective_guards(&self, action: &ActionSpec) -> Vec<PluginSpec> {
+        let mut out = Vec::with_capacity(self.default_guards.len() + action.guards.len());
+        let mut overridden = BTreeSet::new();
+
+        for dg in &self.default_guards {
+            if let Some(override_g) = action.guards.iter().find(|ag| ag.kind == dg.kind) {
+                out.push(override_g.clone());
+                overridden.insert(dg.kind.as_str());
+            } else {
+                out.push(dg.clone());
+            }
+        }
+        for ag in &action.guards {
+            if !overridden.contains(ag.kind.as_str()) {
+                out.push(ag.clone());
+            }
+        }
+        out
     }
 
     #[inline]
@@ -310,8 +229,9 @@ impl Constitution {
             .unwrap_or(default)
     }
 
-    /// Validate all Genesis #0 constitutional invariants.
-    pub fn validate(&self) -> Result<(), GovernorError> {
+    /// Validate all kernel-level Genesis #0 constitutional invariants (plugin-specific validation
+    /// is performed by [`crate::engine::GovernorEngine::validate_constitution`]).
+    pub fn validate_structure(&self) -> Result<(), GovernorError> {
         if self.constitution_version != CONSTITUTION_VERSION {
             return Err(GovernorError::InvalidConstitution(format!(
                 "unsupported constitution_version {} (expected {CONSTITUTION_VERSION})",
@@ -365,10 +285,9 @@ impl Constitution {
         if let Some(q) = self.defaults.quorum {
             q.validate()?;
         }
-        let (min_s, max_s) = self.suspend_duration_bounds();
-        if min_s == 0 || min_s > max_s {
+        if let Some(0) = self.defaults.overrides.ttl {
             return Err(GovernorError::InvalidConstitution(
-                "suspend_duration_bounds must satisfy 0 < min <= max".into(),
+                "defaults.ttl must be > 0".into(),
             ));
         }
         let rate = self.escalation_rate_limit();
@@ -377,33 +296,22 @@ impl Constitution {
                 "escalation_rate_limit max_count and window_secs must be > 0".into(),
             ));
         }
-        if let Some(Some(ms)) = self.defaults.max_strikes
-            && ms == 0
-        {
-            return Err(GovernorError::InvalidConstitution(
-                "defaults.max_strikes must be >= 1 or null".into(),
-            ));
-        }
 
-        // Validate OperationalParams genesis bounds.
-        let caps = self.payload_caps();
-        if self.operational_params_genesis.default_proposal_ttl_secs == 0 {
-            return Err(GovernorError::InvalidConstitution(
-                "operational_params_genesis.default_proposal_ttl_secs must be > 0".into(),
-            ));
+        // Validate unique default guard kinds.
+        let mut seen_default_guards = BTreeSet::new();
+        for g in &self.default_guards {
+            if g.kind.trim().is_empty() {
+                return Err(GovernorError::InvalidConstitution(
+                    "default_guards entry has empty kind".into(),
+                ));
+            }
+            if !seen_default_guards.insert(g.kind.as_str()) {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "duplicate default guard kind `{}`",
+                    g.kind
+                )));
+            }
         }
-        validate_string_list(
-            &self.operational_params_genesis.banned_keywords,
-            caps.max_list_items,
-            caps.max_list_item_bytes,
-            "banned_keywords",
-        )?;
-        validate_string_list(
-            &self.operational_params_genesis.operational_rules,
-            caps.max_list_items,
-            caps.max_list_item_bytes,
-            "operational_rules",
-        )?;
 
         // Validate Genesis OrgGraph invariants.
         self.swarm_graph_genesis.validate(max_weight)?;
@@ -416,19 +324,25 @@ impl Constitution {
             return Err(GovernorError::DuplicateOrRevokedPublicKey);
         }
 
-        // Validate every registered action.
+        // Validate every registered action structurally.
         for (action_type, spec) in &self.actions {
-            self.validate_action_spec(action_type, spec)?;
+            self.validate_action_structure(action_type, spec)?;
         }
 
         Ok(())
     }
 
-    fn validate_action_spec(
+    fn validate_action_structure(
         &self,
         action_type: &ActionType,
         spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
+        if spec.module.kind.trim().is_empty() {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "action `{action_type}` module.kind must be non-empty"
+            )));
+        }
+
         // Proposer group must exist or be `all_active`.
         if !OrgGraph::is_all_active(&spec.proposers)
             && !self
@@ -439,7 +353,7 @@ impl Constitution {
             return Err(GovernorError::UnknownGroup(spec.proposers.clone()));
         }
 
-        // Policy tree validation (depth <= 2, valid ratios, valid groups/JuryPools).
+        // Policy tree structural validation (depth <= 2, valid groups/JuryPools, non-empty rule kinds).
         spec.policy.validate(&self.swarm_graph_genesis)?;
 
         // Validate `exclude_voters` selectors against `params_schema`.
@@ -461,77 +375,20 @@ impl Constitution {
             }
         }
 
-        // Validate `dedup_fields` against `params_schema`.
-        for field in &spec.dedup_fields {
-            if !spec.params_schema.contains_key(field) {
+        // Validate unique per-action guard kinds.
+        let mut seen_guards = BTreeSet::new();
+        for g in &spec.guards {
+            if g.kind.trim().is_empty() {
                 return Err(GovernorError::InvalidConstitution(format!(
-                    "action `{action_type}` dedup_fields references unknown param `{field}`"
+                    "action `{action_type}` has guard with empty kind"
                 )));
             }
-        }
-
-        // Validate kind-specific constitutional requirements.
-        match &spec.kind {
-            ActionKind::BuiltinSanction => {
-                // Must declare target_agent: AgentId (required) and mode: Enum (required).
-                match spec.params_schema.get("target_agent") {
-                    Some(ParamFieldSpec {
-                        ty: ParamType::AgentId,
-                        required: true,
-                    }) => {}
-                    _ => {
-                        return Err(GovernorError::InvalidConstitution(format!(
-                            "builtin.sanction action `{action_type}` must declare required `target_agent: AgentId`"
-                        )));
-                    }
-                }
-                match spec.params_schema.get("mode") {
-                    Some(ParamFieldSpec {
-                        ty: ParamType::Enum { .. },
-                        required: true,
-                    }) => {}
-                    _ => {
-                        return Err(GovernorError::InvalidConstitution(format!(
-                            "builtin.sanction action `{action_type}` must declare required `mode: Enum`"
-                        )));
-                    }
-                }
+            if !seen_guards.insert(g.kind.as_str()) {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "action `{action_type}` has duplicate guard kind `{}`",
+                    g.kind
+                )));
             }
-            ActionKind::BuiltinRegisterAgent { allowed_groups } => {
-                for g in allowed_groups {
-                    self.swarm_graph_genesis.ensure_concrete_group(g)?;
-                    if self.swarm_graph_genesis.is_or_under_jury_pool(g) {
-                        return Err(GovernorError::ImmutableGraphGuardrail(format!(
-                            "builtin.register_agent `{action_type}` allowed_groups cannot contain JuryPool group `{g}`"
-                        )));
-                    }
-                }
-            }
-            ActionKind::BuiltinUpdateParam {
-                allowed_params,
-                default_proposal_ttl_bounds,
-            } => {
-                if allowed_params.is_empty() {
-                    return Err(GovernorError::InvalidConstitution(format!(
-                        "builtin.update_param action `{action_type}` must specify non-empty allowed_params"
-                    )));
-                }
-                if let Some((min, max)) = default_proposal_ttl_bounds
-                    && (*min == 0 || min > max)
-                {
-                    return Err(GovernorError::InvalidConstitution(format!(
-                        "builtin.update_param action `{action_type}` invalid ttl bounds"
-                    )));
-                }
-            }
-            ActionKind::ExternalHandler { handler_id } => {
-                if handler_id.trim().is_empty() {
-                    return Err(GovernorError::InvalidConstitution(format!(
-                        "external handler action `{action_type}` must have non-empty handler_id"
-                    )));
-                }
-            }
-            ActionKind::BuiltinEscalate => {}
         }
 
         if let Some(0) = spec.overrides.ttl {
@@ -544,170 +401,9 @@ impl Constitution {
     }
 }
 
-fn param_enum<'a>(params: &'a TypedParams, key: &str, msg: &str) -> Result<&'a str, GovernorError> {
-    match params.get(key) {
-        Some(TypedValue::Enum(s)) => Ok(s.as_str()),
-        _ => Err(GovernorError::InvalidParams(msg.into())),
-    }
-}
-
-/// Parsed typed parameters for `ActionKind::BuiltinSanction`.
-pub(crate) struct SanctionParams {
-    pub target_agent: AgentId,
-    pub mode: SanctionMode,
-    pub duration_secs: Option<u64>,
-}
-
-impl SanctionParams {
-    pub(crate) fn parse(params: &TypedParams) -> Result<Self, GovernorError> {
-        let target_agent = match params.get("target_agent") {
-            Some(TypedValue::AgentId(a)) => a.clone(),
-            _ => {
-                return Err(GovernorError::InvalidParams(
-                    "sanction requires AgentId `target_agent`".into(),
-                ));
-            }
-        };
-        let mode = SanctionMode::from_str_variant(param_enum(
-            params,
-            "mode",
-            "sanction requires enum `mode`",
-        )?)?;
-        let duration_secs = match params.get("duration_secs") {
-            None => None,
-            Some(TypedValue::U64(d)) => Some(*d),
-            Some(_) => {
-                return Err(GovernorError::InvalidParams(
-                    "`duration_secs` must be U64".into(),
-                ));
-            }
-        };
-        Ok(Self {
-            target_agent,
-            mode,
-            duration_secs,
-        })
-    }
-}
-
-/// Parsed list operation for `ActionKind::BuiltinUpdateParam`.
-pub(crate) enum ListParamOp {
-    Add(String),
-    Remove(String),
-    Clear,
-}
-
-/// Parsed typed parameters for `ActionKind::BuiltinUpdateParam`.
-pub(crate) enum UpdateParamRequest {
-    DefaultProposalTtlSecs(u64),
-    List {
-        field: OperationalParamField,
-        op: ListParamOp,
-    },
-}
-
-impl UpdateParamRequest {
-    pub(crate) fn field(&self) -> OperationalParamField {
-        match self {
-            Self::DefaultProposalTtlSecs(_) => OperationalParamField::DefaultProposalTtlSecs,
-            Self::List { field, .. } => *field,
-        }
-    }
-
-    pub(crate) fn parse(params: &TypedParams, caps: &PayloadCaps) -> Result<Self, GovernorError> {
-        let field = OperationalParamField::from_str_variant(param_enum(
-            params,
-            "param",
-            "builtin.update_param requires enum `param`",
-        )?)?;
-        match field {
-            OperationalParamField::DefaultProposalTtlSecs => match params.get("u64_value") {
-                Some(TypedValue::U64(v)) => Ok(Self::DefaultProposalTtlSecs(*v)),
-                _ => Err(GovernorError::InvalidParams(
-                    "updating `default_proposal_ttl_secs` requires `u64_value`".into(),
-                )),
-            },
-            OperationalParamField::BannedKeywords | OperationalParamField::OperationalRules => {
-                let op_str = param_enum(
-                    params,
-                    "op",
-                    "updating list param requires enum `op` (add|remove|clear)",
-                )?;
-                let op = match op_str {
-                    "add" | "remove" => match params.get("item") {
-                        Some(TypedValue::String(s))
-                            if !s.trim().is_empty() && s.len() <= caps.max_list_item_bytes =>
-                        {
-                            if op_str == "add" {
-                                ListParamOp::Add(s.clone())
-                            } else {
-                                ListParamOp::Remove(s.clone())
-                            }
-                        }
-                        Some(TypedValue::String(_)) => {
-                            return Err(GovernorError::InvalidParams(
-                                "list `item` must be non-empty and within max_list_item_bytes"
-                                    .into(),
-                            ));
-                        }
-                        _ => {
-                            return Err(GovernorError::InvalidParams(
-                                "list `add`/`remove` requires string `item`".into(),
-                            ));
-                        }
-                    },
-                    "clear" => ListParamOp::Clear,
-                    other => {
-                        return Err(GovernorError::InvalidParams(format!(
-                            "invalid list op `{other}`"
-                        )));
-                    }
-                };
-                Ok(Self::List { field, op })
-            }
-        }
-    }
-}
-
-/// Parsed typed parameters for `ActionKind::BuiltinRegisterAgent`.
-pub(crate) struct RegisterAgentParams {
-    pub agent_id: AgentId,
-    pub pubkey: PqcPublicKey,
-    pub groups: BTreeSet<GroupId>,
-}
-
-impl RegisterAgentParams {
-    pub(crate) fn parse(params: &TypedParams) -> Result<Self, GovernorError> {
-        let agent_id = match params.get("agent_id") {
-            Some(TypedValue::AgentId(aid)) if !aid.as_str().trim().is_empty() => aid.clone(),
-            _ => {
-                return Err(GovernorError::InvalidParams(
-                    "builtin.register_agent requires non-empty `agent_id`".into(),
-                ));
-            }
-        };
-        let pubkey_bytes = match params.get("pubkey") {
-            Some(TypedValue::Bytes(b)) if !b.is_empty() => b.clone(),
-            _ => {
-                return Err(GovernorError::InvalidParams(
-                    "builtin.register_agent requires non-empty `pubkey` bytes".into(),
-                ));
-            }
-        };
-        let groups = match params.get("groups") {
-            Some(TypedValue::StringList(gs)) => gs.iter().cloned().map(GroupId::new).collect(),
-            _ => BTreeSet::new(),
-        };
-        Ok(Self {
-            agent_id,
-            pubkey: PqcPublicKey::MlDsa65(pubkey_bytes),
-            groups,
-        })
-    }
-}
-
-/// Purely validate a `TypedParams` map against an `ActionSpec`'s `params_schema`,
-/// payload size caps, and builtin-specific parameter rules.
+/// Purely validate a `TypedParams` map against an `ActionSpec`'s `params_schema` and payload caps.
+///
+/// Action-specific domain checks live in [`crate::plugin::ActionModule::validate_proposal`].
 pub fn validate_action_params(
     constitution: &Constitution,
     spec: &ActionSpec,
@@ -735,73 +431,6 @@ pub fn validate_action_params(
             None => {}
             Some(val) => validate_typed_value(name, val, &field_spec.ty, &caps)?,
         }
-    }
-
-    // Kind-specific structural validation via shared typed parsers.
-    match &spec.kind {
-        ActionKind::BuiltinSanction => {
-            let parsed = SanctionParams::parse(params)?;
-            match parsed.mode {
-                SanctionMode::Admonish | SanctionMode::Expel => {
-                    if parsed.duration_secs.is_some() {
-                        return Err(GovernorError::InvalidParams(format!(
-                            "`duration_secs` must be omitted for sanction mode `{:?}`",
-                            parsed.mode
-                        )));
-                    }
-                }
-                SanctionMode::Suspend => {
-                    let d = parsed.duration_secs.ok_or_else(|| {
-                        GovernorError::InvalidParams(
-                            "`duration_secs` is required for sanction mode `suspend`".into(),
-                        )
-                    })?;
-                    let (min_d, max_d) = constitution.suspend_duration_bounds();
-                    if d < min_d || d > max_d {
-                        return Err(GovernorError::InvalidParams(format!(
-                            "suspend `duration_secs` {d} outside constitutional bounds [{min_d}, {max_d}]"
-                        )));
-                    }
-                }
-            }
-        }
-        ActionKind::BuiltinUpdateParam {
-            allowed_params,
-            default_proposal_ttl_bounds,
-        } => {
-            let req = UpdateParamRequest::parse(params, &caps)?;
-            if !allowed_params.contains(&req.field()) {
-                return Err(GovernorError::InvalidParams(format!(
-                    "operational param `{:?}` is not in action allowed_params",
-                    req.field()
-                )));
-            }
-            if let UpdateParamRequest::DefaultProposalTtlSecs(val) = req {
-                if val == 0 {
-                    return Err(GovernorError::InvalidParams(
-                        "default_proposal_ttl_secs must be > 0".into(),
-                    ));
-                }
-                if let Some((min, max)) = default_proposal_ttl_bounds
-                    && (val < *min || val > *max)
-                {
-                    return Err(GovernorError::InvalidParams(format!(
-                        "default_proposal_ttl_secs {val} outside bounds [{min}, {max}]"
-                    )));
-                }
-            }
-        }
-        ActionKind::BuiltinRegisterAgent { allowed_groups } => {
-            let parsed = RegisterAgentParams::parse(params)?;
-            for gid in &parsed.groups {
-                if !allowed_groups.contains(gid) {
-                    return Err(GovernorError::ImmutableGraphGuardrail(format!(
-                        "group `{gid}` is not in action allowed_groups"
-                    )));
-                }
-            }
-        }
-        ActionKind::BuiltinEscalate | ActionKind::ExternalHandler { .. } => {}
     }
 
     Ok(())
@@ -946,7 +575,8 @@ pub fn validate_evidence_refs(
     Ok(())
 }
 
-fn validate_string_list(
+/// Validate a string list against maximum item count and per-item byte length.
+pub fn validate_string_list(
     items: &[String],
     max_items: usize,
     max_item_bytes: usize,
@@ -970,13 +600,14 @@ fn validate_string_list(
 }
 
 /// Extract excluded voters for a proposal according to `action.exclude_voters`
-/// plus the unconditional core invariant excluding `params.target_agent` on `builtin.sanction`.
+/// unioned with any unconditional exclusions returned by the action's [`crate::plugin::ActionModule`].
 pub fn resolve_excluded_voters(
     spec: &ActionSpec,
     proposer: &AgentId,
     params: &TypedParams,
+    module_exclusions: BTreeSet<AgentId>,
 ) -> BTreeSet<AgentId> {
-    let mut excluded = BTreeSet::new();
+    let mut excluded = module_exclusions;
     for rule in &spec.exclude_voters {
         match rule {
             VoterExclusion::Proposer => {
@@ -994,12 +625,6 @@ pub fn resolve_excluded_voters(
                 _ => {}
             },
         }
-    }
-    // Unconditional core invariant: target_agent is ALWAYS excluded on builtin.sanction.
-    if matches!(spec.kind, ActionKind::BuiltinSanction)
-        && let Some(TypedValue::AgentId(target)) = params.get("target_agent")
-    {
-        excluded.insert(target.clone());
     }
     excluded
 }

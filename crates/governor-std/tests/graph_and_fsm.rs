@@ -1,14 +1,15 @@
-//! Comprehensive integration tests for `OrgGraph` invariants, `WeightResolver`,
-//! and the two-stage `ingest` / `apply_event` lifecycle FSM.
+//! Comprehensive integration tests for `OrgGraph` invariants, `AuthorityOverWeightResolver`,
+//! standard action modules, proposal guards, and the two-stage `ingest` / `apply_event` lifecycle FSM.
 
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::{TestHarness, add_agent, add_group, sanction_schema};
+use common::{TestHarness, add_agent, add_group, sanction_schema, standard_default_guards};
 use governor_core::crypto::MockPqcVerifier;
 use governor_core::payloads::*;
 use governor_core::*;
+use governor_std::*;
 
 fn base_graph_and_constitution() -> (
     Constitution,
@@ -75,27 +76,34 @@ fn base_graph_and_constitution() -> (
     actions.insert(
         ActionType::new("sanction_agent"),
         ActionSpec {
-            kind: ActionKind::BuiltinSanction,
+            module: SanctionActionModule::action_spec(),
             scope: None,
             proposers: GroupId::new(ALL_ACTIVE_GROUP),
             policy: Policy::Leaf(LeafPolicy::sortition(
                 "jury_pool",
                 3,
-                VotingRule::RelativeMajority {
-                    threshold: Ratio::new(2, 3).unwrap(),
-                    quorum: Some(Ratio::new(2, 3).unwrap()),
-                },
+                RelativeMajorityConfig::spec(
+                    Ratio::new(2, 3).unwrap(),
+                    Some(Ratio::new(2, 3).unwrap()),
+                )
+                .unwrap(),
             )),
             exclude_voters: vec![VoterExclusion::Proposer],
-            dedup_fields: vec!["target_agent".into()],
+            guards: vec![
+                DedupKeyConfig::spec(vec!["target_agent".into()]).unwrap(),
+                CooldownAndRevisionsConfig::spec(
+                    120,
+                    DEFAULT_MAX_REVISIONS,
+                    DEFAULT_REVISION_WINDOW_SECS,
+                )
+                .unwrap(),
+            ],
             params_schema: sanction_schema(),
             overrides: ActionOverrides {
                 ttl: Some(300),
                 ballot_visibility_after_close: Some(BallotVisibility::TallyOnly),
                 early_finalize: Some(true),
-                cooldown: Some(120),
                 t_replace: Some(60),
-                ..Default::default()
             },
         },
     );
@@ -124,28 +132,23 @@ fn base_graph_and_constitution() -> (
     actions.insert(
         ActionType::new("pod_consensus"),
         ActionSpec {
-            kind: ActionKind::ExternalHandler {
-                handler_id: "domain.apply_patch".into(),
-            },
+            module: ExternalHandlerConfig::spec("domain.apply_patch").unwrap(),
             scope: Some("ops".into()),
             proposers: GroupId::new("pod_a"),
             policy: Policy::Leaf(LeafPolicy::group(
                 "pod_a",
-                VotingRule::Consensus {
-                    quorum: Some(Ratio::ONE),
-                    min_support: Ratio::HALF,
-                },
+                ConsensusConfig::spec(Some(Ratio::ONE), Ratio::HALF).unwrap(),
             )),
             exclude_voters: vec![], // proposer can vote!
-            dedup_fields: vec!["artifact_id".into()],
+            guards: vec![
+                DedupKeyConfig::spec(vec!["artifact_id".into()]).unwrap(),
+                CooldownAndRevisionsConfig::spec(300, 2, 600).unwrap(),
+            ],
             params_schema: change_schema.clone(),
             overrides: ActionOverrides {
                 ttl: Some(300),
                 ballot_visibility_after_close: Some(BallotVisibility::Public),
                 early_finalize: Some(true),
-                cooldown: Some(300),
-                max_revisions: Some(2),
-                revision_window: Some(600),
                 ..Default::default()
             },
         },
@@ -155,29 +158,21 @@ fn base_graph_and_constitution() -> (
     actions.insert(
         ActionType::new("bicameral_change"),
         ActionSpec {
-            kind: ActionKind::ExternalHandler {
-                handler_id: "domain.bicameral".into(),
-            },
+            module: ExternalHandlerConfig::spec("domain.bicameral").unwrap(),
             scope: Some("ops".into()),
             proposers: GroupId::new("workers"),
             policy: Policy::All(vec![
                 Policy::Leaf(LeafPolicy::group(
                     "pod_a",
-                    VotingRule::RelativeMajority {
-                        threshold: Ratio::HALF,
-                        quorum: Some(Ratio::HALF),
-                    },
+                    RelativeMajorityConfig::spec(Ratio::HALF, Some(Ratio::HALF)).unwrap(),
                 )),
                 Policy::Leaf(LeafPolicy::group(
                     "pod_b",
-                    VotingRule::RelativeMajority {
-                        threshold: Ratio::HALF,
-                        quorum: Some(Ratio::HALF),
-                    },
+                    RelativeMajorityConfig::spec(Ratio::HALF, Some(Ratio::HALF)).unwrap(),
                 )),
             ]),
             exclude_voters: vec![],
-            dedup_fields: vec![],
+            guards: vec![],
             params_schema: change_schema.clone(),
             overrides: ActionOverrides {
                 ttl: Some(300),
@@ -191,30 +186,23 @@ fn base_graph_and_constitution() -> (
     actions.insert(
         ActionType::new("staged_ratify"),
         ActionSpec {
-            kind: ActionKind::ExternalHandler {
-                handler_id: "domain.staged".into(),
-            },
+            module: ExternalHandlerConfig::spec("domain.staged").unwrap(),
             scope: None,
             proposers: GroupId::new("pod_a"),
             policy: Policy::Sequential(vec![
                 Policy::Leaf(LeafPolicy::group(
                     "pod_a",
-                    VotingRule::RelativeMajority {
-                        threshold: Ratio::HALF,
-                        quorum: Some(Ratio::HALF),
-                    },
+                    RelativeMajorityConfig::spec(Ratio::HALF, Some(Ratio::HALF)).unwrap(),
                 )),
                 Policy::Leaf(LeafPolicy::sortition(
                     "jury_pool",
                     3,
-                    VotingRule::RelativeMajority {
-                        threshold: Ratio::HALF,
-                        quorum: Some(Ratio::new(2, 3).unwrap()),
-                    },
+                    RelativeMajorityConfig::spec(Ratio::HALF, Some(Ratio::new(2, 3).unwrap()))
+                        .unwrap(),
                 )),
             ]),
             exclude_voters: vec![],
-            dedup_fields: vec![],
+            guards: vec![],
             params_schema: change_schema,
             overrides: ActionOverrides {
                 ttl: Some(100),
@@ -224,7 +212,7 @@ fn base_graph_and_constitution() -> (
         },
     );
 
-    // 5. Collective-choice OperationalParams update
+    // 5. Collective-choice operational KV update (`std.typed_kv`)
     let param_schema = BTreeMap::from([
         (
             "param".into(),
@@ -271,24 +259,19 @@ fn base_graph_and_constitution() -> (
     actions.insert(
         ActionType::new("update_param"),
         ActionSpec {
-            kind: ActionKind::BuiltinUpdateParam {
-                allowed_params: BTreeSet::from([
-                    OperationalParamField::DefaultProposalTtlSecs,
-                    OperationalParamField::BannedKeywords,
-                ]),
-                default_proposal_ttl_bounds: Some((60, 1800)),
-            },
+            module: TypedKvActionConfig::spec(BTreeSet::from([
+                "default_proposal_ttl_secs".into(),
+                "banned_keywords".into(),
+            ]))
+            .unwrap(),
             scope: None,
             proposers: GroupId::new(ALL_ACTIVE_GROUP),
             policy: Policy::Leaf(LeafPolicy::group(
                 "pod_a",
-                VotingRule::RelativeMajority {
-                    threshold: Ratio::HALF,
-                    quorum: Some(Ratio::HALF),
-                },
+                RelativeMajorityConfig::spec(Ratio::HALF, Some(Ratio::HALF)).unwrap(),
             )),
             exclude_voters: vec![],
-            dedup_fields: vec![],
+            guards: vec![],
             params_schema: param_schema,
             overrides: ActionOverrides {
                 ballot_visibility_after_close: Some(BallotVisibility::Public),
@@ -298,22 +281,63 @@ fn base_graph_and_constitution() -> (
         },
     );
 
+    let sanction_genesis = SanctionGenesisConfig {
+        max_strikes: Some(2), // 2 strikes => auto-expulsion for testing
+        ..Default::default()
+    };
+    let kv_genesis = TypedKvGenesisConfig {
+        keys: BTreeMap::from([
+            (
+                "default_proposal_ttl_secs".into(),
+                TypedKvKeySpec {
+                    ty: TypedKvKeyType::U64 {
+                        min: Some(60),
+                        max: Some(1800),
+                    },
+                    initial: TypedKvValue::U64(300),
+                },
+            ),
+            (
+                "banned_keywords".into(),
+                TypedKvKeySpec {
+                    ty: TypedKvKeyType::StringList {
+                        max_items: Some(64),
+                        max_item_bytes: Some(256),
+                    },
+                    initial: TypedKvValue::StringList(vec![]),
+                },
+            ),
+            (
+                "operational_rules".into(),
+                TypedKvKeySpec {
+                    ty: TypedKvKeyType::StringList {
+                        max_items: Some(64),
+                        max_item_bytes: Some(256),
+                    },
+                    initial: TypedKvValue::StringList(vec![]),
+                },
+            ),
+        ]),
+    };
+
     let constitution = Constitution {
-        constitution_version: 1,
+        constitution_version: CONSTITUTION_VERSION,
+        plugin_manifest: PluginManifest::new(),
         human_root_pubkeys: BTreeMap::from([(root_id.clone(), root_pk.clone())]),
         server_pubkey: server_pk.clone(),
         server_checkpoint_pubkey: server_cp_pk.clone(),
         swarm_graph_genesis: graph,
-        defaults: ConstitutionDefaults {
-            max_strikes: Some(Some(2)), // 2 strikes => auto-expulsion for testing
-            ..Default::default()
-        },
+        defaults: ConstitutionDefaults::default(),
         invariants: ConstitutionInvariants {
             mutable_constitution: false,
             always_allow_human_escalation: true,
             protected_rules: vec!["never_disable_audit".into()],
         },
-        operational_params_genesis: OperationalParams::default(),
+        module_genesis: BTreeMap::from([
+            (ACTION_SANCTION.into(), sanction_genesis.to_bytes().unwrap()),
+            (ACTION_TYPED_KV.into(), kv_genesis.to_bytes().unwrap()),
+        ]),
+        default_guards: standard_default_guards(),
         actions,
     };
 
@@ -329,7 +353,7 @@ fn org_graph_hard_invariants_and_weight_resolution() {
     //    w2 is in council -> AuthorityOver(council -> workers, weight 3.0, scope="ops").
     //    pod_a is SubGroupOf workers, so for action_scope=Some("ops") on pod_a, w2 gets 3.0, w1 gets 1.0.
     let eligible = graph.active_members_of_group(&GroupId::new("pod_a"));
-    let weights_ops = DefaultWeightResolver.resolve_weights(
+    let weights_ops = AuthorityOverWeightResolver.resolve_weights(
         graph,
         &WeightContext {
             target_group: &GroupId::new("pod_a"),
@@ -344,7 +368,7 @@ fn org_graph_hard_invariants_and_weight_resolution() {
     );
 
     // Wrong scope falls back to default 1.0.
-    let weights_other = DefaultWeightResolver.resolve_weights(
+    let weights_other = AuthorityOverWeightResolver.resolve_weights(
         graph,
         &WeightContext {
             target_group: &GroupId::new("pod_a"),
@@ -354,8 +378,7 @@ fn org_graph_hard_invariants_and_weight_resolution() {
     );
     assert_eq!(weights_other[&AgentId::new("w2")], Weight::ONE);
 
-    // 2. Transitive IsolatedFrom violation rejected: adding j1 to pod_a violates IsolatedFrom(jury_pool, workers)
-    //    because pod_a is SubGroupOf workers!
+    // 2. Transitive IsolatedFrom violation rejected.
     let mut bad_iso = graph.clone();
     assert!(matches!(
         bad_iso.apply_human_mutation(
@@ -368,7 +391,7 @@ fn org_graph_hard_invariants_and_weight_resolution() {
         Err(GovernorError::IsolationViolation(_))
     ));
 
-    // 3. SubGroupOf cycle rejected: workers -> pod_a creates cycle workers <-> pod_a.
+    // 3. SubGroupOf cycle rejected.
     let mut bad_cycle = graph.clone();
     assert!(matches!(
         bad_cycle.apply_human_mutation(
@@ -423,7 +446,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
         .unwrap();
     let prop_id = ProposalId::new(format!("prop-{}", prop_ev.seq));
 
-    // Duplicate PENDING dedup_key for same target_agent must be rejected!
+    // Duplicate PENDING dedup_key for same target_agent must be rejected by std.dedup_key!
     assert!(matches!(
         h.submit(
             EventAuthor::Agent(AgentId::new("w3")),
@@ -434,7 +457,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
                 supersedes: None,
             },
         ),
-        Err(GovernorError::DuplicatePendingDedupKey(_))
+        Err(GovernorError::GuardRejected { ref guard, .. }) if guard == GUARD_DEDUP_KEY
     ));
 
     // Seated jurors (k=3 from jury_pool) vote Approve (2/3 suffices to early-pass!).
@@ -457,7 +480,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
             &VotePayload {
                 proposal_id: prop_id.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Reject,
+                value: BallotValue::choice("reject"),
                 reason: None,
             },
         ),
@@ -471,7 +494,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
             &VotePayload {
                 proposal_id: prop_id.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Approve,
+                value: BallotValue::choice("approve"),
                 reason: None,
             },
         )
@@ -485,7 +508,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
             &VotePayload {
                 proposal_id: prop_id.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Approve,
+                value: BallotValue::choice("approve"),
                 reason: None,
             },
         )
@@ -578,7 +601,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
         &VotePayload {
             proposal_id: prop2_id.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -590,7 +613,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
             &VotePayload {
                 proposal_id: prop2_id,
                 sub_policy_id: None,
-                choice: BallotChoice::Approve,
+                value: BallotValue::choice("approve"),
                 reason: None,
             },
         )
@@ -607,6 +630,13 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
             .revoked_pubkeys
             .contains(&h.agent_pks[&AgentId::new("w4")])
     );
+
+    // Verify std.sanction module_state recorded both sanctions and projects cleanly.
+    let sanction_state = SanctionActionModule::read_state(&h.state).unwrap();
+    assert_eq!(sanction_state.records.len(), 2);
+    assert!(sanction_state.records[1].auto_expelled);
+    let projected = SanctionActionModule.project_state(&h.state).unwrap();
+    assert!(projected.is_some());
 
     // Human LiftSanction cannot un-expel an Expelled agent.
     assert!(matches!(
@@ -661,7 +691,6 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
     let reserve_1 = ranked_all[3].clone();
     let reserve_2 = ranked_all[4].clone();
 
-    // Juror 0 casts Approve; later gets expelled by HumanRoot -> cast ballot MUST stand!
     let j0 = initial_jurors[0].clone();
     let j1 = initial_jurors[1].clone();
     let j2 = initial_jurors[2].clone();
@@ -672,7 +701,7 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
         &VotePayload {
             proposal_id: prop_id.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -689,12 +718,9 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
     )
     .unwrap();
     // j0's cast Approve still stands in tally!
-    assert_eq!(
-        h.state.proposals[&prop_id].leaves[&sub_id]
-            .tally
-            .approve_weight,
-        Weight::ONE.as_u128()
-    );
+    let tally = WeightedTally::from_bytes(&h.state.proposals[&prop_id].leaves[&sub_id].tally)
+        .unwrap();
+    assert_eq!(tally.approve_weight, Weight::ONE.as_u128());
 
     h.submit(
         EventAuthor::HumanRoot(h.root_key_id.clone()),
@@ -774,7 +800,7 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
             &VotePayload {
                 proposal_id: prop_id.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Reject,
+                value: BallotValue::choice("reject"),
                 reason: None,
             },
         ),
@@ -788,7 +814,7 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
         &VotePayload {
             proposal_id: prop_id.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -834,11 +860,11 @@ fn supersedes_block_revision_and_cooldown_waiver() {
             &VotePayload {
                 proposal_id: p1.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Block,
+                value: BallotValue::choice("block"),
                 reason: Some("   ".into()),
             },
         ),
-        Err(GovernorError::MissingReason(BallotChoice::Block))
+        Err(GovernorError::MissingReason(ref tag)) if tag == "block"
     ));
 
     // Valid Block fails p1 immediately (early_finalize=true).
@@ -848,20 +874,20 @@ fn supersedes_block_revision_and_cooldown_waiver() {
         &VotePayload {
             proposal_id: p1.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Block,
+            value: BallotValue::choice("block"),
             reason: Some("Missing safety check".into()),
         },
     )
     .unwrap();
     assert!(matches!(
-        h.state.proposals[&p1].status,
+        &h.state.proposals[&p1].status,
         ProposalStatus::Resolved {
-            outcome: ResolvedOutcome::Failed {
-                reason: FailureReason::Block,
+            outcome: ResolvedOutcome::Failed(FailureOutcome {
+                code,
                 block_driven: true,
-            },
+            }),
             ..
-        }
+        } if code == FAILURE_BLOCK
     ));
 
     // Re-proposing WITHOUT supersedes is blocked by cooldown!
@@ -877,7 +903,11 @@ fn supersedes_block_revision_and_cooldown_waiver() {
                 supersedes: None,
             },
         ),
-        Err(GovernorError::CooldownActive { .. })
+        Err(GovernorError::GuardRejected {
+            ref guard,
+            retry_after: Some(_),
+            ..
+        }) if guard == GUARD_COOLDOWN_AND_REVISIONS
     ));
 
     // Re-proposing WITH supersedes but IDENTICAL params_hash is rejected!
@@ -891,7 +921,7 @@ fn supersedes_block_revision_and_cooldown_waiver() {
                 supersedes: Some(p1.clone()),
             },
         ),
-        Err(GovernorError::InvalidSupersedes(_))
+        Err(GovernorError::GuardRejected { ref guard, .. }) if guard == GUARD_COOLDOWN_AND_REVISIONS
     ));
 
     // Re-proposing WITH supersedes and material change waives cooldown!
@@ -907,8 +937,9 @@ fn supersedes_block_revision_and_cooldown_waiver() {
         )
         .unwrap();
     let p2 = ProposalId::new(format!("prop-{}", ev2.seq));
-    assert_eq!(h.state.proposals[&p2].revision_depth, 1);
-    assert_eq!(h.state.proposals[&p1].superseded_by.as_ref(), Some(&p2));
+    let guard_state = CooldownAndRevisionsGuard::read_state(&h.state).unwrap();
+    assert_eq!(guard_state.revision_depths.get(&p2), Some(&1));
+    assert_eq!(guard_state.superseded_by.get(&p1), Some(&p2));
 
     // Both w1 (proposer allowed!) and w2 cast Support -> uncast == 0 -> Passes!
     h.submit(
@@ -917,7 +948,7 @@ fn supersedes_block_revision_and_cooldown_waiver() {
         &VotePayload {
             proposal_id: p2.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Support,
+            value: BallotValue::choice("support"),
             reason: None,
         },
     )
@@ -928,7 +959,7 @@ fn supersedes_block_revision_and_cooldown_waiver() {
         &VotePayload {
             proposal_id: p2.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Support,
+            value: BallotValue::choice("support"),
             reason: None,
         },
     )
@@ -975,7 +1006,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
             &VotePayload {
                 proposal_id: pid.clone(),
                 sub_policy_id: None,
-                choice: BallotChoice::Approve,
+                value: BallotValue::choice("approve"),
                 reason: None,
             },
         ),
@@ -990,7 +1021,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         &VotePayload {
             proposal_id: pid.clone(),
             sub_policy_id: Some(SubPolicyId::new("all.0")),
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -1003,7 +1034,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         &VotePayload {
             proposal_id: pid.clone(),
             sub_policy_id: Some(SubPolicyId::new("all.1")),
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -1041,7 +1072,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         &VotePayload {
             proposal_id: spid.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -1052,7 +1083,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         &VotePayload {
             proposal_id: spid.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -1074,7 +1105,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         &VotePayload {
             proposal_id: spid.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -1085,7 +1116,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         &VotePayload {
             proposal_id: spid.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -1102,7 +1133,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
 }
 
 #[test]
-fn escalation_rate_limit_pause_rotate_key_and_checkpoint_ring_buffer() {
+fn escalation_rate_limit_pause_rotate_key_checkpoint_and_typed_kv() {
     let (c, rid, rpk, spk, scpk) = base_graph_and_constitution();
     let mut h = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
 
@@ -1228,11 +1259,11 @@ fn escalation_rate_limit_pause_rotate_key_and_checkpoint_ring_buffer() {
     };
     MockPqcVerifier::sign_command(&mut stale_cmd, &h.agent_pks[&AgentId::new("w2")]).unwrap();
     assert!(matches!(
-        ingest(&h.state, stale_cmd, h.now, [0u8; 32], &MockPqcVerifier),
+        h.engine.ingest(&h.state, stale_cmd, h.now, [0u8; 32]),
         Err(GovernorError::StaleCheckpoint)
     ));
 
-    // Collective-choice update_param updates OperationalParams while leaving invariants.protected_rules untouched!
+    // Collective-choice update_param updates std.typed_kv state while leaving invariants.protected_rules untouched!
     let mut up_params = TypedParams::new();
     up_params.insert("param".into(), TypedValue::Enum("banned_keywords".into()));
     up_params.insert("op".into(), TypedValue::Enum("add".into()));
@@ -1255,7 +1286,7 @@ fn escalation_rate_limit_pause_rotate_key_and_checkpoint_ring_buffer() {
         &VotePayload {
             proposal_id: up_id.clone(),
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
@@ -1266,18 +1297,28 @@ fn escalation_rate_limit_pause_rotate_key_and_checkpoint_ring_buffer() {
         &VotePayload {
             proposal_id: up_id,
             sub_policy_id: None,
-            choice: BallotChoice::Approve,
+            value: BallotValue::choice("approve"),
             reason: None,
         },
     )
     .unwrap();
+    let kv_state = TypedKvActionModule::read_state(&h.state).unwrap();
     assert_eq!(
-        h.state.operational_params.banned_keywords,
-        vec!["exfiltrate".to_string()]
+        kv_state.values["banned_keywords"].as_string_list(),
+        Some(&["exfiltrate".to_string()][..])
     );
     assert_eq!(
         h.state.constitution().unwrap().invariants.protected_rules,
         vec!["never_disable_audit".to_string()]
+    );
+
+    // Verify std.typed_kv projects cleanly.
+    let kv_proj = TypedKvActionModule.project_state(&h.state).unwrap().unwrap();
+    assert_eq!(
+        kv_proj.as_map().unwrap().get("banned_keywords"),
+        Some(&CanonicalValue::Array(vec![CanonicalValue::String(
+            "exfiltrate".into()
+        )]))
     );
 
     h.verify_full_replay();

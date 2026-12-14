@@ -5,8 +5,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::GovernorError;
-
 /// 32-byte BLAKE3 or SHA-256 digest.
 pub type Hash = [u8; 32];
 
@@ -92,8 +90,9 @@ impl fmt::Display for CommandId {
     }
 }
 
-/// Raw canonical CBOR payload bytes carried verbatim inside `SignedCommand`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Raw canonical CBOR payload bytes carried verbatim inside `SignedCommand`,
+/// `PluginSpec`, `LeafState.tally`, and `State.module_state`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CanonicalBytes(#[serde(with = "serde_bytes")] pub Vec<u8>);
 
@@ -179,28 +178,6 @@ pub enum TypedValue {
 /// Typed parameter map passed in proposals and actions.
 pub type TypedParams = BTreeMap<String, TypedValue>;
 
-/// Canonical 8-variant ballot choice vocabulary (serialized in `snake_case`, no aliases).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BallotChoice {
-    Approve,
-    Reject,
-    Abstain,
-    Support,
-    StandAside,
-    Block,
-    Consent,
-    ParamountObjection,
-}
-
-impl BallotChoice {
-    /// Returns `true` for blocking ballot choices (`Block` and `ParamountObjection`).
-    #[inline]
-    pub const fn is_blocking(self) -> bool {
-        matches!(self, Self::Block | Self::ParamountObjection)
-    }
-}
-
 /// Ballot and failure-reason visibility policy after a proposal resolves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,28 +185,6 @@ pub enum BallotVisibility {
     Public,
     TallyOnly,
     AuditorOnly,
-}
-
-/// Graduated sanction modes for `builtin.sanction`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SanctionMode {
-    Admonish,
-    Suspend,
-    Expel,
-}
-
-impl SanctionMode {
-    pub fn from_str_variant(s: &str) -> Result<Self, GovernorError> {
-        match s {
-            "admonish" => Ok(Self::Admonish),
-            "suspend" => Ok(Self::Suspend),
-            "expel" => Ok(Self::Expel),
-            other => Err(GovernorError::InvalidParams(format!(
-                "invalid sanction mode `{other}`"
-            ))),
-        }
-    }
 }
 
 /// Author principal of a signed command/event.

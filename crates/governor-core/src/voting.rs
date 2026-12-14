@@ -1,98 +1,28 @@
-//! Exact integer-weighted voting engine and depth-bounded composable policy trees.
+//! Depth-bounded composable policy trees and compound tree evaluation.
 //!
-//! Zero floating-point arithmetic: all threshold, quorum, `min_support`, and
-//! `WeightedCombine` evaluations use checked `u128` cross-multiplication.
+//! Concrete voting rules and tally representations live in [`crate::plugin::VotingRulePlugin`]
+//! implementations (such as `governor-std`). The kernel owns only the policy tree combinators
+//! (`Immediate`, `Leaf`, `All`, `Any`, `WeightedCombine`, `Sequential`) and exact integer
+//! `WeightedCombine` evaluation.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::canonical::PluginSpec;
 use crate::error::GovernorError;
 use crate::graph::{GroupKind, OrgGraph};
-use crate::math::{Ratio, Weight};
-use crate::types::{BallotChoice, GroupId, SubPolicyId};
+use crate::math::Weight;
+use crate::types::{GroupId, SubPolicyId};
 
 /// Maximum permitted compound nesting depth in a `Policy` tree.
 pub const MAX_POLICY_COMPOUND_DEPTH: usize = 2;
 
-/// Evaluation rule applied over a leaf's eligible voters or seated sortition jury.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VotingRule {
-    RelativeMajority {
-        threshold: Ratio,
-        quorum: Option<Ratio>,
-    },
-    AbsoluteThreshold {
-        threshold: Ratio,
-    },
-    Consensus {
-        quorum: Option<Ratio>,
-        min_support: Ratio,
-    },
-    Sociocracy {
-        quorum: Option<Ratio>,
-    },
-}
+/// Well-known kernel failure code when a leaf or stage has too few eligible voters.
+pub const FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS: &str = "insufficient_eligible_voters";
 
-impl VotingRule {
-    /// Returns the disjoint set of `BallotChoice` variants permitted by this rule.
-    pub const fn allowed_choices(self) -> &'static [BallotChoice] {
-        match self {
-            Self::RelativeMajority { .. } | Self::AbsoluteThreshold { .. } => &[
-                BallotChoice::Approve,
-                BallotChoice::Reject,
-                BallotChoice::Abstain,
-            ],
-            Self::Consensus { .. } => &[
-                BallotChoice::Support,
-                BallotChoice::StandAside,
-                BallotChoice::Block,
-            ],
-            Self::Sociocracy { .. } => &[BallotChoice::Consent, BallotChoice::ParamountObjection],
-        }
-    }
-
-    /// Validate rule ratios and threshold lower bounds.
-    pub fn validate(self) -> Result<(), GovernorError> {
-        let validate_majority_threshold = |t: Ratio| -> Result<(), GovernorError> {
-            t.validate()?;
-            if !t.is_at_least_half() {
-                return Err(GovernorError::InvalidPolicy(format!(
-                    "majority/absolute threshold `{t}` must be >= 1/2"
-                )));
-            }
-            Ok(())
-        };
-
-        match self {
-            Self::RelativeMajority { threshold, quorum } => {
-                validate_majority_threshold(threshold)?;
-                if let Some(q) = quorum {
-                    q.validate()?;
-                }
-            }
-            Self::AbsoluteThreshold { threshold } => {
-                validate_majority_threshold(threshold)?;
-            }
-            Self::Consensus {
-                quorum,
-                min_support,
-            } => {
-                if let Some(q) = quorum {
-                    q.validate()?;
-                }
-                min_support.validate()?;
-            }
-            Self::Sociocracy { quorum } => {
-                if let Some(q) = quorum {
-                    q.validate()?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
+/// Well-known kernel failure code when a compound policy (`WeightedCombine` / `All` / `Any`) fails.
+pub const FAILURE_COMPOUND_NOT_MET: &str = "compound_not_met";
 
 /// Voter selection target for a `LeafPolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,16 +34,17 @@ pub enum VoterTarget {
     Sortition { pool: GroupId, k: u32 },
 }
 
-/// Leaf decision mechanism operating over a single group or sortition jury pool.
+/// Leaf decision mechanism operating over a single group or sortition jury pool,
+/// delegating ballot validation and tally evaluation to a registered [`crate::plugin::VotingRulePlugin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeafPolicy {
     pub target: VoterTarget,
-    pub rule: VotingRule,
+    pub rule: PluginSpec,
 }
 
 impl LeafPolicy {
     /// Construct a group-targeted leaf policy.
-    pub fn group(group: impl Into<GroupId>, rule: VotingRule) -> Self {
+    pub fn group(group: impl Into<GroupId>, rule: PluginSpec) -> Self {
         Self {
             target: VoterTarget::Group(group.into()),
             rule,
@@ -121,7 +52,7 @@ impl LeafPolicy {
     }
 
     /// Construct a sortition jury leaf policy.
-    pub fn sortition(pool: impl Into<GroupId>, k: u32, rule: VotingRule) -> Self {
+    pub fn sortition(pool: impl Into<GroupId>, k: u32, rule: PluginSpec) -> Self {
         Self {
             target: VoterTarget::Sortition {
                 pool: pool.into(),
@@ -144,13 +75,9 @@ impl LeafPolicy {
         matches!(self.target, VoterTarget::Sortition { .. })
     }
 
-    /// Returns the disjoint set of `BallotChoice` variants permitted on this leaf.
-    pub const fn allowed_choices(&self) -> &'static [BallotChoice] {
-        self.rule.allowed_choices()
-    }
-
-    /// Validate leaf ratios and graph references.
-    pub fn validate(&self, graph: &OrgGraph) -> Result<(), GovernorError> {
+    /// Validate structural graph references for this leaf (rule config validation is
+    /// delegated to `GovernorEngine` via `VotingRulePlugin::validate_config`).
+    pub fn validate_structure(&self, graph: &OrgGraph) -> Result<(), GovernorError> {
         match &self.target {
             VoterTarget::Group(group) => {
                 if !OrgGraph::is_all_active(group) && !graph.groups.contains_key(group) {
@@ -179,7 +106,12 @@ impl LeafPolicy {
                 }
             }
         }
-        self.rule.validate()
+        if self.rule.kind.trim().is_empty() {
+            return Err(GovernorError::InvalidPolicy(
+                "leaf policy rule.kind must be non-empty".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -187,7 +119,7 @@ impl LeafPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {
-    /// Immediate passage with no voting (e.g., `builtin.escalate`).
+    /// Immediate passage with no voting (e.g., proposal-routed escalation).
     Immediate,
     /// Single leaf voting mechanism.
     Leaf(LeafPolicy),
@@ -210,7 +142,7 @@ pub struct IndexedLeaf<'a> {
 
 impl Policy {
     /// Validate policy structure, max compound nesting depth (<= 2), non-empty compounds,
-    /// positive weights in `WeightedCombine`, and leaf graph/ratio invariants.
+    /// positive weights in `WeightedCombine`, and leaf graph references.
     pub fn validate(&self, graph: &OrgGraph) -> Result<(), GovernorError> {
         self.validate_inner(graph, 0, true)
     }
@@ -239,7 +171,7 @@ impl Policy {
                 }
                 Ok(())
             }
-            Self::Leaf(leaf) => leaf.validate(graph),
+            Self::Leaf(leaf) => leaf.validate_structure(graph),
             Self::All(children) | Self::Any(children) => {
                 let next_depth = compound_depth + 1;
                 check_depth(next_depth)?;
@@ -397,329 +329,40 @@ fn join_prefix(prefix: &str, seg: &str) -> String {
     }
 }
 
-/// Exact integer tally accumulator for a single policy leaf (permutation-invariant `u128` sums).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TallyScore {
-    /// Count of eligible `Block` or `ParamountObjection` ballots (`is_blocked := block_count > 0`).
-    pub block_count: u32,
-    /// `Σ w_i` for `Approve`, `Support`, or `Consent`.
-    pub approve_weight: u128,
-    /// `Σ w_i` for `Reject` (on relative majority policies).
-    pub reject_weight: u128,
-    /// `Σ w_i` for ALL eligible ballots cast (including `Abstain`, `StandAside`, `Block`, `ParamountObjection`).
-    pub cast_weight: u128,
-    /// `Σ w_i` across the snapshotted eligible voter set.
-    pub eligible_weight: u128,
+/// Open, plugin-extensible failure outcome returned by a voting rule or policy combinator.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FailureOutcome {
+    /// Machine-readable reason code (e.g. `"no_quorum"`, `"threshold_not_met"`, `"block"`).
+    pub code: String,
+    /// `true` iff failure was driven by blocking/objection ballot(s) (enables revision waivers).
+    pub block_driven: bool,
 }
 
-impl TallyScore {
-    /// Initialize an empty tally with the given snapshotted `eligible_weight`.
-    pub const fn new(eligible_weight: u128) -> Self {
+impl FailureOutcome {
+    /// Construct a non-block-driven failure outcome.
+    pub fn non_blocking(code: impl Into<String>) -> Self {
         Self {
-            block_count: 0,
-            approve_weight: 0,
-            reject_weight: 0,
-            cast_weight: 0,
-            eligible_weight,
+            code: code.into(),
+            block_driven: false,
         }
     }
 
-    /// Remaining uncast eligible weight (`eligible_weight - cast_weight`).
-    pub fn uncast_weight(&self) -> Result<u128, GovernorError> {
-        self.eligible_weight
-            .checked_sub(self.cast_weight)
-            .ok_or(GovernorError::ArithmeticOverflow)
-    }
-
-    /// Apply a single valid eligible ballot of weight `weight` to this tally.
-    ///
-    /// Assumes `choice` has already been validated against `leaf.allowed_choices()`.
-    pub fn record_ballot(
-        &mut self,
-        leaf: &LeafPolicy,
-        choice: BallotChoice,
-        weight: Weight,
-    ) -> Result<(), GovernorError> {
-        let w = weight.as_u128();
-        self.cast_weight = self
-            .cast_weight
-            .checked_add(w)
-            .ok_or(GovernorError::ArithmeticOverflow)?;
-        if self.cast_weight > self.eligible_weight {
-            return Err(GovernorError::ArithmeticOverflow);
+    /// Construct a block-driven failure outcome.
+    pub fn blocking(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            block_driven: true,
         }
-
-        match choice {
-            BallotChoice::Approve | BallotChoice::Support | BallotChoice::Consent => {
-                self.approve_weight = self
-                    .approve_weight
-                    .checked_add(w)
-                    .ok_or(GovernorError::ArithmeticOverflow)?;
-            }
-            BallotChoice::Reject => {
-                // On AbsoluteThreshold, Reject resists passage by remaining out of approve_weight
-                // while counting toward cast_weight (per §4.2 table).
-                if !matches!(leaf.rule, VotingRule::AbsoluteThreshold { .. }) {
-                    self.reject_weight = self
-                        .reject_weight
-                        .checked_add(w)
-                        .ok_or(GovernorError::ArithmeticOverflow)?;
-                }
-            }
-            BallotChoice::Abstain | BallotChoice::StandAside => {
-                // Counts toward cast_weight (quorum) only.
-            }
-            BallotChoice::Block | BallotChoice::ParamountObjection => {
-                self.block_count = self
-                    .block_count
-                    .checked_add(1)
-                    .ok_or(GovernorError::ArithmeticOverflow)?;
-            }
-        }
-
-        Ok(())
     }
-}
-
-/// Cause of a failed leaf or proposal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FailureReason {
-    Block,
-    ParamountObjection,
-    ThresholdNotMet,
-    NoQuorum,
-    InsufficientSupport,
-    InsufficientEligibleVoters,
-    CompoundNotMet,
 }
 
 /// Evaluation status of a single leaf or a compound policy node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyOutcome {
     Pending,
     Passed,
-    Failed {
-        reason: FailureReason,
-        /// `true` iff top-level failure was driven by blocking failure(s) without an independent non-block rejection.
-        block_driven: bool,
-    },
-}
-
-/// Evaluate a single leaf policy against its current `TallyScore`.
-pub fn evaluate_leaf(
-    leaf: &LeafPolicy,
-    tally: &TallyScore,
-    default_quorum: Ratio,
-    early_finalize: bool,
-    is_expired: bool,
-) -> Result<PolicyOutcome, GovernorError> {
-    if tally.eligible_weight == 0 {
-        return Ok(PolicyOutcome::Failed {
-            reason: FailureReason::InsufficientEligibleVoters,
-            block_driven: false,
-        });
-    }
-
-    match leaf.rule {
-        VotingRule::RelativeMajority { threshold, quorum } => eval_relative_majority(
-            tally,
-            threshold,
-            quorum.unwrap_or(default_quorum),
-            early_finalize,
-            is_expired,
-        ),
-        VotingRule::AbsoluteThreshold { threshold } => {
-            eval_absolute_threshold(tally, threshold, early_finalize, is_expired)
-        }
-        VotingRule::Consensus {
-            quorum,
-            min_support,
-        } => eval_blocking_leaf(
-            tally,
-            quorum.unwrap_or(default_quorum),
-            min_support,
-            FailureReason::Block,
-            early_finalize,
-            is_expired,
-        ),
-        VotingRule::Sociocracy { quorum } => eval_blocking_leaf(
-            tally,
-            // Sociocracy defaults to lazy consensus `0/1` unless overridden on the leaf.
-            quorum.unwrap_or(Ratio::ZERO),
-            Ratio::ZERO,
-            FailureReason::ParamountObjection,
-            early_finalize,
-            is_expired,
-        ),
-    }
-}
-
-fn eval_relative_majority(
-    tally: &TallyScore,
-    threshold: Ratio,
-    quorum: Ratio,
-    early_finalize: bool,
-    is_expired: bool,
-) -> Result<PolicyOutcome, GovernorError> {
-    let uncast = tally.uncast_weight()?;
-    let quorum_met = quorum.met_inclusive(tally.cast_weight, tally.eligible_weight)?;
-
-    if is_expired || (early_finalize && uncast == 0) {
-        if !quorum_met {
-            return Ok(PolicyOutcome::Failed {
-                reason: FailureReason::NoQuorum,
-                block_driven: false,
-            });
-        }
-        return Ok(
-            if threshold.relative_threshold_met(tally.approve_weight, tally.reject_weight)? {
-                PolicyOutcome::Passed
-            } else {
-                PolicyOutcome::Failed {
-                    reason: FailureReason::ThresholdNotMet,
-                    block_driven: false,
-                }
-            },
-        );
-    }
-
-    if !early_finalize {
-        return Ok(PolicyOutcome::Pending);
-    }
-
-    // Worst-case for Pass: quorum already met AND even if every uncast voter votes Reject, threshold holds.
-    let worst_reject = tally
-        .reject_weight
-        .checked_add(uncast)
-        .ok_or(GovernorError::ArithmeticOverflow)?;
-    if quorum_met
-        && tally.approve_weight > 0
-        && threshold.relative_threshold_met(tally.approve_weight, worst_reject)?
-    {
-        return Ok(PolicyOutcome::Passed);
-    }
-
-    // Best-case for Pass: even if every uncast voter votes Approve, threshold cannot be met.
-    let best_approve = tally
-        .approve_weight
-        .checked_add(uncast)
-        .ok_or(GovernorError::ArithmeticOverflow)?;
-    if !threshold.relative_threshold_met(best_approve, tally.reject_weight)? {
-        return Ok(PolicyOutcome::Failed {
-            reason: FailureReason::ThresholdNotMet,
-            block_driven: false,
-        });
-    }
-
-    Ok(PolicyOutcome::Pending)
-}
-
-fn eval_absolute_threshold(
-    tally: &TallyScore,
-    threshold: Ratio,
-    early_finalize: bool,
-    is_expired: bool,
-) -> Result<PolicyOutcome, GovernorError> {
-    let uncast = tally.uncast_weight()?;
-    let passed_now =
-        threshold.absolute_threshold_met(tally.approve_weight, tally.eligible_weight)?;
-
-    if is_expired || (early_finalize && uncast == 0) {
-        return Ok(if passed_now {
-            PolicyOutcome::Passed
-        } else {
-            PolicyOutcome::Failed {
-                reason: FailureReason::ThresholdNotMet,
-                block_driven: false,
-            }
-        });
-    }
-
-    if !early_finalize {
-        return Ok(PolicyOutcome::Pending);
-    }
-
-    if passed_now {
-        return Ok(PolicyOutcome::Passed);
-    }
-
-    let best_approve = tally
-        .approve_weight
-        .checked_add(uncast)
-        .ok_or(GovernorError::ArithmeticOverflow)?;
-    if !threshold.absolute_threshold_met(best_approve, tally.eligible_weight)? {
-        return Ok(PolicyOutcome::Failed {
-            reason: FailureReason::ThresholdNotMet,
-            block_driven: false,
-        });
-    }
-
-    Ok(PolicyOutcome::Pending)
-}
-
-/// Unified evaluator for blocking policies (`Consensus` and `Sociocracy`).
-///
-/// For `Sociocracy`, `min_support` is `Ratio::ZERO` (always met) and `block_reason` is
-/// `FailureReason::ParamountObjection`.
-fn eval_blocking_leaf(
-    tally: &TallyScore,
-    quorum: Ratio,
-    min_support: Ratio,
-    block_reason: FailureReason,
-    early_finalize: bool,
-    is_expired: bool,
-) -> Result<PolicyOutcome, GovernorError> {
-    let uncast = tally.uncast_weight()?;
-
-    // Block / ParamountObjection takes precedence over NoQuorum and InsufficientSupport.
-    if tally.block_count > 0 {
-        return Ok(if is_expired || early_finalize {
-            PolicyOutcome::Failed {
-                reason: block_reason,
-                block_driven: true,
-            }
-        } else {
-            PolicyOutcome::Pending
-        });
-    }
-
-    let quorum_met = quorum.met_inclusive(tally.cast_weight, tally.eligible_weight)?;
-    let support_met = min_support.met_inclusive(tally.approve_weight, tally.eligible_weight)?;
-
-    // Pass-side early finalization is DISABLED whenever uncast > 0 because an uncast voter could block/object.
-    if is_expired || (early_finalize && uncast == 0) {
-        if !quorum_met {
-            return Ok(PolicyOutcome::Failed {
-                reason: FailureReason::NoQuorum,
-                block_driven: false,
-            });
-        }
-        if !support_met {
-            return Ok(PolicyOutcome::Failed {
-                reason: FailureReason::InsufficientSupport,
-                block_driven: false,
-            });
-        }
-        return Ok(PolicyOutcome::Passed);
-    }
-
-    // Fail-side early finalization triggers if min_support is mathematically unreachable.
-    if early_finalize {
-        let best_approve = tally
-            .approve_weight
-            .checked_add(uncast)
-            .ok_or(GovernorError::ArithmeticOverflow)?;
-        if !min_support.met_inclusive(best_approve, tally.eligible_weight)? {
-            return Ok(PolicyOutcome::Failed {
-                reason: FailureReason::InsufficientSupport,
-                block_driven: false,
-            });
-        }
-    }
-
-    Ok(PolicyOutcome::Pending)
+    Failed(FailureOutcome),
 }
 
 /// Evaluate a (non-`Sequential`) stage policy subtree given the already-evaluated outcomes of its leaves.
@@ -738,7 +381,7 @@ pub fn evaluate_policy_tree(
             } else {
                 SubPolicyId::new(prefix)
             };
-            leaf_outcomes.get(&id).copied().ok_or_else(|| {
+            leaf_outcomes.get(&id).cloned().ok_or_else(|| {
                 GovernorError::InvalidPolicy(format!("missing evaluated leaf `{id}`"))
             })
         }
@@ -755,10 +398,7 @@ pub fn evaluate_policy_tree(
                 {
                     PolicyOutcome::Pending => any_pending = true,
                     PolicyOutcome::Passed => any_passed = true,
-                    PolicyOutcome::Failed {
-                        reason,
-                        block_driven,
-                    } => failed.push((reason, block_driven)),
+                    PolicyOutcome::Failed(failure) => failed.push(failure),
                 }
             }
 
@@ -806,10 +446,7 @@ pub fn evaluate_policy_tree(
                             .checked_add(w)
                             .ok_or(GovernorError::ArithmeticOverflow)?;
                     }
-                    PolicyOutcome::Failed {
-                        reason,
-                        block_driven,
-                    } => failed.push((reason, block_driven)),
+                    PolicyOutcome::Failed(failure) => failed.push(failure),
                 }
             }
 
@@ -827,10 +464,7 @@ pub fn evaluate_policy_tree(
                     return Ok(PolicyOutcome::Passed);
                 }
                 if pending_weight == 0 || is_expired || best_pass_double <= total_weight {
-                    return Ok(aggregate_failures(
-                        &failed,
-                        Some(FailureReason::CompoundNotMet),
-                    ));
+                    return Ok(aggregate_failures(&failed, Some(FAILURE_COMPOUND_NOT_MET)));
                 }
             }
 
@@ -847,33 +481,24 @@ pub fn evaluate_policy_tree(
 /// `block_driven` is `true` iff at least one failed child is block-driven AND zero failed
 /// children had an independent non-block failure.
 fn aggregate_failures(
-    failed: &[(FailureReason, bool)],
-    non_block_override: Option<FailureReason>,
+    failed: &[FailureOutcome],
+    non_block_override: Option<&str>,
 ) -> PolicyOutcome {
-    let has_block = failed.iter().any(|(_, bd)| *bd);
-    let has_non_block = failed.iter().any(|(_, bd)| !*bd);
+    let has_block = failed.iter().any(|f| f.block_driven);
+    let has_non_block = failed.iter().any(|f| !f.block_driven);
     let block_driven = has_block && !has_non_block;
-    let reason = if block_driven {
-        if failed.iter().any(|(r, _)| *r == FailureReason::Block) {
-            FailureReason::Block
-        } else if failed
+    let code = if block_driven {
+        failed
             .iter()
-            .any(|(r, _)| *r == FailureReason::ParamountObjection)
-        {
-            FailureReason::ParamountObjection
-        } else {
-            failed
-                .first()
-                .map(|(r, _)| *r)
-                .unwrap_or(FailureReason::CompoundNotMet)
-        }
+            .find(|f| f.block_driven)
+            .map(|f| f.code.clone())
+            .unwrap_or_else(|| FAILURE_COMPOUND_NOT_MET.to_owned())
     } else {
         non_block_override
-            .or_else(|| failed.first().map(|(r, _)| *r))
-            .unwrap_or(FailureReason::CompoundNotMet)
+            .map(str::to_owned)
+            .or_else(|| failed.iter().find(|f| !f.block_driven).map(|f| f.code.clone()))
+            .or_else(|| failed.first().map(|f| f.code.clone()))
+            .unwrap_or_else(|| FAILURE_COMPOUND_NOT_MET.to_owned())
     };
-    PolicyOutcome::Failed {
-        reason,
-        block_driven,
-    }
+    PolicyOutcome::Failed(FailureOutcome { code, block_driven })
 }

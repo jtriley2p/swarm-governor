@@ -5,17 +5,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::canonical_hash;
-use crate::constitution::{Constitution, OperationalParams};
+use crate::constitution::Constitution;
 use crate::error::GovernorError;
-use crate::graph::OrgGraph;
+use crate::graph::{AgentNode, AgentStatus, OrgGraph};
 use crate::math::Weight;
+use crate::payloads::RegisterAgentPayload;
+use crate::plugin::BallotValue;
 use crate::types::{
-    ActionType, AgentId, BallotChoice, CommandId, EventAuthor, Hash, HashBytes, PendingEffect,
-    PqcPublicKey, ProposalId, SubPolicyId, TypedParams,
+    ActionType, AgentId, CanonicalBytes, CommandId, EventAuthor, GroupId, Hash, HashBytes,
+    PendingEffect, PqcPublicKey, ProposalId, SubPolicyId, TypedParams,
 };
-use crate::voting::{FailureReason, PolicyOutcome, TallyScore};
+use crate::voting::{FailureOutcome, PolicyOutcome};
 
-/// Fixed capacity of `State.recent_checkpoints` rolling FIFO ring buffer (§6.1).
+/// Fixed capacity of `State.recent_checkpoints` rolling FIFO ring buffer.
 pub const RECENT_CHECKPOINTS_CAPACITY: usize = 64;
 
 /// Global governance operating mode.
@@ -30,7 +32,7 @@ pub enum GovernanceMode {
 /// Recorded ballot inside a `LeafState` (keyed by voter `AgentId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BallotRecord {
-    pub choice: BallotChoice,
+    pub value: BallotValue,
     pub reason: Option<String>,
     pub cast_at: i64,
     pub weight: Weight,
@@ -55,25 +57,22 @@ pub struct LeafState {
     pub sortition: Option<SortitionLeafState>,
     /// Cast ballots keyed by voter.
     pub ballots: BTreeMap<AgentId, BallotRecord>,
-    /// Exact permutation-invariant tally accumulator.
-    pub tally: TallyScore,
+    /// Canonical CBOR tally state owned by this leaf's [`crate::plugin::VotingRulePlugin`].
+    pub tally: CanonicalBytes,
     /// Latest evaluated outcome for this leaf.
     pub outcome: PolicyOutcome,
 }
 
 /// Final resolved outcome of a proposal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolvedOutcome {
     Passed,
-    Failed {
-        reason: FailureReason,
-        block_driven: bool,
-    },
+    Failed(FailureOutcome),
 }
 
 /// Lifecycle status of a proposal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalStatus {
     Pending,
@@ -86,7 +85,7 @@ pub enum ProposalStatus {
 
 impl ProposalStatus {
     #[inline]
-    pub const fn is_pending(self) -> bool {
+    pub const fn is_pending(&self) -> bool {
         matches!(self, Self::Pending)
     }
 }
@@ -99,7 +98,6 @@ pub struct ProposalState {
     pub action_type: ActionType,
     pub params: TypedParams,
     pub params_hash: HashBytes,
-    pub dedup_key: Option<HashBytes>,
     pub created_seq: u64,
     pub created_at: i64,
     pub sortition_seed: Option<HashBytes>,
@@ -109,9 +107,8 @@ pub struct ProposalState {
     pub stage_expires_at: i64,
     pub leaves: BTreeMap<SubPolicyId, LeafState>,
     pub status: ProposalStatus,
+    /// Optional lightweight lineage link to a prior proposal (validated/tracked by proposal guards).
     pub supersedes: Option<ProposalId>,
-    pub superseded_by: Option<ProposalId>,
-    pub revision_depth: u32,
 }
 
 impl ProposalState {
@@ -132,15 +129,7 @@ impl ProposalState {
     }
 }
 
-/// Key for tracking per-proposer post-failure cooldowns.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct CooldownKey {
-    pub proposer: AgentId,
-    pub action_type: ActionType,
-    pub dedup_key: Option<HashBytes>,
-}
-
-/// Complete, event-sourced governance state folded purely by `apply_event`.
+/// Complete, event-sourced governance state folded purely by [`crate::engine::GovernorEngine::apply_event`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub last_seq: u64,
@@ -149,16 +138,16 @@ pub struct State {
     pub mode: GovernanceMode,
     pub constitution: Option<Constitution>,
     pub org_graph: OrgGraph,
-    pub operational_params: OperationalParams,
     pub revoked_pubkeys: BTreeSet<PqcPublicKey>,
     pub author_nonces: BTreeMap<EventAuthor, u64>,
     pub recent_checkpoints: VecDeque<HashBytes>,
     pub last_checkpoint_id: u64,
     pub proposals: BTreeMap<ProposalId, ProposalState>,
-    pub active_dedup_keys: BTreeMap<HashBytes, ProposalId>,
-    pub failure_cooldowns: BTreeMap<CooldownKey, i64>,
+    /// Rolling escalation timestamps per agent for the kernel escalation safety valve.
     pub escalation_history: BTreeMap<AgentId, Vec<i64>>,
     pub pending_effects: BTreeMap<CommandId, PendingEffect>,
+    /// Plugin-owned canonical CBOR state entries (used by `ActionModule`s and `ProposalGuard`s).
+    pub module_state: BTreeMap<String, CanonicalBytes>,
 }
 
 impl State {
@@ -228,6 +217,98 @@ impl State {
             .values()
             .filter(|p| p.status.is_pending() && &p.proposer == agent_id)
             .count() as u32
+    }
+
+    /// Read a plugin-owned canonical CBOR entry from `module_state`.
+    pub fn module_state_entry(&self, key: &str) -> Option<&CanonicalBytes> {
+        self.module_state.get(key)
+    }
+
+    /// Write a plugin-owned canonical CBOR entry into `module_state`.
+    pub fn set_module_state(&mut self, key: impl Into<String>, value: CanonicalBytes) {
+        self.module_state.insert(key.into(), value);
+    }
+
+    /// Validate that a candidate agent public key is ML-DSA-65 and neither revoked nor colliding.
+    pub fn validate_new_agent_pubkey(&self, pubkey: &PqcPublicKey) -> Result<(), GovernorError> {
+        let constitution = self.constitution()?;
+        if !matches!(pubkey, PqcPublicKey::MlDsa65(_)) {
+            return Err(GovernorError::SignatureAlgorithmMismatch);
+        }
+        if self.revoked_pubkeys.contains(pubkey)
+            || self.org_graph.contains_pubkey(pubkey)
+            || pubkey == &constitution.server_pubkey
+        {
+            return Err(GovernorError::DuplicateOrRevokedPublicKey);
+        }
+        Ok(())
+    }
+
+    /// Atomically register a new active agent into `self.org_graph`, enforcing key uniqueness,
+    /// `OrgGraph` invariants, and (when `allowed_groups` is `Some`) non-`JuryPool` allowlist rules.
+    pub fn register_agent(
+        &mut self,
+        payload: RegisterAgentPayload,
+        allowed_groups: Option<&BTreeSet<GroupId>>,
+    ) -> Result<(), GovernorError> {
+        let max_weight = self.constitution()?.max_weight();
+        if self.org_graph.agents.contains_key(&payload.agent_id) {
+            return Err(GovernorError::DuplicateAgent(payload.agent_id));
+        }
+        self.validate_new_agent_pubkey(&payload.pubkey)?;
+
+        if let Some(allowlist) = allowed_groups {
+            for g in &payload.groups {
+                if !allowlist.contains(g) {
+                    return Err(GovernorError::ImmutableGraphGuardrail(format!(
+                        "group `{g}` not in constitutional allowed_groups"
+                    )));
+                }
+                if self.org_graph.is_or_under_jury_pool(g) {
+                    return Err(GovernorError::ImmutableGraphGuardrail(format!(
+                        "cannot register into JuryPool group `{g}` via agent action"
+                    )));
+                }
+            }
+        }
+
+        let mut next_graph = self.org_graph.clone();
+        next_graph.agents.insert(
+            payload.agent_id.clone(),
+            AgentNode {
+                pubkey: payload.pubkey,
+                status: AgentStatus::Active,
+                strikes: 0,
+                metadata: payload.metadata,
+            },
+        );
+        if !payload.groups.is_empty() {
+            next_graph
+                .member_of
+                .insert(payload.agent_id, payload.groups);
+        }
+        next_graph.validate(max_weight)?;
+        self.org_graph = next_graph;
+        Ok(())
+    }
+
+    /// Enforce and record an escalation against the constitutional rolling rate limit.
+    /// Shared by both the kernel `EventKind::Escalate` safety valve and `std.escalate`.
+    pub fn record_escalation(&mut self, agent_id: &AgentId, now: i64) -> Result<(), GovernorError> {
+        let rate = self.constitution()?.escalation_rate_limit();
+        let window = rate.window_secs as i64;
+        let cutoff = now.saturating_sub(window);
+        let history = self
+            .escalation_history
+            .entry(agent_id.clone())
+            .or_default();
+        history.retain(|&ts| ts > cutoff);
+        if history.len() >= rate.max_count as usize {
+            let retry_after = history[0].saturating_add(window);
+            return Err(GovernorError::EscalationRateLimited { retry_after });
+        }
+        history.push(now);
+        Ok(())
     }
 
     /// Deterministic canonical state-root hash (`BLAKE3(CanonicalCBOR(State))`).

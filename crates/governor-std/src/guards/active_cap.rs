@@ -1,0 +1,106 @@
+//! `std.active_proposal_cap` — limits concurrent `PENDING` proposals per agent.
+
+use governor_core::{
+    ActionSpec, ActionType, CanonicalBytes, CanonicalValue, Constitution, GovernorError,
+    PluginSpec, Policy, ProposalGuard, ProposalGuardCtx, ProposalResolvedCtx, State, from_cbor,
+    to_canonical_cbor,
+};
+use serde::{Deserialize, Serialize};
+
+pub const GUARD_ACTIVE_PROPOSAL_CAP: &str = "std.active_proposal_cap";
+pub const DEFAULT_MAX_ACTIVE_PROPOSALS: u32 = 5;
+
+const fn default_max_active() -> u32 {
+    DEFAULT_MAX_ACTIVE_PROPOSALS
+}
+
+/// Configuration for `std.active_proposal_cap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveProposalCapConfig {
+    #[serde(default = "default_max_active")]
+    pub max_active: u32,
+}
+
+impl Default for ActiveProposalCapConfig {
+    fn default() -> Self {
+        Self {
+            max_active: DEFAULT_MAX_ACTIVE_PROPOSALS,
+        }
+    }
+}
+
+impl ActiveProposalCapConfig {
+    pub fn spec(max_active: u32) -> Result<PluginSpec, GovernorError> {
+        PluginSpec::from_config(GUARD_ACTIVE_PROPOSAL_CAP, &Self { max_active })
+    }
+}
+
+/// Standard active-proposal-cap [`ProposalGuard`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ActiveProposalCapGuard;
+
+impl ProposalGuard for ActiveProposalCapGuard {
+    fn id(&self) -> &'static str {
+        GUARD_ACTIVE_PROPOSAL_CAP
+    }
+
+    fn compile_config(&self, raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+        let cfg: ActiveProposalCapConfig = if raw.is_null() {
+            ActiveProposalCapConfig::default()
+        } else {
+            raw.deserialize_into()
+                .map_err(|e| GovernorError::InvalidPluginConfig {
+                    plugin: self.id().to_owned(),
+                    message: e.to_string(),
+                })?
+        };
+        Ok(CanonicalBytes(to_canonical_cbor(&cfg)?))
+    }
+
+    fn validate_config(
+        &self,
+        _constitution: &Constitution,
+        _action_ctx: Option<(&ActionType, &ActionSpec)>,
+        cfg: &CanonicalBytes,
+    ) -> Result<(), GovernorError> {
+        let _: ActiveProposalCapConfig =
+            from_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: e.to_string(),
+            })?;
+        Ok(())
+    }
+
+    fn on_propose(
+        &self,
+        state: &mut State,
+        ctx: &ProposalGuardCtx<'_>,
+        cfg_bytes: &CanonicalBytes,
+    ) -> Result<(), GovernorError> {
+        if matches!(ctx.spec.policy, Policy::Immediate) {
+            return Ok(());
+        }
+        let cfg: ActiveProposalCapConfig = from_cbor(cfg_bytes.as_slice())?;
+        if state.active_proposal_count(ctx.proposer) >= cfg.max_active {
+            return Err(GovernorError::GuardRejected {
+                guard: self.id().to_owned(),
+                message: format!(
+                    "active proposal cap ({}) exceeded for agent `{}`",
+                    cfg.max_active, ctx.proposer
+                ),
+                retry_after: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn on_resolved(
+        &self,
+        _state: &mut State,
+        _ctx: &ProposalResolvedCtx<'_>,
+        _cfg: &CanonicalBytes,
+    ) -> Result<(), GovernorError> {
+        Ok(())
+    }
+}
