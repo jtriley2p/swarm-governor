@@ -173,145 +173,128 @@ pub async fn dispatch_with_retry(
 // Built-in Idempotent Handlers
 // ---------------------------------------------------------------------------
 
-/// Built-in idempotent handler for `builtin.escalate` (structured log + optional webhook).
-pub struct EscalateHandler {
+struct WebhookActionHandler {
+    log_label: Option<&'static str>,
     webhook_url: Option<String>,
+    default_detail: &'static str,
     client: reqwest::Client,
     processed: Mutex<BTreeSet<CommandId>>,
 }
 
-impl EscalateHandler {
-    pub fn new(webhook_url: Option<String>) -> Self {
+impl WebhookActionHandler {
+    fn new(
+        log_label: Option<&'static str>,
+        webhook_url: Option<String>,
+        default_detail: &'static str,
+        timeout: Duration,
+    ) -> Self {
         Self {
+            log_label,
             webhook_url,
+            default_detail,
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
+                .timeout(timeout)
                 .build()
                 .expect("reqwest client"),
             processed: Mutex::new(BTreeSet::new()),
         }
+    }
+}
+
+#[async_trait]
+impl ActionHandler for WebhookActionHandler {
+    async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
+        let cmd_id = dispatch.command.command_id;
+        if self.processed.lock().unwrap().contains(&cmd_id) {
+            return Ok(Some("idempotent_replay_noop".into()));
+        }
+
+        if let Some(label) = self.log_label {
+            info!(
+                command_id = %cmd_id,
+                action_type = %dispatch.command.action_type,
+                proposal_id = ?dispatch.command.proposal_id,
+                resolving_seq = dispatch.command.resolving_seq,
+                "{label}"
+            );
+        }
+
+        let detail = if let Some(ref url) = self.webhook_url {
+            let status = post_signed_dispatch(&self.client, url, dispatch).await?;
+            if self.default_detail.is_empty() {
+                status
+            } else {
+                self.default_detail.to_owned()
+            }
+        } else {
+            self.default_detail.to_owned()
+        };
+
+        self.processed.lock().unwrap().insert(cmd_id);
+        Ok(Some(detail))
+    }
+}
+
+/// Built-in idempotent handler for `builtin.escalate` (structured log + optional webhook).
+pub struct EscalateHandler(WebhookActionHandler);
+
+impl EscalateHandler {
+    pub fn new(webhook_url: Option<String>) -> Self {
+        Self(WebhookActionHandler::new(
+            Some("HUMAN ESCALATION dispatched"),
+            webhook_url,
+            "escalation_notified",
+            Duration::from_secs(10),
+        ))
     }
 }
 
 #[async_trait]
 impl ActionHandler for EscalateHandler {
     async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
-        if self
-            .processed
-            .lock()
-            .unwrap()
-            .contains(&dispatch.command.command_id)
-        {
-            return Ok(Some("idempotent_replay_noop".into()));
-        }
-
-        info!(
-            command_id = %dispatch.command.command_id,
-            action_type = %dispatch.command.action_type,
-            resolving_seq = dispatch.command.resolving_seq,
-            "HUMAN ESCALATION dispatched"
-        );
-
-        if let Some(ref url) = self.webhook_url {
-            post_signed_dispatch(&self.client, url, dispatch).await?;
-        }
-
-        self.processed
-            .lock()
-            .unwrap()
-            .insert(dispatch.command.command_id);
-        Ok(Some("escalation_notified".into()))
+        self.0.execute(dispatch).await
     }
 }
 
 /// Built-in idempotent handler for `builtin.sanction` (enforcement/revocation hook + optional webhook).
-pub struct SanctionHandler {
-    webhook_url: Option<String>,
-    client: reqwest::Client,
-    processed: Mutex<BTreeSet<CommandId>>,
-}
+pub struct SanctionHandler(WebhookActionHandler);
 
 impl SanctionHandler {
     pub fn new(webhook_url: Option<String>) -> Self {
-        Self {
+        Self(WebhookActionHandler::new(
+            Some("SANCTION enforcement hook dispatched"),
             webhook_url,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .expect("reqwest client"),
-            processed: Mutex::new(BTreeSet::new()),
-        }
+            "sanction_enforced",
+            Duration::from_secs(10),
+        ))
     }
 }
 
 #[async_trait]
 impl ActionHandler for SanctionHandler {
     async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
-        if self
-            .processed
-            .lock()
-            .unwrap()
-            .contains(&dispatch.command.command_id)
-        {
-            return Ok(Some("idempotent_replay_noop".into()));
-        }
-
-        info!(
-            command_id = %dispatch.command.command_id,
-            proposal_id = ?dispatch.command.proposal_id,
-            resolving_seq = dispatch.command.resolving_seq,
-            "SANCTION enforcement hook dispatched"
-        );
-
-        if let Some(ref url) = self.webhook_url {
-            post_signed_dispatch(&self.client, url, dispatch).await?;
-        }
-
-        self.processed
-            .lock()
-            .unwrap()
-            .insert(dispatch.command.command_id);
-        Ok(Some("sanction_enforced".into()))
+        self.0.execute(dispatch).await
     }
 }
 
 /// Generic idempotent HTTP webhook handler for external domain actions (`external.webhook_or_handler`).
-pub struct HttpWebhookHandler {
-    url: String,
-    client: reqwest::Client,
-    processed: Mutex<BTreeSet<CommandId>>,
-}
+pub struct HttpWebhookHandler(WebhookActionHandler);
 
 impl HttpWebhookHandler {
     pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()
-                .expect("reqwest client"),
-            processed: Mutex::new(BTreeSet::new()),
-        }
+        Self(WebhookActionHandler::new(
+            None,
+            Some(url.into()),
+            "",
+            Duration::from_secs(15),
+        ))
     }
 }
 
 #[async_trait]
 impl ActionHandler for HttpWebhookHandler {
     async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
-        if self
-            .processed
-            .lock()
-            .unwrap()
-            .contains(&dispatch.command.command_id)
-        {
-            return Ok(Some("idempotent_replay_noop".into()));
-        }
-        let body = post_signed_dispatch(&self.client, &self.url, dispatch).await?;
-        self.processed
-            .lock()
-            .unwrap()
-            .insert(dispatch.command.command_id);
-        Ok(Some(body))
+        self.0.execute(dispatch).await
     }
 }
 

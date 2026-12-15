@@ -14,17 +14,21 @@ use governor_core::{
     AgentId, CanonicalBytes, EventAuthor, EventKind, ParamsSchema, PqcPublicKey, PqcSignature,
     SignedCommand, to_canonical_cbor,
 };
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::Mutex;
 
 use crate::error::{McpError, McpResult};
 use crate::keys::{AgentCheckpointHeader, KeyBackend, decode_hash32, session_auth_signing_bytes};
 use crate::mcp::{
-    ActionSchemasResponse, ChallengeRequest, ChallengeResponse, ERR_AUTH_REQUIRED,
-    ERR_REHANDSHAKE_REQUIRED, JsonRpcRequest, JsonRpcResponse, NonceResponse, VerifyRequest,
-    VerifyResponse, parse_escalate_args, parse_propose_args, parse_vote_args,
+    ChallengeRequest, ChallengeResponse, ERR_AUTH_REQUIRED, ERR_FORBIDDEN,
+    ERR_REHANDSHAKE_REQUIRED, HEADER_CHECKPOINT, HEADER_CHECKPOINT_ID, JsonRpcRequest,
+    JsonRpcResponse, NonceResponse, VerifyRequest, VerifyResponse, parse_escalate_args,
+    parse_propose_args, parse_vote_args,
 };
-use crate::projection::AgentStatusProjection;
+
+type ExpelledHook = Arc<dyn Fn(&AgentId) + Send + Sync>;
 
 struct ClientInner {
     session_token: Option<String>,
@@ -41,6 +45,7 @@ pub struct SigningClient {
     key_backend: Arc<dyn KeyBackend>,
     http: reqwest::Client,
     inner: Mutex<ClientInner>,
+    on_expelled: Option<ExpelledHook>,
 }
 
 impl SigningClient {
@@ -66,17 +71,29 @@ impl SigningClient {
                 verified_checkpoint: None,
                 action_schemas: BTreeMap::new(),
             }),
+            on_expelled: None,
         })
+    }
+
+    /// Attach a reactive callback invoked if the server reports this agent is permanently expelled.
+    pub fn with_expelled_hook(mut self, hook: ExpelledHook) -> Self {
+        self.on_expelled = Some(hook);
+        self
     }
 
     pub fn agent_id(&self) -> &AgentId {
         &self.agent_id
     }
 
+    fn trigger_expelled_hook(&self) {
+        if let Some(ref hook) = self.on_expelled {
+            hook(&self.agent_id);
+        }
+    }
+
     /// Force-clear cached session state so the next call re-handshakes (e.g., after `RotateAgentKey`).
     pub async fn invalidate_session(&self) {
-        let mut guard = self.inner.lock().await;
-        guard.session_token = None;
+        self.inner.lock().await.session_token = None;
     }
 
     /// Perform ML-DSA-65 challenge-response handshake, recover `last_nonce`, fetch action schemas,
@@ -86,27 +103,80 @@ impl SigningClient {
         self.authenticate_locked(&mut guard).await
     }
 
+    async fn decode_http_json<T: DeserializeOwned>(
+        resp: reqwest::Response,
+        label: &str,
+    ) -> McpResult<T> {
+        let status = resp.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            return Err(McpError::RehandshakeRequired(
+                "session requires re-handshake".into(),
+            ));
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(McpError::Forbidden(format!("{label} forbidden: {txt}")));
+        }
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(McpError::Auth(format!("{label} rejected ({status}): {txt}")));
+        }
+        resp.json()
+            .await
+            .map_err(|e| McpError::Protocol(format!("invalid {label} response: {e}")))
+    }
+
+    async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        body: &Req,
+        label: &str,
+    ) -> McpResult<Resp> {
+        let mut req = self
+            .http
+            .post(format!("{}{path}", self.server_url))
+            .json(body);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| McpError::Protocol(format!("{label} request failed: {e}")))?;
+        Self::decode_http_json(resp, label).await
+    }
+
+    async fn get_json<Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+        label: &str,
+    ) -> McpResult<Resp> {
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.server_url))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| McpError::Protocol(format!("{label} request failed: {e}")))?;
+        Self::decode_http_json(resp, label).await
+    }
+
     async fn authenticate_locked(&self, inner: &mut ClientInner) -> McpResult<()> {
         let seed = self.key_backend.get_agent_key(&self.agent_id)?;
 
         // 1. Request random challenge nonce.
-        let ch_resp = self
-            .http
-            .post(format!("{}/auth/challenge", self.server_url))
-            .json(&ChallengeRequest {
-                agent_id: self.agent_id.clone(),
-            })
-            .send()
-            .await
-            .map_err(|e| McpError::Auth(format!("challenge request failed: {e}")))?;
-        if !ch_resp.status().is_success() {
-            let txt = ch_resp.text().await.unwrap_or_default();
-            return Err(McpError::Auth(format!("challenge rejected: {txt}")));
-        }
-        let challenge: ChallengeResponse = ch_resp
-            .json()
-            .await
-            .map_err(|e| McpError::Auth(format!("invalid challenge response: {e}")))?;
+        let challenge: ChallengeResponse = self
+            .post_json(
+                "/auth/challenge",
+                None,
+                &ChallengeRequest {
+                    agent_id: self.agent_id.clone(),
+                },
+                "auth challenge",
+            )
+            .await?;
 
         // 2. Sign CanonicalCBOR(domain="governor.session_auth.v1", agent_id, challenge).
         let challenge_bytes = decode_hash32(&challenge.challenge_hex)?;
@@ -114,101 +184,38 @@ impl SigningClient {
         let sig = seed.sign_raw(&sign_msg);
 
         // 3. Exchange signed challenge for session token, last_nonce, and agent checkpoint header.
-        let ver_resp = self
-            .http
-            .post(format!("{}/auth/verify", self.server_url))
-            .json(&VerifyRequest {
-                agent_id: self.agent_id.clone(),
-                challenge_id: challenge.challenge_id,
-                signature_hex: hex::encode(sig),
-            })
-            .send()
-            .await
-            .map_err(|e| McpError::Auth(format!("auth verify request failed: {e}")))?;
-        if !ver_resp.status().is_success() {
-            let txt = ver_resp.text().await.unwrap_or_default();
-            return Err(McpError::Auth(format!("auth verify rejected: {txt}")));
-        }
-        let verified: VerifyResponse = ver_resp
-            .json()
-            .await
-            .map_err(|e| McpError::Auth(format!("invalid verify response: {e}")))?;
+        let verified: VerifyResponse = self
+            .post_json(
+                "/auth/verify",
+                None,
+                &VerifyRequest {
+                    agent_id: self.agent_id.clone(),
+                    challenge_id: challenge.challenge_id,
+                    signature_hex: hex::encode(sig),
+                },
+                "auth verify",
+            )
+            .await?;
 
         // 4. Verify server's compact agent checkpoint header locally against pinned `server_pubkey`.
         verified.agent_checkpoint.verify(&self.pinned_server_pubkey)?;
 
-        // 5. Fetch constitutional action schemas for deterministic TypedParams encoding.
-        let schema_resp = self
-            .http
-            .get(format!("{}/agent/schema", self.server_url))
-            .bearer_auth(&verified.session_token)
-            .send()
-            .await
-            .map_err(|e| McpError::Protocol(format!("failed fetching action schemas: {e}")))?;
-        if schema_resp.status().is_success() {
-            let schemas: ActionSchemasResponse = schema_resp
-                .json()
-                .await
-                .map_err(|e| McpError::Protocol(format!("invalid schema response: {e}")))?;
-            inner.action_schemas = schemas.actions;
-        }
-
+        inner.action_schemas = verified.actions;
         inner.session_token = Some(verified.session_token);
         inner.last_nonce = verified.last_nonce;
         inner.verified_checkpoint = Some(verified.agent_checkpoint);
         Ok(())
     }
 
-    async fn refresh_checkpoint_locked(
-        &self,
-        inner: &mut ClientInner,
-    ) -> McpResult<AgentCheckpointHeader> {
-        let token = inner
-            .session_token
-            .as_ref()
-            .ok_or_else(|| McpError::Auth("not authenticated".into()))?
-            .clone();
-        let resp = self
-            .http
-            .get(format!("{}/agent/checkpoint", self.server_url))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| McpError::Protocol(format!("checkpoint fetch failed: {e}")))?;
-        if resp.status() == reqwest::StatusCode::CONFLICT {
-            return Err(McpError::RehandshakeRequired("session requires re-handshake".into()));
-        }
-        if !resp.status().is_success() {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(McpError::Auth(format!("checkpoint fetch rejected: {txt}")));
-        }
-        let header: AgentCheckpointHeader = resp
-            .json()
-            .await
-            .map_err(|e| McpError::Protocol(format!("invalid checkpoint header: {e}")))?;
-        header.verify(&self.pinned_server_pubkey)?;
-        inner.verified_checkpoint = Some(header.clone());
-        Ok(header)
-    }
-
     async fn recover_nonce_locked(&self, inner: &mut ClientInner) -> McpResult<u64> {
         let token = inner
             .session_token
-            .as_ref()
-            .ok_or_else(|| McpError::Auth("not authenticated".into()))?
-            .clone();
-        let resp = self
-            .http
-            .get(format!("{}/agent/nonce", self.server_url))
-            .bearer_auth(&token)
-            .send()
+            .as_deref()
+            .ok_or_else(|| McpError::Auth("not authenticated".into()))?;
+        if let Ok(nr) = self
+            .get_json::<NonceResponse>("/agent/nonce", token, "nonce recovery")
             .await
-            .map_err(|e| McpError::Protocol(format!("nonce recovery failed: {e}")))?;
-        if resp.status().is_success() {
-            let nr: NonceResponse = resp
-                .json()
-                .await
-                .map_err(|e| McpError::Protocol(format!("invalid nonce response: {e}")))?;
+        {
             inner.last_nonce = nr.last_nonce;
         }
         Ok(inner.last_nonce)
@@ -226,57 +233,73 @@ impl SigningClient {
         if guard.session_token.is_none()
             && let Err(e) = self.authenticate_locked(&mut guard).await
         {
-            return JsonRpcResponse::err(id, ERR_AUTH_REQUIRED, e.to_string(), None);
+            return self.auth_err_response(id, e);
         }
 
-        // Try once; if server indicates key rotation / re-handshake required, re-auth and retry once.
+        // Try once; if server indicates re-handshake required or returns a fresher verified
+        // checkpoint on a stale-checkpoint rejection, retry once automatically.
         for attempt in 0..2 {
-            match self.dispatch_once_locked(&mut guard, &req).await {
-                Ok(resp) => {
-                    let needs_rehandshake = resp
-                        .error
-                        .as_ref()
-                        .is_some_and(|e| e.code == ERR_REHANDSHAKE_REQUIRED);
-                    if needs_rehandshake && attempt == 0 {
-                        guard.session_token = None;
-                        if let Err(e) = self.authenticate_locked(&mut guard).await {
-                            return JsonRpcResponse::err(
-                                id,
-                                ERR_AUTH_REQUIRED,
-                                format!("re-handshake failed: {e}"),
-                                None,
-                            );
-                        }
-                        continue;
-                    }
-                    return resp;
+            let outcome = self.dispatch_once_locked(&mut guard, &req).await;
+            let needs_rehandshake = match &outcome {
+                Ok((resp, _)) => resp.error.as_ref().is_some_and(|e| {
+                    e.code == ERR_REHANDSHAKE_REQUIRED || e.code == ERR_AUTH_REQUIRED
+                }),
+                Err(McpError::RehandshakeRequired(_)) | Err(McpError::Auth(_)) => true,
+                Err(_) => false,
+            };
+
+            if needs_rehandshake && attempt == 0 {
+                guard.session_token = None;
+                if let Err(e) = self.authenticate_locked(&mut guard).await {
+                    return self.auth_err_response(id, e);
                 }
-                Err(McpError::RehandshakeRequired(_)) if attempt == 0 => {
-                    guard.session_token = None;
-                    if let Err(e) = self.authenticate_locked(&mut guard).await {
-                        return JsonRpcResponse::err(
-                            id,
-                            ERR_AUTH_REQUIRED,
-                            format!("re-handshake failed: {e}"),
-                            None,
-                        );
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    return JsonRpcResponse::err(id, -32000, e.to_string(), None);
-                }
+                continue;
             }
+
+            if attempt == 0
+                && let Ok((ref resp, true)) = outcome
+                && is_stale_checkpoint_error(resp)
+            {
+                continue;
+            }
+
+            return match outcome {
+                Ok((resp, _)) => {
+                    if resp.is_expelled() {
+                        guard.session_token = None;
+                        drop(guard);
+                        self.trigger_expelled_hook();
+                    }
+                    resp
+                }
+                Err(McpError::Forbidden(msg)) => {
+                    guard.session_token = None;
+                    drop(guard);
+                    self.trigger_expelled_hook();
+                    JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, Some(json!({ "expelled": true })))
+                }
+                Err(e) => JsonRpcResponse::err(id, -32000, e.to_string(), None),
+            };
         }
 
         JsonRpcResponse::err(id, ERR_AUTH_REQUIRED, "authentication failed after retry", None)
+    }
+
+    fn auth_err_response(&self, id: JsonValue, err: McpError) -> JsonRpcResponse {
+        match err {
+            McpError::Forbidden(msg) => {
+                self.trigger_expelled_hook();
+                JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, Some(json!({ "expelled": true })))
+            }
+            other => JsonRpcResponse::err(id, ERR_AUTH_REQUIRED, other.to_string(), None),
+        }
     }
 
     async fn dispatch_once_locked(
         &self,
         inner: &mut ClientInner,
         req: &JsonRpcRequest,
-    ) -> McpResult<JsonRpcResponse> {
+    ) -> McpResult<(JsonRpcResponse, bool)> {
         let mut outbound = req.clone();
         let mut is_mutation = false;
         let mut is_status = false;
@@ -296,8 +319,11 @@ impl SigningClient {
             match tool_name.as_str() {
                 "gov_propose" | "gov_vote" | "gov_escalate" => {
                     is_mutation = true;
-                    let cp = self.refresh_checkpoint_locked(inner).await?;
-                    let cp_hash = cp.checkpoint_hash()?;
+                    let cp_hash = inner
+                        .verified_checkpoint
+                        .as_ref()
+                        .ok_or_else(|| McpError::Auth("no verified checkpoint".into()))?
+                        .checkpoint_hash()?;
 
                     let (kind, payload_cbor) = match tool_name.as_str() {
                         "gov_propose" => {
@@ -315,45 +341,56 @@ impl SigningClient {
                         _ => unreachable!(),
                     };
 
-                    let next_nonce = inner.last_nonce + 1;
                     let mut cmd = SignedCommand {
                         author: EventAuthor::Agent(self.agent_id.clone()),
-                        author_nonce: next_nonce,
+                        author_nonce: inner.last_nonce + 1,
                         recent_checkpoint: cp_hash,
                         kind,
                         payload: CanonicalBytes(payload_cbor),
                         author_sig: PqcSignature::MlDsa65(Vec::new()),
                     };
-                    let seed = self.key_backend.get_agent_key(&self.agent_id)?;
-                    seed.sign_command(&mut cmd)?;
-                    let cmd_cbor_hex = hex::encode(to_canonical_cbor(&cmd)?);
-
+                    self.key_backend
+                        .get_agent_key(&self.agent_id)?
+                        .sign_command(&mut cmd)?;
                     params_obj.insert(
                         "_meta".into(),
-                        json!({ "signed_command_cbor_hex": cmd_cbor_hex }),
+                        json!({ "signed_command_cbor_hex": hex::encode(to_canonical_cbor(&cmd)?) }),
                     );
                 }
-                "gov_status" => {
-                    is_status = true;
-                }
+                "gov_status" => is_status = true,
                 _ => {}
             }
         }
 
         let token = inner
             .session_token
-            .as_ref()
-            .ok_or_else(|| McpError::Auth("no active session".into()))?
-            .clone();
+            .as_deref()
+            .ok_or_else(|| McpError::Auth("no active session".into()))?;
 
-        let http_resp = self
+        let mut http_req = self
             .http
             .post(format!("{}/mcp", self.server_url))
-            .bearer_auth(&token)
+            .bearer_auth(token);
+        if let Some(ref cp) = inner.verified_checkpoint {
+            http_req = http_req.header(HEADER_CHECKPOINT_ID, cp.checkpoint_id.to_string());
+        }
+        let http_resp = http_req
             .json(&outbound)
             .send()
             .await
             .map_err(|e| McpError::Protocol(format!("MCP HTTP call failed: {e}")))?;
+
+        // Locally verify any updated signed `AgentCheckpointHeader` piggybacked on the response.
+        let mut checkpoint_updated = false;
+        if let Some(raw_hdr) = http_resp.headers().get(HEADER_CHECKPOINT) {
+            let encoded = raw_hdr.to_str().map_err(|e| {
+                McpError::Protocol(format!("non-ASCII {HEADER_CHECKPOINT} header: {e}"))
+            })?;
+            let cp = AgentCheckpointHeader::decode_header_value(encoded)?;
+            cp.verify(&self.pinned_server_pubkey)?;
+            inner.verified_checkpoint = Some(cp);
+            checkpoint_updated = true;
+        }
 
         let mut rpc_resp: JsonRpcResponse = http_resp
             .json()
@@ -372,31 +409,35 @@ impl SigningClient {
                     != Some(true);
             if committed {
                 inner.last_nonce += 1;
-            } else {
-                // Re-sync nonce on error in case of external/restart skew.
+            } else if !(checkpoint_updated && is_stale_checkpoint_error(&rpc_resp))
+                && rpc_resp.error.as_ref().is_none_or(|e| {
+                    e.code != ERR_REHANDSHAKE_REQUIRED && e.code != ERR_AUTH_REQUIRED
+                })
+            {
                 let _ = self.recover_nonce_locked(inner).await;
             }
         }
 
-        // For `gov_status`, verify the server's compact agent checkpoint header locally
-        // against the pinned `server_pubkey` and fold `governor_health` into the response (§6.2).
+        // For `gov_status`, fold the locally-verified `governor_health` into the response (§6.2).
         if is_status
             && rpc_resp.error.is_none()
-            && let Ok(cp) = self.refresh_checkpoint_locked(inner).await
+            && let Some(ref cp) = inner.verified_checkpoint
             && let Some(res) = rpc_resp.result.as_mut()
-            && let Some(sc) = res.get("structuredContent")
-            && let Ok(mut proj) = serde_json::from_value::<AgentStatusProjection>(sc.clone())
+            && let Some(health) = res
+                .get_mut("structuredContent")
+                .and_then(|sc| sc.get_mut("governor_health"))
+                .and_then(JsonValue::as_object_mut)
         {
-            proj.governor_health.checkpoint_id = Some(cp.checkpoint_id);
-            proj.governor_health.checkpoint_verified = true;
-            proj.governor_health.timestamp = Some(cp.timestamp);
-            let updated = serde_json::to_value(&proj)?;
-            let pretty = serde_json::to_string_pretty(&updated)?;
-            res["structuredContent"] = updated;
-            res["content"] = json!([{ "type": "text", "text": pretty }]);
+            health.insert("checkpoint_id".into(), json!(cp.checkpoint_id));
+            health.insert("checkpoint_verified".into(), json!(true));
+            health.insert("timestamp".into(), json!(cp.timestamp));
+            if let Some(sc) = res.get("structuredContent") {
+                let pretty = serde_json::to_string_pretty(sc)?;
+                res["content"] = json!([{ "type": "text", "text": pretty }]);
+            }
         }
 
-        Ok(rpc_resp)
+        Ok((rpc_resp, checkpoint_updated))
     }
 
     /// Convenience helper for direct programmatic tool calls (used by tests & tools).
@@ -456,7 +497,22 @@ impl SigningClient {
             .unwrap_or_default();
         Ok(tools
             .iter()
-            .filter_map(|t| t.get("name").and_then(JsonValue::as_str).map(ToOwned::to_owned))
+            .filter_map(|t| {
+                t.get("name")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned)
+            })
             .collect())
     }
+}
+
+fn is_stale_checkpoint_error(resp: &JsonRpcResponse) -> bool {
+    resp.error.is_none()
+        && resp.result.as_ref().is_some_and(|r| {
+            r.get("isError").and_then(JsonValue::as_bool) == Some(true)
+                && r.get("structuredContent")
+                    .and_then(|s| s.get("error"))
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|msg| msg.contains("stale or unknown recent_checkpoint hash"))
+        })
 }

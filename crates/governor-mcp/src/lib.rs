@@ -45,12 +45,12 @@ pub use projection::{
     AgentStatusProjection, AttributedBlockingReason, BlockingReasonsView, CompletedVoteReceipt,
     FramedEvidenceRef, GovernorHealthSummary, PendingVoteSeat, PublicBallotView,
     RedactedProposalView, ResolvedLeafView, UntrustedText, build_agent_status_projection,
-    sortition_leaf_can_still_pass, visible_tools_for_agent,
+    visible_tools_for_agent,
 };
 pub use proxy::{run_stdio_bridge, run_stdio_proxy};
 pub use runtime::{
     AdminCheckpointRecord, AgentLifecycleNotice, CommitResult, GovernorRuntime, SchedulerConfig,
-    SchedulerTickSummary, extract_raw_checkpoints, unix_now_secs,
+    SchedulerTickSummary, extract_raw_checkpoints, sortition_leaf_can_still_pass, unix_now_secs,
 };
 pub use signer::MultiplexedSigner;
 pub use store::{EventStore, StoredHumanAlert, VerificationReport};

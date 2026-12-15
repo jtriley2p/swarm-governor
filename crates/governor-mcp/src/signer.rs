@@ -5,7 +5,8 @@
 //!   - macOS / Docker Desktop / cross-VM fallback: localhost HTTP listener (`POST /mcp`)
 //!     with per-agent opaque local bearer token mapped strictly to `agent_id`.
 //! - Maintains a **dedicated upstream authenticated MCP session (`SigningClient`) per `agent_id`**.
-//! - Dynamically closes listeners/sessions and **zeroizes keys in RAM** on `Expel` revocation,
+//! - Dynamically closes listeners/sessions and **zeroizes keys in RAM** on `Expel` revocation
+//!   (both via in-process lifecycle notices and reactively on `expelled: true` server responses),
 //!   and rotates keys + re-handshakes on `RotateAgentKey`.
 
 use std::collections::BTreeMap;
@@ -25,7 +26,7 @@ use tracing::{info, warn};
 use crate::client::SigningClient;
 use crate::error::{McpError, McpResult};
 use crate::keys::{InMemoryKeyBackend, KeyBackend, MlDsa65Seed};
-use crate::mcp::{ERR_AUTH_REQUIRED, JsonRpcRequest, JsonRpcResponse};
+use crate::mcp::{ERR_AUTH_REQUIRED, JsonRpcRequest, JsonRpcResponse, extract_bearer_header};
 use crate::proxy::run_stdio_bridge;
 
 #[cfg(unix)]
@@ -75,13 +76,26 @@ impl MultiplexedSigner {
         bearer_token: Option<String>,
         socket_path: Option<PathBuf>,
     ) -> McpResult<()> {
+        // Clean up any previous registration for `agent_id` so socket tasks and tokens never leak.
+        if let Some(prev) = self.agents.write().unwrap().remove(&agent_id) {
+            self.cleanup_managed(prev);
+        }
+
         self.keypool.set_agent_key(&agent_id, seed)?;
-        let client = Arc::new(SigningClient::new(
-            agent_id.clone(),
-            self.server_url.clone(),
-            self.pinned_server_pubkey.clone(),
-            Arc::clone(&self.keypool) as Arc<dyn KeyBackend>,
-        )?);
+        let weak_self = Arc::downgrade(self);
+        let client = Arc::new(
+            SigningClient::new(
+                agent_id.clone(),
+                self.server_url.clone(),
+                self.pinned_server_pubkey.clone(),
+                Arc::clone(&self.keypool) as Arc<dyn KeyBackend>,
+            )?
+            .with_expelled_hook(Arc::new(move |aid: &AgentId| {
+                if let Some(signer) = weak_self.upgrade() {
+                    let _ = signer.revoke_and_zeroize_agent(aid);
+                }
+            })),
+        );
 
         let socket_task = if let Some(ref sp) = socket_path {
             Some(Self::spawn_unix_socket_listener(
@@ -112,6 +126,18 @@ impl MultiplexedSigner {
         Ok(())
     }
 
+    fn cleanup_managed(&self, managed: ManagedAgent) {
+        if let Some(handle) = managed.socket_task {
+            handle.abort();
+        }
+        if let Some(sp) = managed.socket_path {
+            let _ = std::fs::remove_file(&sp);
+        }
+        if let Some(tok) = managed.bearer_token {
+            self.token_to_agent.write().unwrap().remove(&tok);
+        }
+    }
+
     #[cfg(unix)]
     fn spawn_unix_socket_listener(
         agent_id: AgentId,
@@ -120,6 +146,8 @@ impl MultiplexedSigner {
     ) -> McpResult<JoinHandle<()>> {
         if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent)?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
         if socket_path.exists() {
             let _ = std::fs::remove_file(socket_path);
@@ -130,7 +158,6 @@ impl MultiplexedSigner {
                 socket_path.display()
             )))
         })?;
-        // Restrict socket permissions on host (containers bind-mount only their own socket).
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
@@ -179,15 +206,7 @@ impl MultiplexedSigner {
         let key_removed = self.keypool.remove_and_zeroize_agent_key(agent_id)?;
 
         if let Some(managed) = removed_agent {
-            if let Some(handle) = managed.socket_task {
-                handle.abort();
-            }
-            if let Some(sp) = managed.socket_path {
-                let _ = std::fs::remove_file(&sp);
-            }
-            if let Some(tok) = managed.bearer_token {
-                self.token_to_agent.write().unwrap().remove(&tok);
-            }
+            self.cleanup_managed(managed);
             info!(agent_id = %agent_id, "closed agent listeners/session and zeroized key in RAM");
             Ok(true)
         } else {
@@ -202,13 +221,7 @@ impl MultiplexedSigner {
         new_seed: MlDsa65Seed,
     ) -> McpResult<()> {
         self.keypool.set_agent_key(agent_id, new_seed)?;
-        let client = self
-            .agents
-            .read()
-            .unwrap()
-            .get(agent_id)
-            .map(|m| Arc::clone(&m.client));
-        if let Some(client) = client {
+        if let Some(client) = self.client_for(agent_id) {
             client.invalidate_session().await;
             client.connect_and_authenticate().await?;
         }
@@ -232,59 +245,30 @@ impl MultiplexedSigner {
     }
 }
 
+fn unauthorized_jsonrpc(id: serde_json::Value, msg: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(JsonRpcResponse::err(id, ERR_AUTH_REQUIRED, msg, None)),
+    )
+        .into_response()
+}
+
 async fn signer_http_mcp(
     AxumState(signer): AxumState<Arc<MultiplexedSigner>>,
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
     let id = req.id.clone().unwrap_or(serde_json::Value::Null);
-    let token = headers
-        .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .map(str::trim);
-
-    let Some(token) = token else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(JsonRpcResponse::err(
-                id,
-                ERR_AUTH_REQUIRED,
-                "missing per-agent bearer token",
-                None,
-            )),
-        )
-            .into_response();
+    let Some(token) = extract_bearer_header(&headers) else {
+        return unauthorized_jsonrpc(id, "missing per-agent bearer token");
     };
 
-    let client = {
-        let map = signer.token_to_agent.read().unwrap();
-        let Some(agent_id) = map.get(token).cloned() else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(JsonRpcResponse::err(
-                    id,
-                    ERR_AUTH_REQUIRED,
-                    "invalid or revoked agent bearer token",
-                    None,
-                )),
-            )
-                .into_response();
-        };
-        signer.client_for(&agent_id)
+    let Some(agent_id) = signer.token_to_agent.read().unwrap().get(token).cloned() else {
+        return unauthorized_jsonrpc(id, "invalid or revoked agent bearer token");
     };
 
-    let Some(client) = client else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(JsonRpcResponse::err(
-                id,
-                ERR_AUTH_REQUIRED,
-                "agent session terminated",
-                None,
-            )),
-        )
-            .into_response();
+    let Some(client) = signer.client_for(&agent_id) else {
+        return unauthorized_jsonrpc(id, "agent session terminated");
     };
 
     Json(client.handle_jsonrpc(req).await).into_response()

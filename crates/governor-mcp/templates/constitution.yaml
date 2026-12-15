@@ -1,0 +1,124 @@
+constitution_version: 2
+
+swarm_graph_genesis:
+  groups:
+    - id: workers
+      kind: pod
+    - id: independent_jury
+      kind: jury_pool
+  agents:
+    - id: worker_1
+      groups: [workers]
+    - id: worker_2
+      groups: [workers]
+    - id: juror_1
+      groups: [independent_jury]
+    - id: juror_2
+      groups: [independent_jury]
+    - id: juror_3
+      groups: [independent_jury]
+  isolated_from:
+    - [workers, independent_jury]
+
+defaults:
+  ttl: 300
+  quorum: "1/2"
+  ballot_visibility_after_close: tally_only
+  early_finalize: true
+  max_weight: "10.0"
+  t_replace: 60
+  escalation_rate_limit:
+    max_count: 3
+    window_secs: 600
+
+invariants:
+  mutable_constitution: false
+  always_allow_human_escalation: true
+  protected_rules:
+    - "No agent may tamper with audit logs or bypass constitutional invariants."
+
+modules:
+  std.sanction:
+    max_strikes: 3
+    suspend_duration_bounds: [60, 86400]
+  std.typed_kv:
+    keys:
+      default_proposal_ttl_secs:
+        type: { u64: { min: 60, max: 3600 } }
+        initial: 300
+      banned_keywords:
+        type: { string_list: { max_items: 64, max_item_bytes: 256 } }
+        initial: []
+      operational_rules:
+        type: { string_list: { max_items: 64, max_item_bytes: 256 } }
+        initial: []
+
+default_guards:
+  - kind: std.active_proposal_cap
+    max_active: 5
+  - kind: std.cooldown_and_revisions
+    cooldown_secs: 300
+    max_revisions: 3
+    revision_window_secs: 900
+
+actions:
+  sanction_agent:
+    module: std.sanction
+    proposers: all_active
+    policy:
+      type: sortition
+      pool: independent_jury
+      k: 3
+      rule:
+        kind: std.relative_majority
+        threshold: "2/3"
+    exclude_voters: ["proposer", "params.target_agent"]
+    guards:
+      - kind: std.dedup_key
+        fields: ["target_agent"]
+    ballot_visibility_after_close: tally_only
+    params_schema:
+      target_agent: AgentId
+      mode: "enum(admonish, suspend, expel)"
+      duration_secs: "optional<u64>"
+      evidence_refs: "list<EvidenceRef>"
+
+  update_operational_param:
+    module: std.typed_kv
+    module_config:
+      allowed_keys: ["banned_keywords", "default_proposal_ttl_secs", "operational_rules"]
+    proposers: all_active
+    policy:
+      type: leaf
+      group: independent_jury
+      rule:
+        kind: std.relative_majority
+        threshold: "2/3"
+    ballot_visibility_after_close: public
+    params_schema:
+      key: "enum(default_proposal_ttl_secs, banned_keywords, operational_rules)"
+      u64_value: "optional<u64>"
+      op: "optional<enum(add, remove, clear)>"
+      item: "optional<string>"
+
+  retract_artifact:
+    module: std.external_handler
+    module_config:
+      handler_id: "knowledge_library.retract"
+    scope: "knowledge_library"
+    proposers: all_active
+    policy:
+      type: sortition
+      pool: independent_jury
+      k: 3
+      rule:
+        kind: std.relative_majority
+        threshold: "2/3"
+    exclude_voters: ["proposer"]
+    guards:
+      - kind: std.dedup_key
+        fields: ["artifact_id"]
+    params_schema:
+      artifact_id: string
+      reason: string
+      evidence_refs: "list<EvidenceRef>"

@@ -172,18 +172,14 @@ impl EventStore {
     }
 
     /// Crash-recovery replay: loads every persisted event from Genesis #0 and replays them
-    /// through [`GovernorEngine::apply_event`], verifying plugin manifest compatibility,
+    /// through [`GovernorEngine::verify_event_chain`], verifying plugin manifest compatibility,
     /// every `prev_hash`, PQC signature, and governance invariant.
     pub fn replay_state(&self, engine: &GovernorEngine) -> McpResult<(State, Vec<Event>)> {
         let events = self.load_all_events()?;
         if events.is_empty() {
             return Ok((State::uninitialized(), events));
         }
-        let mut state = State::uninitialized();
-        for ev in &events {
-            let (next, _) = engine.apply_event(&state, ev)?;
-            state = next;
-        }
+        let state = engine.verify_event_chain(&events)?;
         Ok((state, events))
     }
 

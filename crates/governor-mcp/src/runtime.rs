@@ -12,7 +12,6 @@
 //!   - Periodic & post-resolution SLH-DSA `Checkpoint` events + compact ML-DSA-65 `AgentCheckpointHeader`
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +19,10 @@ use governor_core::payloads::{
     ActionOutcomePayload, JurorReplacedPayload, ProposalExpiredPayload, SuspensionLiftedPayload,
 };
 use governor_core::{
-    ActionCommand, AgentId, AgentStatus, CanonicalBytes, CheckpointBody, CommandId, Effect, Event,
-    EventAuthor, EventKind, GovernanceMode, GovernorEngine, Hash, JurorReplacementReason,
-    PqcSignature, ProposalId, SignedCommand, State, SubPolicyId, canonical_hash, event_hash,
-    from_cbor, rank_sortition_candidates, to_canonical_cbor,
+    ActionCommand, ActionSpec, AgentId, AgentStatus, CanonicalBytes, CheckpointBody, CommandId,
+    Effect, EvalContext, Event, EventAuthor, EventKind, GovernanceMode, GovernorEngine, Hash,
+    JurorReplacementReason, LeafState, PqcSignature, ProposalId, SignedCommand, State, SubPolicyId,
+    canonical_hash, event_hash, from_cbor, rank_sortition_candidates, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -38,7 +37,6 @@ use crate::keys::{
     AgentCheckpointHeader, DispatchProof, MlDsa65Seed, RevocationReceipt, SlhDsaSeed, random_bytes,
     verify_session_auth,
 };
-use crate::projection::sortition_leaf_can_still_pass;
 use crate::store::EventStore;
 
 /// Current Unix epoch seconds.
@@ -86,6 +84,20 @@ pub struct CommitResult {
     pub effects: Vec<Effect>,
 }
 
+struct CommitOutcome {
+    result: CommitResult,
+    proposal_resolved: bool,
+    resumed_from_pause: bool,
+    sanctioned_agents_changed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CheckpointState {
+    header: AgentCheckpointHeader,
+    covers_seq: u64,
+    timestamp: i64,
+}
+
 /// Outstanding ML-DSA-65 session handshake challenge.
 #[derive(Debug, Clone)]
 struct PendingChallenge {
@@ -101,18 +113,17 @@ pub struct AgentSession {
     pub agent_id: AgentId,
     pub created_at: i64,
     pub pubkey_snapshot: governor_core::PqcPublicKey,
+    needs_rehandshake: bool,
 }
 
 #[derive(Default)]
 struct SessionManager {
     challenges: BTreeMap<String, PendingChallenge>,
     sessions: BTreeMap<String, AgentSession>,
-    rehandshake_tokens: BTreeSet<String>,
 }
 
 impl SessionManager {
     fn issue_challenge(&mut self, agent_id: AgentId, now: i64) -> McpResult<(String, Hash, i64)> {
-        // Prune expired challenges opportunistically.
         self.challenges.retain(|_, c| c.expires_at > now);
         let challenge_id = hex::encode(random_bytes::<16>()?);
         let challenge = random_bytes::<32>()?;
@@ -158,23 +169,23 @@ impl SessionManager {
         }
         verify_session_auth(agent_id, pending.challenge, signature, &agent.pubkey)?;
 
+        // Prune stale pre-rotation sessions for this agent now that re-handshake succeeded.
+        self.sessions
+            .retain(|_, s| !(&s.agent_id == agent_id && s.needs_rehandshake));
+
         let session_token = hex::encode(random_bytes::<32>()?);
         let session = AgentSession {
             session_token: session_token.clone(),
             agent_id: agent_id.clone(),
             created_at: now,
             pubkey_snapshot: agent.pubkey.clone(),
+            needs_rehandshake: false,
         };
         self.sessions.insert(session_token, session.clone());
         Ok(session)
     }
 
     fn validate_session(&self, state: &State, token: &str) -> McpResult<AgentId> {
-        if self.rehandshake_tokens.contains(token) {
-            return Err(McpError::RehandshakeRequired(
-                "agent key rotated; session re-handshake required".into(),
-            ));
-        }
         let session = self
             .sessions
             .get(token)
@@ -190,41 +201,28 @@ impl SessionManager {
                 session.agent_id
             )));
         }
-        if agent.pubkey != session.pubkey_snapshot {
+        if session.needs_rehandshake || agent.pubkey != session.pubkey_snapshot {
             return Err(McpError::RehandshakeRequired(
-                "agent public key changed; re-handshake required".into(),
+                "agent key rotated; session re-handshake required".into(),
             ));
         }
         Ok(session.agent_id.clone())
     }
 
     fn revoke_agent_sessions(&mut self, agent_id: &AgentId) -> usize {
-        let tokens: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| &s.agent_id == agent_id)
-            .map(|(t, _)| t.clone())
-            .collect();
-        let count = tokens.len();
-        for t in tokens {
-            self.sessions.remove(&t);
-            self.rehandshake_tokens.remove(&t);
-        }
+        let before = self.sessions.len();
+        self.sessions.retain(|_, s| &s.agent_id != agent_id);
         self.challenges.retain(|_, c| &c.agent_id != agent_id);
-        count
+        before - self.sessions.len()
     }
 
     fn force_rehandshake_agent(&mut self, agent_id: &AgentId) -> usize {
-        let tokens: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| &s.agent_id == agent_id)
-            .map(|(t, _)| t.clone())
-            .collect();
-        let count = tokens.len();
-        for t in tokens {
-            self.sessions.remove(&t);
-            self.rehandshake_tokens.insert(t);
+        let mut count = 0;
+        for session in self.sessions.values_mut() {
+            if &session.agent_id == agent_id && !session.needs_rehandshake {
+                session.needs_rehandshake = true;
+                count += 1;
+            }
         }
         count
     }
@@ -232,8 +230,19 @@ impl SessionManager {
     fn active_session_count(&self, agent_id: &AgentId) -> usize {
         self.sessions
             .values()
-            .filter(|s| &s.agent_id == agent_id)
+            .filter(|s| &s.agent_id == agent_id && !s.needs_rehandshake)
             .count()
+    }
+}
+
+struct InFlightGuard<'a> {
+    set: &'a Mutex<BTreeSet<CommandId>>,
+    cmd_id: CommandId,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.cmd_id);
     }
 }
 
@@ -241,20 +250,18 @@ impl SessionManager {
 pub struct GovernorRuntime {
     engine: Arc<GovernorEngine>,
     store: Arc<EventStore>,
-    state: Arc<RwLock<State>>,
+    state: RwLock<Arc<State>>,
     commit_lock: tokio::sync::Mutex<()>,
     server_op_key: MlDsa65Seed,
     server_cp_key: SlhDsaSeed,
     registry: Arc<HandlerRegistry>,
     dispatcher_cfg: DispatcherConfig,
     evidence_source: EvidenceSource,
-    sessions: Arc<RwLock<SessionManager>>,
-    cached_agent_checkpoint: Arc<RwLock<AgentCheckpointHeader>>,
+    sessions: RwLock<SessionManager>,
+    checkpoint: RwLock<CheckpointState>,
     scheduler_cfg: SchedulerConfig,
-    last_checkpoint_covers_seq: Arc<AtomicU64>,
-    last_checkpoint_at: Arc<AtomicI64>,
-    exhausted_alerts_sent: Arc<Mutex<BTreeSet<(ProposalId, SubPolicyId)>>>,
-    in_flight_dispatches: Arc<Mutex<BTreeSet<CommandId>>>,
+    exhausted_alerts_sent: Mutex<BTreeSet<(ProposalId, SubPolicyId)>>,
+    in_flight_dispatches: Mutex<BTreeSet<CommandId>>,
     lifecycle_tx: broadcast::Sender<AgentLifecycleNotice>,
 }
 
@@ -313,26 +320,28 @@ impl GovernorRuntime {
             }
         }
 
-        let agent_cp = AgentCheckpointHeader::sign(last_cp_id, last_cp_hash, last_cp_ts, &server_op_key)?;
+        let header = AgentCheckpointHeader::sign(last_cp_id, last_cp_hash, last_cp_ts, &server_op_key)?;
         let (lifecycle_tx, _) = broadcast::channel(256);
 
         Ok(Arc::new(Self {
             engine,
             store,
-            state: Arc::new(RwLock::new(state)),
+            state: RwLock::new(Arc::new(state)),
             commit_lock: tokio::sync::Mutex::new(()),
             server_op_key,
             server_cp_key,
             registry,
             dispatcher_cfg,
             evidence_source,
-            sessions: Arc::new(RwLock::new(SessionManager::default())),
-            cached_agent_checkpoint: Arc::new(RwLock::new(agent_cp)),
+            sessions: RwLock::new(SessionManager::default()),
+            checkpoint: RwLock::new(CheckpointState {
+                header,
+                covers_seq: last_cp_covers_seq,
+                timestamp: last_cp_ts,
+            }),
             scheduler_cfg,
-            last_checkpoint_covers_seq: Arc::new(AtomicU64::new(last_cp_covers_seq)),
-            last_checkpoint_at: Arc::new(AtomicI64::new(last_cp_ts)),
-            exhausted_alerts_sent: Arc::new(Mutex::new(BTreeSet::new())),
-            in_flight_dispatches: Arc::new(Mutex::new(BTreeSet::new())),
+            exhausted_alerts_sent: Mutex::new(BTreeSet::new()),
+            in_flight_dispatches: Mutex::new(BTreeSet::new()),
             lifecycle_tx,
         }))
     }
@@ -345,8 +354,8 @@ impl GovernorRuntime {
         &self.store
     }
 
-    pub fn state_snapshot(&self) -> State {
-        self.state.read().unwrap().clone()
+    pub fn state_snapshot(&self) -> Arc<State> {
+        Arc::clone(&self.state.read().unwrap())
     }
 
     pub fn evidence_source(&self) -> &EvidenceSource {
@@ -354,7 +363,7 @@ impl GovernorRuntime {
     }
 
     pub fn agent_checkpoint_header(&self) -> AgentCheckpointHeader {
-        self.cached_agent_checkpoint.read().unwrap().clone()
+        self.checkpoint.read().unwrap().header.clone()
     }
 
     pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<AgentLifecycleNotice> {
@@ -374,7 +383,7 @@ impl GovernorRuntime {
         agent_id: AgentId,
         now: i64,
     ) -> McpResult<(String, Hash, i64)> {
-        let st = self.state.read().unwrap();
+        let st = self.state_snapshot();
         let agent = st
             .org_graph
             .agents
@@ -395,7 +404,7 @@ impl GovernorRuntime {
         signature: &[u8],
         now: i64,
     ) -> McpResult<(AgentSession, u64, AgentCheckpointHeader)> {
-        let st = self.state.read().unwrap();
+        let st = self.state_snapshot();
         let session = self.sessions.write().unwrap().verify_and_create_session(
             &st,
             agent_id,
@@ -409,7 +418,7 @@ impl GovernorRuntime {
     }
 
     pub fn authenticate_session(&self, token: &str) -> McpResult<AgentId> {
-        let st = self.state.read().unwrap();
+        let st = self.state_snapshot();
         self.sessions.read().unwrap().validate_session(&st, token)
     }
 
@@ -420,22 +429,13 @@ impl GovernorRuntime {
     /// Spawn async dispatch tasks for every pending effect still in `State.pending_effects`
     /// (called automatically on server startup and on `EmergencyResume`).
     pub fn spawn_pending_effect_recovery(self: &Arc<Self>) -> usize {
-        let (mode, pending): (GovernanceMode, Vec<ActionCommand>) = {
-            let st = self.state.read().unwrap();
-            (
-                st.mode,
-                st.pending_effects
-                    .values()
-                    .map(|p| p.command.clone())
-                    .collect(),
-            )
-        };
-        if mode == GovernanceMode::Paused {
+        let st = self.state_snapshot();
+        if st.mode == GovernanceMode::Paused {
             return 0;
         }
         let mut spawned = 0;
-        for cmd in pending {
-            if self.spawn_action_dispatch(cmd) {
+        for pending in st.pending_effects.values() {
+            if self.spawn_action_dispatch(pending.command.clone()) {
                 spawned += 1;
             }
         }
@@ -443,11 +443,8 @@ impl GovernorRuntime {
     }
 
     fn spawn_action_dispatch(self: &Arc<Self>, cmd: ActionCommand) -> bool {
-        {
-            let mut inflight = self.in_flight_dispatches.lock().unwrap();
-            if !inflight.insert(cmd.command_id) {
-                return false;
-            }
+        if !self.in_flight_dispatches.lock().unwrap().insert(cmd.command_id) {
+            return false;
         }
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
@@ -459,11 +456,15 @@ impl GovernorRuntime {
     /// Execute one pending `ActionCommand` synchronously (awaiting completion and recording `ActionOutcome`).
     pub async fn execute_and_record_action(self: &Arc<Self>, cmd: ActionCommand) {
         let cmd_id = cmd.command_id;
-        let state_root = match self.state.read().unwrap().state_root_hash() {
+        let _in_flight_guard = InFlightGuard {
+            set: &self.in_flight_dispatches,
+            cmd_id,
+        };
+
+        let state_root = match self.state_snapshot().state_root_hash() {
             Ok(h) => h,
             Err(e) => {
                 error!(command_id = %cmd_id, error = %e, "failed computing state_root_hash for DispatchProof");
-                self.in_flight_dispatches.lock().unwrap().remove(&cmd_id);
                 return;
             }
         };
@@ -471,7 +472,6 @@ impl GovernorRuntime {
             Ok(p) => p,
             Err(e) => {
                 error!(command_id = %cmd_id, error = %e, "failed signing DispatchProof");
-                self.in_flight_dispatches.lock().unwrap().remove(&cmd_id);
                 return;
             }
         };
@@ -499,35 +499,52 @@ impl GovernorRuntime {
                 "failed recording ActionOutcome event (may already be cleared)"
             );
         }
-
-        self.in_flight_dispatches.lock().unwrap().remove(&cmd_id);
     }
 
     // -----------------------------------------------------------------------
     // Atomic Command Ingestion -> Durable Persist -> Apply -> Effects
     // -----------------------------------------------------------------------
 
-    /// Internal single-event atomic commit (non-recursive; does not auto-emit follow-up
-    /// checkpoints or juror replacements).
-    async fn commit_command_once(
+    /// Build, validate, durably persist, and apply a single event while holding `commit_lock`.
+    /// Passing a builder closure ensures server-authored commands read their `author_nonce` and
+    /// `recent_checkpoint` strictly inside `commit_lock` (preventing concurrent server nonce races).
+    async fn commit_locked(
         self: &Arc<Self>,
-        cmd: SignedCommand,
         now: i64,
-    ) -> McpResult<(CommitResult, bool, bool, bool)> {
+        build_cmd: impl FnOnce(&State) -> McpResult<SignedCommand>,
+    ) -> McpResult<CommitOutcome> {
         let _guard = self.commit_lock.lock().await;
-        let current = self.state.read().unwrap().clone();
+        let current = self.state_snapshot();
+        let cmd = build_cmd(&current)?;
         let effective_now = now.max(current.last_timestamp);
         let entropy = random_bytes::<32>()?;
 
-        // Stage 1: pure core validation & event construction.
+        // Stage 1 & 2: pure core validation & replay check before persistence.
         let event = self.engine.ingest(&current, cmd, effective_now, entropy)?;
-        // Stage 2: pure core replay check before persistence.
         let (next_state, effects) = self.engine.apply_event(&current, &event)?;
+
+        // Prepare updated agent checkpoint header BEFORE WAL append so signing errors cannot diverge WAL/RAM.
+        let new_checkpoint = if event.command.kind == EventKind::Checkpoint {
+            let body: CheckpointBody = from_cbor(event.command.payload.as_slice())?;
+            let cp_hash = canonical_hash(&body)?;
+            let header = AgentCheckpointHeader::sign(
+                body.checkpoint_id,
+                cp_hash,
+                event.timestamp,
+                &self.server_op_key,
+            )?;
+            Some(CheckpointState {
+                header,
+                covers_seq: body.covers_seq,
+                timestamp: event.timestamp,
+            })
+        } else {
+            None
+        };
 
         // Durable WAL append BEFORE updating in-memory state.
         let ev_hash = self.store.append_event(&event)?;
 
-        // Detect proposal resolution, resume-from-pause, and sanction transitions.
         let proposal_resolved = current.proposals.iter().any(|(pid, prev_p)| {
             prev_p.status.is_pending()
                 && next_state
@@ -544,30 +561,15 @@ impl GovernorRuntime {
                 .get(aid)
                 .is_some_and(|pa| pa.status.is_active() && !na.status.is_active())
         });
+        let paused_now = next_state.mode == GovernanceMode::Paused;
 
-        // If this was a Checkpoint event, refresh the compact agent checkpoint header.
-        if event.command.kind == EventKind::Checkpoint {
-            let body: CheckpointBody = from_cbor(event.command.payload.as_slice())?;
-            let cp_hash = canonical_hash(&body)?;
-            let header = AgentCheckpointHeader::sign(
-                body.checkpoint_id,
-                cp_hash,
-                event.timestamp,
-                &self.server_op_key,
-            )?;
-            *self.cached_agent_checkpoint.write().unwrap() = header;
-            self.last_checkpoint_covers_seq
-                .store(body.covers_seq, Ordering::SeqCst);
-            self.last_checkpoint_at
-                .store(event.timestamp, Ordering::SeqCst);
+        if let Some(cp_state) = new_checkpoint {
+            *self.checkpoint.write().unwrap() = cp_state;
         }
-
-        // Swap live state atomically.
-        *self.state.write().unwrap() = next_state;
+        *self.state.write().unwrap() = Arc::new(next_state);
 
         // Handle immediate synchronous effects (session revocation, re-handshake, alerts).
         let mut to_dispatch = Vec::new();
-        let paused_now = self.state.read().unwrap().mode == GovernanceMode::Paused;
         for eff in &effects {
             match eff {
                 Effect::RevokeAgent {
@@ -634,8 +636,8 @@ impl GovernorRuntime {
             self.spawn_action_dispatch(action_cmd);
         }
 
-        Ok((
-            CommitResult {
+        Ok(CommitOutcome {
+            result: CommitResult {
                 event,
                 event_hash: ev_hash,
                 effects,
@@ -643,7 +645,27 @@ impl GovernorRuntime {
             proposal_resolved,
             resumed_from_pause,
             sanctioned_agents_changed,
-        ))
+        })
+    }
+
+    fn build_server_operational_cmd<T: Serialize>(
+        &self,
+        st: &State,
+        kind: EventKind,
+        payload: &T,
+    ) -> McpResult<SignedCommand> {
+        let mut cmd = SignedCommand {
+            author: EventAuthor::Server,
+            author_nonce: st.expected_next_nonce(&EventAuthor::Server),
+            recent_checkpoint: st
+                .latest_checkpoint_hash()
+                .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
+            kind,
+            payload: CanonicalBytes(to_canonical_cbor(payload)?),
+            author_sig: PqcSignature::MlDsa65(Vec::new()),
+        };
+        self.server_op_key.sign_command(&mut cmd)?;
+        Ok(cmd)
     }
 
     /// Validate, durably persist, apply, and process effects for any `SignedCommand`
@@ -654,34 +676,33 @@ impl GovernorRuntime {
         cmd: SignedCommand,
         now: i64,
     ) -> McpResult<CommitResult> {
-        let (commit_res, proposal_resolved, resumed_from_pause, sanctioned_agents_changed) =
-            self.commit_command_once(cmd, now).await?;
+        let outcome = self.commit_locked(now, |_| Ok(cmd)).await?;
 
-        if resumed_from_pause {
+        if outcome.resumed_from_pause {
             self.spawn_pending_effect_recovery();
         }
 
         // Immediate VoterSanctioned replacement for any unvoted sortition juror (§4.3).
-        if sanctioned_agents_changed {
+        if outcome.sanctioned_agents_changed {
             let _ = self
-                .replace_eligible_jurors(commit_res.event.timestamp, true)
+                .replace_eligible_jurors(outcome.result.event.timestamp, true)
                 .await;
         }
 
         // Post-resolution or event-count-threshold SLH-DSA Checkpoint (§6.2).
-        if commit_res.event.command.kind != EventKind::Checkpoint {
-            let last_seq = self.state.read().unwrap().last_seq;
-            let last_covers = self.last_checkpoint_covers_seq.load(Ordering::SeqCst);
+        if outcome.result.event.command.kind != EventKind::Checkpoint {
+            let last_seq = self.state_snapshot().last_seq;
+            let last_covers = self.checkpoint.read().unwrap().covers_seq;
             let delta = last_seq.saturating_sub(last_covers);
-            if proposal_resolved
+            if outcome.proposal_resolved
                 || (self.scheduler_cfg.checkpoint_every_n_events > 0
                     && delta >= self.scheduler_cfg.checkpoint_every_n_events)
             {
-                let _ = self.emit_checkpoint(commit_res.event.timestamp).await;
+                let _ = self.emit_checkpoint(outcome.result.event.timestamp).await;
             }
         }
 
-        Ok(commit_res)
+        Ok(outcome.result)
     }
 
     /// Author and commit a `Server`-signed operational command (ML-DSA-65).
@@ -691,65 +712,46 @@ impl GovernorRuntime {
         payload: &T,
         now: i64,
     ) -> McpResult<CommitResult> {
-        let (nonce, recent_cp) = {
-            let st = self.state.read().unwrap();
-            (
-                st.expected_next_nonce(&EventAuthor::Server),
-                st.latest_checkpoint_hash()
-                    .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
-            )
-        };
-        let mut cmd = SignedCommand {
-            author: EventAuthor::Server,
-            author_nonce: nonce,
-            recent_checkpoint: recent_cp,
-            kind,
-            payload: CanonicalBytes(to_canonical_cbor(payload)?),
-            author_sig: PqcSignature::MlDsa65(Vec::new()),
-        };
-        self.server_op_key.sign_command(&mut cmd)?;
-        let (commit_res, proposal_resolved, _, sanctioned_changed) =
-            self.commit_command_once(cmd, now).await?;
+        let outcome = self
+            .commit_locked(now, |st| self.build_server_operational_cmd(st, kind, payload))
+            .await?;
 
-        if sanctioned_changed && kind != EventKind::JurorReplaced {
+        if outcome.sanctioned_agents_changed && kind != EventKind::JurorReplaced {
             let _ = self
-                .replace_eligible_jurors(commit_res.event.timestamp, true)
+                .replace_eligible_jurors(outcome.result.event.timestamp, true)
                 .await;
         }
-        if proposal_resolved {
-            let _ = self.emit_checkpoint(commit_res.event.timestamp).await;
+        if outcome.proposal_resolved {
+            let _ = self.emit_checkpoint(outcome.result.event.timestamp).await;
         }
-        Ok(commit_res)
+        Ok(outcome.result)
     }
 
     /// Author and commit a `Server`-signed SLH-DSA `Checkpoint` event (§6.2).
     pub async fn emit_checkpoint(self: &Arc<Self>, now: i64) -> McpResult<CommitResult> {
-        let (nonce, recent_cp, body) = {
-            let st = self.state.read().unwrap();
-            let body = CheckpointBody {
-                checkpoint_id: st.last_checkpoint_id + 1,
-                covers_seq: st.last_seq,
-                covers_head_hash: st.head_hash.0,
-                state_root_hash: st.state_root_hash()?,
-            };
-            (
-                st.expected_next_nonce(&EventAuthor::Server),
-                st.latest_checkpoint_hash()
-                    .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
-                body,
-            )
-        };
-        let mut cmd = SignedCommand {
-            author: EventAuthor::Server,
-            author_nonce: nonce,
-            recent_checkpoint: recent_cp,
-            kind: EventKind::Checkpoint,
-            payload: CanonicalBytes(to_canonical_cbor(&body)?),
-            author_sig: PqcSignature::SlhDsa(Vec::new()),
-        };
-        self.server_cp_key.sign_command(&mut cmd)?;
-        let (commit_res, _, _, _) = self.commit_command_once(cmd, now).await?;
-        Ok(commit_res)
+        let outcome = self
+            .commit_locked(now, |st| {
+                let body = CheckpointBody {
+                    checkpoint_id: st.last_checkpoint_id + 1,
+                    covers_seq: st.last_seq,
+                    covers_head_hash: st.head_hash.0,
+                    state_root_hash: st.state_root_hash()?,
+                };
+                let mut cmd = SignedCommand {
+                    author: EventAuthor::Server,
+                    author_nonce: st.expected_next_nonce(&EventAuthor::Server),
+                    recent_checkpoint: st
+                        .latest_checkpoint_hash()
+                        .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
+                    kind: EventKind::Checkpoint,
+                    payload: CanonicalBytes(to_canonical_cbor(&body)?),
+                    author_sig: PqcSignature::SlhDsa(Vec::new()),
+                };
+                self.server_cp_key.sign_command(&mut cmd)?;
+                Ok(cmd)
+            })
+            .await?;
+        Ok(outcome.result)
     }
 
     // -----------------------------------------------------------------------
@@ -779,7 +781,7 @@ impl GovernorRuntime {
 
         // 1. Lift expired temporary suspensions (`SuspensionLifted`).
         let expired_suspensions: Vec<AgentId> = {
-            let st = self.state.read().unwrap();
+            let st = self.state_snapshot();
             st.org_graph
                 .agents
                 .iter()
@@ -808,7 +810,7 @@ impl GovernorRuntime {
 
         // 3. Expire proposals past `stage_expires_at` (`ProposalExpired`).
         let expired_proposals: Vec<ProposalId> = {
-            let st = self.state.read().unwrap();
+            let st = self.state_snapshot();
             st.proposals
                 .values()
                 .filter(|p| p.status.is_pending() && now >= p.stage_expires_at)
@@ -830,13 +832,10 @@ impl GovernorRuntime {
         }
 
         // 4. Periodic SLH-DSA checkpoint if interval elapsed and new events exist.
-        let (last_seq, last_covers, last_cp_at) = {
-            let st = self.state.read().unwrap();
-            (
-                st.last_seq,
-                self.last_checkpoint_covers_seq.load(Ordering::SeqCst),
-                self.last_checkpoint_at.load(Ordering::SeqCst),
-            )
+        let last_seq = self.state_snapshot().last_seq;
+        let (last_covers, last_cp_at) = {
+            let cp = self.checkpoint.read().unwrap();
+            (cp.covers_seq, cp.timestamp)
         };
         if last_seq > last_covers
             && self.scheduler_cfg.checkpoint_interval_secs > 0
@@ -859,33 +858,36 @@ impl GovernorRuntime {
         // Loop because each replacement updates state & `ever_seated`.
         loop {
             let next_action = {
-                let st = self.state.read().unwrap();
+                let st = self.state_snapshot();
                 let constitution = st.constitution()?;
-                find_next_juror_replacement(&st, constitution, &self.engine, now, sanctioned_only)
+                let mut alerted = self.exhausted_alerts_sent.lock().unwrap();
+                // Prune alert deduplication keys for resolved proposals.
+                alerted.retain(|(pid, _)| {
+                    st.proposals.get(pid).is_some_and(|p| p.status.is_pending())
+                });
+                find_next_juror_replacement(
+                    &st,
+                    constitution,
+                    &self.engine,
+                    now,
+                    sanctioned_only,
+                    &alerted,
+                )
             };
 
             match next_action {
                 NextJurorAction::None => break,
                 NextJurorAction::Replace(payload) => {
-                    let (nonce, recent_cp) = {
-                        let st = self.state.read().unwrap();
-                        (
-                            st.expected_next_nonce(&EventAuthor::Server),
-                            st.latest_checkpoint_hash().ok_or_else(|| {
-                                McpError::Storage("missing recent checkpoint".into())
-                            })?,
-                        )
-                    };
-                    let mut cmd = SignedCommand {
-                        author: EventAuthor::Server,
-                        author_nonce: nonce,
-                        recent_checkpoint: recent_cp,
-                        kind: EventKind::JurorReplaced,
-                        payload: CanonicalBytes(to_canonical_cbor(&payload)?),
-                        author_sig: PqcSignature::MlDsa65(Vec::new()),
-                    };
-                    self.server_op_key.sign_command(&mut cmd)?;
-                    match self.commit_command_once(cmd, now).await {
+                    match self
+                        .commit_locked(now, |st| {
+                            self.build_server_operational_cmd(
+                                st,
+                                EventKind::JurorReplaced,
+                                &payload,
+                            )
+                        })
+                        .await
+                    {
                         Ok(_) => replaced_count += 1,
                         Err(e) => {
                             warn!(error = %e, "JurorReplaced submission failed");
@@ -896,27 +898,23 @@ impl GovernorRuntime {
                 NextJurorAction::ReserveExhausted {
                     proposal_id,
                     sub_policy_id,
-                    quorum_unreachable,
                     seq,
                 } => {
-                    if quorum_unreachable {
-                        let key = (proposal_id.clone(), sub_policy_id.clone());
-                        let should_alert = self.exhausted_alerts_sent.lock().unwrap().insert(key);
-                        if should_alert {
-                            let msg = format!(
-                                "Sortition reserve exhausted on proposal `{proposal_id}` leaf `{sub_policy_id}` and remaining active seats cannot reach quorum"
-                            );
-                            warn!("{msg}");
-                            let _ = self.store.record_alert(
-                                "sortition_reserve_exhausted",
-                                &msg,
-                                Some(&proposal_id),
-                                seq,
-                                now,
-                            );
-                        }
+                    let key = (proposal_id.clone(), sub_policy_id.clone());
+                    if self.exhausted_alerts_sent.lock().unwrap().insert(key) {
+                        let msg = format!(
+                            "Sortition reserve exhausted on proposal `{proposal_id}` leaf `{sub_policy_id}` and remaining active seats cannot reach quorum"
+                        );
+                        warn!("{msg}");
+                        let _ = self.store.record_alert(
+                            "sortition_reserve_exhausted",
+                            &msg,
+                            Some(&proposal_id),
+                            seq,
+                            now,
+                        );
                     }
-                    break;
+                    // Continue scanning so additional exhausted proposals can also raise alerts.
                 }
             }
         }
@@ -940,7 +938,6 @@ enum NextJurorAction {
     ReserveExhausted {
         proposal_id: ProposalId,
         sub_policy_id: SubPolicyId,
-        quorum_unreachable: bool,
         seq: u64,
     },
 }
@@ -951,6 +948,7 @@ fn find_next_juror_replacement(
     engine: &GovernorEngine,
     now: i64,
     sanctioned_only: bool,
+    already_alerted: &BTreeSet<(ProposalId, SubPolicyId)>,
 ) -> NextJurorAction {
     let mut exhausted: Option<NextJurorAction> = None;
 
@@ -1015,19 +1013,20 @@ fn find_next_juror_replacement(
                         new_juror,
                         reason,
                     });
-                } else if exhausted.is_none() {
-                    let can_pass = sortition_leaf_can_still_pass(
+                } else if exhausted.is_none()
+                    && !already_alerted.contains(&(proposal.id.clone(), sub_id.clone()))
+                    && !sortition_leaf_can_still_pass(
                         state,
                         engine,
                         spec,
                         sub_id,
                         proposal.active_stage,
                         leaf_state,
-                    );
+                    )
+                {
                     exhausted = Some(NextJurorAction::ReserveExhausted {
                         proposal_id: proposal.id.clone(),
                         sub_policy_id: sub_id.clone(),
-                        quorum_unreachable: !can_pass,
                         seq: state.last_seq,
                     });
                 }
@@ -1036,6 +1035,52 @@ fn find_next_juror_replacement(
     }
 
     exhausted.unwrap_or(NextJurorAction::None)
+}
+
+/// Check whether a sortition leaf with exhausted reserves can still pass via its
+/// registered [`governor_core::VotingRulePlugin::can_still_pass`] (§4.3).
+pub fn sortition_leaf_can_still_pass(
+    state: &State,
+    engine: &GovernorEngine,
+    spec: &ActionSpec,
+    sub_policy_id: &SubPolicyId,
+    stage_idx: usize,
+    leaf_state: &LeafState,
+) -> bool {
+    let Ok(constitution) = state.constitution() else {
+        return true;
+    };
+    let Some(leaf_spec) = spec.policy.find_stage_leaf(stage_idx, sub_policy_id) else {
+        return true;
+    };
+    let Some(rule) = engine.voting_rule(&leaf_spec.rule.kind) else {
+        return true;
+    };
+    let remaining_active_unvoted_weight: u128 = leaf_state
+        .weights
+        .iter()
+        .filter(|(aid, _)| {
+            !leaf_state.ballots.contains_key(*aid)
+                && state
+                    .org_graph
+                    .agents
+                    .get(*aid)
+                    .is_some_and(|a| a.status.is_active())
+        })
+        .map(|(_, w)| w.as_u128())
+        .sum();
+    let ctx = EvalContext {
+        default_quorum: constitution.default_quorum(),
+        early_finalize: constitution.resolved_early_finalize(spec),
+        is_expired: false,
+    };
+    rule.can_still_pass(
+        &leaf_spec.rule.config,
+        &leaf_state.tally,
+        remaining_active_unvoted_weight,
+        &ctx,
+    )
+    .unwrap_or(true)
 }
 
 /// Helper: extract all `Checkpoint` events with raw `covers_seq`/`state_root_hash` for the admin/auditor API.

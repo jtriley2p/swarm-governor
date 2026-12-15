@@ -6,13 +6,16 @@
 //! - Expel revocation receipt (`governor.revocation_receipt.v1`)
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use base64::Engine as _;
 use governor_core::{
     AgentId, CommandId, Hash, HashBytes, KeyId, PqcPublicKey, PqcSignature, PqcVerifier,
-    ProposalId, RealPqcVerifier, SignedCommand, command_signing_bytes, to_canonical_cbor,
+    ProposalId, RealPqcVerifier, SignedCommand, command_signing_bytes, from_cbor,
+    to_canonical_cbor,
 };
 use ml_dsa::{KeyExport, Keypair, MlDsa65, Seed, Signer as MlSigner, SigningKey as MlSigningKey};
 use serde::{Deserialize, Serialize};
@@ -267,8 +270,14 @@ pub struct FileKeyBackend {
 impl FileKeyBackend {
     pub fn new(root_dir: impl Into<PathBuf>) -> McpResult<Self> {
         let root_dir = root_dir.into();
-        fs::create_dir_all(root_dir.join("agents"))?;
-        fs::create_dir_all(root_dir.join("roots"))?;
+        for dir in [&root_dir, &root_dir.join("agents"), &root_dir.join("roots")] {
+            fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
         Ok(Self { root_dir })
     }
 
@@ -307,33 +316,61 @@ impl FileKeyBackend {
             fs::create_dir_all(parent)?;
         }
         let body = serde_json::to_vec_pretty(rec)?;
-        fs::write(path, body)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path)?;
+        file.write_all(&body)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         Ok(())
     }
 
-    fn read_ml_dsa(path: &Path) -> McpResult<MlDsa65Seed> {
+    fn write_key_file(path: &Path, alg: &str, seed_bytes: &[u8], pubkey: &PqcPublicKey) -> McpResult<()> {
+        let pk_bytes = match pubkey {
+            PqcPublicKey::MlDsa65(b) | PqcPublicKey::SlhDsa(b) => b,
+        };
+        let rec = KeyFileRecord {
+            alg: alg.to_owned(),
+            seed_hex: hex::encode(seed_bytes),
+            pubkey_hex: hex::encode(pk_bytes),
+        };
+        Self::write_restricted(path, &rec)
+    }
+
+    fn read_seed_bytes(path: &Path, expected_alg: &str, expected_len: usize) -> McpResult<Vec<u8>> {
         let data = fs::read(path).map_err(|e| {
             McpError::Key(format!("failed to read key file `{}`: {e}", path.display()))
         })?;
         let rec: KeyFileRecord = serde_json::from_slice(&data)?;
-        if rec.alg != "ml-dsa-65" {
+        if rec.alg != expected_alg {
             return Err(McpError::Key(format!(
-                "expected ml-dsa-65 key in `{}`, got `{}`",
+                "expected {expected_alg} key in `{}`, got `{}`",
                 path.display(),
                 rec.alg
             )));
         }
         let mut raw = hex::decode(&rec.seed_hex)
             .map_err(|e| McpError::Key(format!("invalid seed_hex: {e}")))?;
-        if raw.len() != 32 {
+        if raw.len() != expected_len {
+            let got = raw.len();
             raw.zeroize();
-            return Err(McpError::Key("ML-DSA-65 seed must be 32 bytes".into()));
+            return Err(McpError::Key(format!(
+                "{expected_alg} seed must be {expected_len} bytes, got {got}"
+            )));
         }
+        Ok(raw)
+    }
+
+    fn read_ml_dsa(path: &Path) -> McpResult<MlDsa65Seed> {
+        let mut raw = Self::read_seed_bytes(path, "ml-dsa-65", 32)?;
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&raw);
         raw.zeroize();
@@ -341,19 +378,7 @@ impl FileKeyBackend {
     }
 
     fn read_slh_dsa(path: &Path) -> McpResult<SlhDsaSeed> {
-        let data = fs::read(path).map_err(|e| {
-            McpError::Key(format!("failed to read key file `{}`: {e}", path.display()))
-        })?;
-        let rec: KeyFileRecord = serde_json::from_slice(&data)?;
-        if rec.alg != "slh-dsa-sha2-128s" {
-            return Err(McpError::Key(format!(
-                "expected slh-dsa-sha2-128s key in `{}`, got `{}`",
-                path.display(),
-                rec.alg
-            )));
-        }
-        let mut raw = hex::decode(&rec.seed_hex)
-            .map_err(|e| McpError::Key(format!("invalid seed_hex: {e}")))?;
+        let mut raw = Self::read_seed_bytes(path, "slh-dsa-sha2-128s", 48)?;
         let res = SlhDsaSeed::from_bytes(&raw);
         raw.zeroize();
         res
@@ -376,15 +401,12 @@ impl KeyBackend for FileKeyBackend {
     }
 
     fn set_agent_key(&self, agent_id: &AgentId, seed: MlDsa65Seed) -> McpResult<()> {
-        let PqcPublicKey::MlDsa65(pk) = seed.public_key() else {
-            unreachable!()
-        };
-        let rec = KeyFileRecord {
-            alg: "ml-dsa-65".into(),
-            seed_hex: hex::encode(seed.as_bytes()),
-            pubkey_hex: hex::encode(pk),
-        };
-        Self::write_restricted(&self.agent_path(agent_id)?, &rec)
+        Self::write_key_file(
+            &self.agent_path(agent_id)?,
+            "ml-dsa-65",
+            seed.as_bytes(),
+            &seed.public_key(),
+        )
     }
 
     fn remove_and_zeroize_agent_key(&self, agent_id: &AgentId) -> McpResult<bool> {
@@ -392,7 +414,6 @@ impl KeyBackend for FileKeyBackend {
         if !path.exists() {
             return Ok(false);
         }
-        // Overwrite with zeroes before unlinking.
         if let Ok(meta) = fs::metadata(&path) {
             let zeros = vec![0u8; meta.len() as usize];
             let _ = fs::write(&path, zeros);
@@ -424,15 +445,12 @@ impl KeyBackend for FileKeyBackend {
     }
 
     fn set_server_operational_key(&self, seed: MlDsa65Seed) -> McpResult<()> {
-        let PqcPublicKey::MlDsa65(pk) = seed.public_key() else {
-            unreachable!()
-        };
-        let rec = KeyFileRecord {
-            alg: "ml-dsa-65".into(),
-            seed_hex: hex::encode(seed.as_bytes()),
-            pubkey_hex: hex::encode(pk),
-        };
-        Self::write_restricted(&self.root_dir.join("server_op.key.json"), &rec)
+        Self::write_key_file(
+            &self.root_dir.join("server_op.key.json"),
+            "ml-dsa-65",
+            seed.as_bytes(),
+            &seed.public_key(),
+        )
     }
 
     fn get_server_checkpoint_key(&self) -> McpResult<SlhDsaSeed> {
@@ -440,15 +458,15 @@ impl KeyBackend for FileKeyBackend {
     }
 
     fn set_server_checkpoint_key(&self, seed: SlhDsaSeed) -> McpResult<()> {
-        let PqcPublicKey::SlhDsa(pk) = seed.public_key() else {
-            unreachable!()
-        };
-        let rec = KeyFileRecord {
-            alg: "slh-dsa-sha2-128s".into(),
-            seed_hex: hex::encode(seed.to_bytes()),
-            pubkey_hex: hex::encode(pk),
-        };
-        Self::write_restricted(&self.root_dir.join("server_cp.key.json"), &rec)
+        let mut raw = seed.to_bytes();
+        let res = Self::write_key_file(
+            &self.root_dir.join("server_cp.key.json"),
+            "slh-dsa-sha2-128s",
+            &raw,
+            &seed.public_key(),
+        );
+        raw.zeroize();
+        res
     }
 
     fn get_human_root_key(&self, key_id: &KeyId) -> McpResult<SlhDsaSeed> {
@@ -456,21 +474,53 @@ impl KeyBackend for FileKeyBackend {
     }
 
     fn set_human_root_key(&self, key_id: &KeyId, seed: SlhDsaSeed) -> McpResult<()> {
-        let PqcPublicKey::SlhDsa(pk) = seed.public_key() else {
-            unreachable!()
-        };
-        let rec = KeyFileRecord {
-            alg: "slh-dsa-sha2-128s".into(),
-            seed_hex: hex::encode(seed.to_bytes()),
-            pubkey_hex: hex::encode(pk),
-        };
-        Self::write_restricted(&self.root_path(key_id)?, &rec)
+        let mut raw = seed.to_bytes();
+        let res = Self::write_key_file(
+            &self.root_path(key_id)?,
+            "slh-dsa-sha2-128s",
+            &raw,
+            &seed.public_key(),
+        );
+        raw.zeroize();
+        res
     }
 }
 
 // ---------------------------------------------------------------------------
 // Canonical Signing Envelopes (§5.2, §6.2, §7.2)
 // ---------------------------------------------------------------------------
+
+fn sign_cbor_ml_dsa<T: Serialize>(input: &T, key: &MlDsa65Seed) -> McpResult<String> {
+    let msg = to_canonical_cbor(input)?;
+    Ok(hex::encode(key.sign_raw(&msg)))
+}
+
+fn verify_ml_dsa_raw(
+    msg: &[u8],
+    sig: &[u8],
+    pubkey: &PqcPublicKey,
+    key_label: &str,
+    err_label: &str,
+) -> McpResult<()> {
+    let PqcPublicKey::MlDsa65(pk) = pubkey else {
+        return Err(McpError::Auth(format!("{key_label} must be ML-DSA-65")));
+    };
+    RealPqcVerifier
+        .verify_ml_dsa_65(pk, msg, sig)
+        .map_err(|e| McpError::Auth(format!("{err_label}: {e}")))
+}
+
+fn verify_cbor_ml_dsa<T: Serialize>(
+    input: &T,
+    signature_hex: &str,
+    pubkey: &PqcPublicKey,
+    err_label: &str,
+) -> McpResult<()> {
+    let sig = hex::decode(signature_hex)
+        .map_err(|e| McpError::Auth(format!("invalid signature hex ({err_label}): {e}")))?;
+    let msg = to_canonical_cbor(input)?;
+    verify_ml_dsa_raw(&msg, &sig, pubkey, "server_pubkey", err_label)
+}
 
 #[derive(Serialize)]
 struct SessionAuthInput<'a> {
@@ -481,12 +531,11 @@ struct SessionAuthInput<'a> {
 
 /// Build `CanonicalCBOR(domain="governor.session_auth.v1", agent_id, challenge)`.
 pub fn session_auth_signing_bytes(agent_id: &AgentId, challenge: Hash) -> McpResult<Vec<u8>> {
-    let input = SessionAuthInput {
+    Ok(to_canonical_cbor(&SessionAuthInput {
         domain: SESSION_AUTH_DOMAIN,
         agent_id,
         challenge: HashBytes(challenge),
-    };
-    Ok(to_canonical_cbor(&input)?)
+    })?)
 }
 
 /// Verify an ML-DSA-65 session-auth signature against `pubkey`.
@@ -496,13 +545,14 @@ pub fn verify_session_auth(
     signature: &[u8],
     pubkey: &PqcPublicKey,
 ) -> McpResult<()> {
-    let PqcPublicKey::MlDsa65(pk) = pubkey else {
-        return Err(McpError::Auth("agent pubkey must be ML-DSA-65".into()));
-    };
     let msg = session_auth_signing_bytes(agent_id, challenge)?;
-    RealPqcVerifier
-        .verify_ml_dsa_65(pk, &msg, signature)
-        .map_err(|e| McpError::Auth(format!("session auth verification failed: {e}")))
+    verify_ml_dsa_raw(
+        &msg,
+        signature,
+        pubkey,
+        "agent pubkey",
+        "session auth verification failed",
+    )
 }
 
 /// Compact agent-scoped checkpoint header (§6.2) — omits `covers_seq` and raw `seq`!
@@ -523,24 +573,30 @@ struct AgentCheckpointInput {
 }
 
 impl AgentCheckpointHeader {
+    fn signing_input(checkpoint_id: u64, checkpoint_hash: Hash, timestamp: i64) -> AgentCheckpointInput {
+        AgentCheckpointInput {
+            domain: AGENT_CHECKPOINT_DOMAIN,
+            checkpoint_id,
+            checkpoint_hash: HashBytes(checkpoint_hash),
+            timestamp,
+        }
+    }
+
     pub fn sign(
         checkpoint_id: u64,
         checkpoint_hash: Hash,
         timestamp: i64,
         server_op_key: &MlDsa65Seed,
     ) -> McpResult<Self> {
-        let msg = to_canonical_cbor(&AgentCheckpointInput {
-            domain: AGENT_CHECKPOINT_DOMAIN,
-            checkpoint_id,
-            checkpoint_hash: HashBytes(checkpoint_hash),
-            timestamp,
-        })?;
-        let sig = server_op_key.sign_raw(&msg);
+        let signature_hex = sign_cbor_ml_dsa(
+            &Self::signing_input(checkpoint_id, checkpoint_hash, timestamp),
+            server_op_key,
+        )?;
         Ok(Self {
             checkpoint_id,
             checkpoint_hash_hex: hex::encode(checkpoint_hash),
             timestamp,
-            signature_hex: hex::encode(sig),
+            signature_hex,
         })
     }
 
@@ -550,21 +606,44 @@ impl AgentCheckpointHeader {
 
     /// Verify locally against the Genesis-pinned `server_pubkey` (ML-DSA-65).
     pub fn verify(&self, server_pubkey: &PqcPublicKey) -> McpResult<()> {
-        let PqcPublicKey::MlDsa65(pk) = server_pubkey else {
-            return Err(McpError::Auth("server_pubkey must be ML-DSA-65".into()));
-        };
+        let hash = self.checkpoint_hash()?;
+        verify_cbor_ml_dsa(
+            &Self::signing_input(self.checkpoint_id, hash, self.timestamp),
+            &self.signature_hex,
+            server_pubkey,
+            "agent checkpoint signature invalid",
+        )
+    }
+
+    /// Encode into a compact ASCII HTTP header value (`base64(CBOR(id, hash, ts, sig))`, ~4.5 KB).
+    pub fn encode_header_value(&self) -> McpResult<String> {
         let hash = self.checkpoint_hash()?;
         let sig = hex::decode(&self.signature_hex)
-            .map_err(|e| McpError::Auth(format!("invalid checkpoint signature hex: {e}")))?;
-        let msg = to_canonical_cbor(&AgentCheckpointInput {
-            domain: AGENT_CHECKPOINT_DOMAIN,
-            checkpoint_id: self.checkpoint_id,
-            checkpoint_hash: HashBytes(hash),
-            timestamp: self.timestamp,
-        })?;
-        RealPqcVerifier
-            .verify_ml_dsa_65(pk, &msg, &sig)
-            .map_err(|e| McpError::Auth(format!("agent checkpoint signature invalid: {e}")))
+            .map_err(|e| McpError::Protocol(format!("invalid checkpoint signature hex: {e}")))?;
+        let raw = to_canonical_cbor(&(
+            self.checkpoint_id,
+            HashBytes(hash),
+            self.timestamp,
+            serde_bytes::ByteBuf::from(sig),
+        ))?;
+        Ok(base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw))
+    }
+
+    /// Decode a compact ASCII HTTP header value produced by [`Self::encode_header_value`].
+    pub fn decode_header_value(encoded: &str) -> McpResult<Self> {
+        let raw = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(encoded.trim())
+            .map_err(|e| McpError::Protocol(format!("invalid checkpoint header base64: {e}")))?;
+        let (checkpoint_id, hash, timestamp, sig): (u64, HashBytes, i64, serde_bytes::ByteBuf) =
+            from_cbor(&raw).map_err(|e| {
+                McpError::Protocol(format!("invalid checkpoint header CBOR: {e}"))
+            })?;
+        Ok(Self {
+            checkpoint_id,
+            checkpoint_hash_hex: hex::encode(hash.0),
+            timestamp,
+            signature_hex: hex::encode(sig.into_vec()),
+        })
     }
 }
 
@@ -587,12 +666,11 @@ struct DispatchProofInput<'a> {
 }
 
 impl DispatchProof {
-    pub fn sign(
+    fn signing_input(
         cmd: &governor_core::ActionCommand,
         state_root_hash: Hash,
-        server_op_key: &MlDsa65Seed,
-    ) -> McpResult<Self> {
-        let msg = to_canonical_cbor(&DispatchProofInput {
+    ) -> DispatchProofInput<'_> {
+        DispatchProofInput {
             domain: DISPATCH_PROOF_DOMAIN,
             command_id: cmd.command_id,
             proposal_id: &cmd.proposal_id,
@@ -600,11 +678,18 @@ impl DispatchProof {
             resolving_event_hash: HashBytes(cmd.resolving_event_hash),
             state_root_hash: HashBytes(state_root_hash),
             params_hash: HashBytes(cmd.params_hash),
-        })?;
-        let sig = server_op_key.sign_raw(&msg);
+        }
+    }
+
+    pub fn sign(
+        cmd: &governor_core::ActionCommand,
+        state_root_hash: Hash,
+        server_op_key: &MlDsa65Seed,
+    ) -> McpResult<Self> {
+        let signature_hex = sign_cbor_ml_dsa(&Self::signing_input(cmd, state_root_hash), server_op_key)?;
         Ok(Self {
             state_root_hash_hex: hex::encode(state_root_hash),
-            signature_hex: hex::encode(sig),
+            signature_hex,
         })
     }
 
@@ -613,24 +698,13 @@ impl DispatchProof {
         cmd: &governor_core::ActionCommand,
         server_pubkey: &PqcPublicKey,
     ) -> McpResult<()> {
-        let PqcPublicKey::MlDsa65(pk) = server_pubkey else {
-            return Err(McpError::Auth("server_pubkey must be ML-DSA-65".into()));
-        };
         let state_root_hash = decode_hash32(&self.state_root_hash_hex)?;
-        let sig = hex::decode(&self.signature_hex)
-            .map_err(|e| McpError::Auth(format!("invalid dispatch proof signature hex: {e}")))?;
-        let msg = to_canonical_cbor(&DispatchProofInput {
-            domain: DISPATCH_PROOF_DOMAIN,
-            command_id: cmd.command_id,
-            proposal_id: &cmd.proposal_id,
-            resolving_seq: cmd.resolving_seq,
-            resolving_event_hash: HashBytes(cmd.resolving_event_hash),
-            state_root_hash: HashBytes(state_root_hash),
-            params_hash: HashBytes(cmd.params_hash),
-        })?;
-        RealPqcVerifier
-            .verify_ml_dsa_65(pk, &msg, &sig)
-            .map_err(|e| McpError::Auth(format!("dispatch proof verification failed: {e}")))
+        verify_cbor_ml_dsa(
+            &Self::signing_input(cmd, state_root_hash),
+            &self.signature_hex,
+            server_pubkey,
+            "dispatch proof verification failed",
+        )
     }
 }
 
@@ -661,14 +735,16 @@ impl RevocationReceipt {
         timestamp: i64,
         server_op_key: &MlDsa65Seed,
     ) -> McpResult<Self> {
-        let msg = to_canonical_cbor(&RevocationReceiptInput {
-            domain: REVOCATION_RECEIPT_DOMAIN,
-            agent_id: &agent_id,
-            pubkey,
-            revoked_seq,
-            timestamp,
-        })?;
-        let sig = server_op_key.sign_raw(&msg);
+        let signature_hex = sign_cbor_ml_dsa(
+            &RevocationReceiptInput {
+                domain: REVOCATION_RECEIPT_DOMAIN,
+                agent_id: &agent_id,
+                pubkey,
+                revoked_seq,
+                timestamp,
+            },
+            server_op_key,
+        )?;
         let pk_bytes = match pubkey {
             PqcPublicKey::MlDsa65(b) | PqcPublicKey::SlhDsa(b) => b,
         };
@@ -677,7 +753,7 @@ impl RevocationReceipt {
             pubkey_hex: hex::encode(pk_bytes),
             revoked_seq,
             timestamp,
-            signature_hex: hex::encode(sig),
+            signature_hex,
         })
     }
 }

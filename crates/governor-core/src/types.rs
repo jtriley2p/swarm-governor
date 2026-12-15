@@ -67,6 +67,13 @@ string_id!(
     ProposalId,
     "Deterministic identifier for a governance proposal."
 );
+
+impl ProposalId {
+    /// Derive the canonical deterministic `ProposalId` from its creating event's `seq`.
+    pub fn from_seq(seq: u64) -> Self {
+        Self(format!("prop-{seq}"))
+    }
+}
 string_id!(
     SubPolicyId,
     "Auto-derived deterministic identifier for a leaf inside a policy tree."

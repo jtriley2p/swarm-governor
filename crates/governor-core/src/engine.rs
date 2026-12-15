@@ -1000,7 +1000,7 @@ fn apply_proposal(
 
     // 5. Compute deterministic params_hash and proposal_id, then run ProposalGuards.
     let params_hash = compute_params_hash(&payload.params)?;
-    let proposal_id = ProposalId::new(format!("prop-{}", ctx.event.seq));
+    let proposal_id = ProposalId::from_seq(ctx.event.seq);
     let effective_guards = ctx.constitution.effective_guards(spec);
     let guard_ctx = ProposalGuardCtx {
         constitution: ctx.constitution,

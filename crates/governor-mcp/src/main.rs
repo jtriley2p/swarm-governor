@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use governor_core::{AgentId, KeyId, PqcPublicKey};
 use governor_mcp::{
     DispatcherConfig, EventStore, EvidenceSource, FileKeyBackend, GovernorEngine, GovernorRuntime,
@@ -17,7 +17,7 @@ use governor_mcp::{
     build_admin_router, build_agent_router, default_constitution_template, default_engine,
     init_workspace, run_stdio_proxy, unix_now_secs,
 };
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -37,6 +37,30 @@ enum KeyAlg {
     MlDsa65,
     #[value(name = "slh-dsa")]
     SlhDsa,
+}
+
+/// Shared runtime & HTTP binding options for `governor up` and `governor serve`.
+#[derive(Debug, Args)]
+struct ServeArgs {
+    #[arg(long, default_value = ".governor")]
+    data_dir: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    bind: SocketAddr,
+    #[arg(long, default_value = "127.0.0.1:8788")]
+    admin_bind: SocketAddr,
+    #[arg(long, env = "GOVERNOR_ADMIN_TOKEN")]
+    admin_token: Option<String>,
+    #[arg(long)]
+    evidence_dir: Option<PathBuf>,
+    #[arg(long)]
+    evidence_base_url: Option<String>,
+    #[arg(long)]
+    escalation_webhook: Option<String>,
+    #[arg(long)]
+    sanction_webhook: Option<String>,
+    /// Static external handler webhook mappings (`handler_id=https://...`).
+    #[arg(long = "handler")]
+    handlers: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -64,25 +88,8 @@ enum Commands {
     Up {
         #[arg(long)]
         constitution: PathBuf,
-        #[arg(long, default_value = ".governor")]
-        data_dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:8787")]
-        bind: SocketAddr,
-        #[arg(long, default_value = "127.0.0.1:8788")]
-        admin_bind: SocketAddr,
-        #[arg(long, env = "GOVERNOR_ADMIN_TOKEN")]
-        admin_token: Option<String>,
-        #[arg(long)]
-        evidence_dir: Option<PathBuf>,
-        #[arg(long)]
-        evidence_base_url: Option<String>,
-        #[arg(long)]
-        escalation_webhook: Option<String>,
-        #[arg(long)]
-        sanction_webhook: Option<String>,
-        /// Static external handler webhook mappings (`handler_id=https://...`).
-        #[arg(long = "handler")]
-        handlers: Vec<String>,
+        #[command(flatten)]
+        serve: ServeArgs,
         /// Also start the multiplexed `governor signer` daemon in-process.
         #[arg(long, default_value_t = false)]
         with_signer: bool,
@@ -94,25 +101,8 @@ enum Commands {
 
     /// Run the authenticated MCP server, scheduler, and action effect runtime.
     Serve {
-        #[arg(long, default_value = ".governor")]
-        data_dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:8787")]
-        bind: SocketAddr,
-        #[arg(long, default_value = "127.0.0.1:8788")]
-        admin_bind: SocketAddr,
-        #[arg(long, env = "GOVERNOR_ADMIN_TOKEN")]
-        admin_token: Option<String>,
-        #[arg(long)]
-        evidence_dir: Option<PathBuf>,
-        #[arg(long)]
-        evidence_base_url: Option<String>,
-        #[arg(long)]
-        escalation_webhook: Option<String>,
-        #[arg(long)]
-        sanction_webhook: Option<String>,
-        /// Static external handler webhook mappings (`handler_id=https://...`).
-        #[arg(long = "handler")]
-        handlers: Vec<String>,
+        #[command(flatten)]
+        serve: ServeArgs,
         #[arg(long, default_value_t = 50)]
         checkpoint_every: u64,
         #[arg(long, default_value_t = 60)]
@@ -214,27 +204,19 @@ async fn run() -> McpResult<()> {
         }
         Commands::Up {
             constitution,
-            data_dir,
-            bind,
-            admin_bind,
-            admin_token,
-            evidence_dir,
-            evidence_base_url,
-            escalation_webhook,
-            sanction_webhook,
-            handlers,
+            serve,
             with_signer,
             signer_http_bind,
             no_sockets,
         } => {
+            validate_admin_bind(serve.admin_bind, serve.admin_token.as_deref())?;
             let engine = default_engine();
-            let ledger_path = data_dir.join("ledger.db");
-            if !ledger_path.exists() {
-                let server_url = format!("http://{bind}");
+            if !serve.data_dir.join("ledger.db").exists() {
+                let server_url = format!("http://{}", serve.bind);
                 let signer_http_url = format!("http://{signer_http_bind}");
                 let summary = init_workspace(
                     &constitution,
-                    &data_dir,
+                    &serve.data_dir,
                     &server_url,
                     &signer_http_url,
                     unix_now_secs(),
@@ -246,27 +228,20 @@ async fn run() -> McpResult<()> {
                     "initialized new governance workspace"
                 );
             }
-            let runtime = build_runtime(
-                engine,
-                &data_dir,
-                evidence_dir,
-                evidence_base_url,
-                escalation_webhook,
-                sanction_webhook,
-                &handlers,
-                SchedulerConfig::default(),
-            )?;
+            let runtime = build_runtime(engine, &serve, SchedulerConfig::default())?;
 
             if with_signer {
-                let manifest_path = data_dir.join("research_manifest.json");
-                let keys_dir = data_dir.join("keys");
+                let manifest_path = serve.data_dir.join("research_manifest.json");
+                let keys_dir = serve.data_dir.join("keys");
                 let signer = build_signer_from_manifest(&manifest_path, &keys_dir, !no_sockets)?;
-                // Wire in-process lifecycle broadcast for immediate Expel zeroization!
+                // Wire in-process lifecycle broadcast for immediate Expel zeroization.
                 let mut rx = runtime.subscribe_lifecycle();
                 let signer_watch = Arc::clone(&signer);
                 tokio::spawn(async move {
                     while let Ok(notice) = rx.recv().await {
-                        if let governor_mcp::AgentLifecycleNotice::Expelled { agent_id, .. } = notice {
+                        if let governor_mcp::AgentLifecycleNotice::Expelled { agent_id, .. } =
+                            notice
+                        {
                             let _ = signer_watch.revoke_and_zeroize_agent(&agent_id);
                         }
                     }
@@ -279,18 +254,10 @@ async fn run() -> McpResult<()> {
                 });
             }
 
-            run_server(runtime, bind, admin_bind, admin_token).await
+            run_server(runtime, serve.bind, serve.admin_bind, serve.admin_token).await
         }
         Commands::Serve {
-            data_dir,
-            bind,
-            admin_bind,
-            admin_token,
-            evidence_dir,
-            evidence_base_url,
-            escalation_webhook,
-            sanction_webhook,
-            handlers,
+            serve,
             checkpoint_every,
             checkpoint_interval_secs,
         } => {
@@ -299,17 +266,8 @@ async fn run() -> McpResult<()> {
                 checkpoint_interval_secs,
                 tick_interval: Duration::from_secs(1),
             };
-            let runtime = build_runtime(
-                default_engine(),
-                &data_dir,
-                evidence_dir,
-                evidence_base_url,
-                escalation_webhook,
-                sanction_webhook,
-                &handlers,
-                scheduler_cfg,
-            )?;
-            run_server(runtime, bind, admin_bind, admin_token).await
+            let runtime = build_runtime(default_engine(), &serve, scheduler_cfg)?;
+            run_server(runtime, serve.bind, serve.admin_bind, serve.admin_token).await
         }
         Commands::Proxy {
             agent,
@@ -354,22 +312,14 @@ async fn run() -> McpResult<()> {
         }
         Commands::Keygen { id, keys_dir, alg } => {
             let backend = FileKeyBackend::new(&keys_dir)?;
-            match alg {
+            let (alg_name, pk_bytes) = match alg {
                 KeyAlg::MlDsa65 => {
                     let seed = MlDsa65Seed::generate()?;
                     let PqcPublicKey::MlDsa65(pk) = seed.public_key() else {
                         unreachable!()
                     };
                     backend.set_agent_key(&AgentId::new(&id), seed)?;
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "id": id,
-                            "alg": "ml-dsa-65",
-                            "pubkey_hex": hex::encode(pk),
-                            "keys_dir": keys_dir,
-                        }))?
-                    );
+                    ("ml-dsa-65", pk)
                 }
                 KeyAlg::SlhDsa => {
                     let seed = SlhDsaSeed::generate()?;
@@ -377,17 +327,18 @@ async fn run() -> McpResult<()> {
                         unreachable!()
                     };
                     backend.set_human_root_key(&KeyId::new(&id), seed)?;
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "id": id,
-                            "alg": "slh-dsa-sha2-128s",
-                            "pubkey_hex": hex::encode(pk),
-                            "keys_dir": keys_dir,
-                        }))?
-                    );
+                    ("slh-dsa-sha2-128s", pk)
                 }
-            }
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "alg": alg_name,
+                    "pubkey_hex": hex::encode(pk_bytes),
+                    "keys_dir": keys_dir,
+                }))?
+            );
             Ok(())
         }
         Commands::Verify { ledger, data_dir } => {
@@ -401,26 +352,37 @@ async fn run() -> McpResult<()> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn validate_admin_bind(admin_bind: SocketAddr, admin_token: Option<&str>) -> McpResult<()> {
+    let has_token = admin_token.is_some_and(|t| !t.trim().is_empty());
+    if !admin_bind.ip().is_loopback() && !has_token {
+        return Err(McpError::Config(format!(
+            "refusing to bind admin API on non-loopback address `{admin_bind}` without `--admin-token` / `GOVERNOR_ADMIN_TOKEN`"
+        )));
+    }
+    if !has_token {
+        warn!(
+            admin_bind = %admin_bind,
+            "admin API running without bearer token on loopback; set `--admin-token` for authenticated admin access"
+        );
+    }
+    Ok(())
+}
+
 fn build_runtime(
     engine: Arc<GovernorEngine>,
-    data_dir: &Path,
-    evidence_dir: Option<PathBuf>,
-    evidence_base_url: Option<String>,
-    escalation_webhook: Option<String>,
-    sanction_webhook: Option<String>,
-    handlers: &[String],
+    args: &ServeArgs,
     scheduler_cfg: SchedulerConfig,
 ) -> McpResult<Arc<GovernorRuntime>> {
-    let ledger_path = data_dir.join("ledger.db");
-    let keys_dir = data_dir.join("keys");
-    let store = Arc::new(EventStore::open(&ledger_path)?);
-    let keys = FileKeyBackend::new(&keys_dir)?;
+    let store = Arc::new(EventStore::open(args.data_dir.join("ledger.db"))?);
+    let keys = FileKeyBackend::new(args.data_dir.join("keys"))?;
     let server_op = keys.get_server_operational_key()?;
     let server_cp = keys.get_server_checkpoint_key()?;
 
-    let mut registry = HandlerRegistry::with_builtins(escalation_webhook, sanction_webhook);
-    for spec in handlers {
+    let mut registry = HandlerRegistry::with_builtins(
+        args.escalation_webhook.clone(),
+        args.sanction_webhook.clone(),
+    );
+    for spec in &args.handlers {
         let (hid, url) = spec.split_once('=').ok_or_else(|| {
             McpError::Config(format!(
                 "invalid --handler `{spec}` (expected `handler_id=https://...`)"
@@ -429,7 +391,8 @@ fn build_runtime(
         registry.register(hid.trim(), Arc::new(HttpWebhookHandler::new(url.trim())));
     }
 
-    let evidence = EvidenceSource::from_options(evidence_dir, evidence_base_url)?;
+    let evidence =
+        EvidenceSource::from_options(args.evidence_dir.clone(), args.evidence_base_url.clone())?;
     GovernorRuntime::open(
         engine,
         store,
@@ -462,11 +425,7 @@ fn build_signer_from_manifest(
 
     for entry in manifest.agents {
         let seed = pool.get_agent_key(&entry.agent_id)?;
-        let sock = if enable_sockets {
-            Some(entry.socket_path)
-        } else {
-            None
-        };
+        let sock = enable_sockets.then_some(entry.socket_path);
         signer.register_agent(entry.agent_id, seed, Some(entry.bearer_token), sock)?;
     }
     Ok(signer)
@@ -478,7 +437,9 @@ async fn run_server(
     admin_bind: SocketAddr,
     admin_token: Option<String>,
 ) -> McpResult<()> {
-    // Crash recovery: re-dispatch all remaining pending effects from replayed ledger!
+    validate_admin_bind(admin_bind, admin_token.as_deref())?;
+
+    // Crash recovery: re-dispatch all remaining pending effects from replayed ledger.
     let recovered = runtime.spawn_pending_effect_recovery();
     if recovered > 0 {
         info!(recovered, "re-dispatched pending effects from crash recovery");

@@ -28,7 +28,7 @@ use crate::projection::UntrustedText;
 pub enum EvidenceSource {
     None,
     Directory(PathBuf),
-    HttpBaseUrl(Url),
+    HttpBaseUrl { base: Url, client: reqwest::Client },
 }
 
 /// Untrusted content body returned by `gov_fetch_evidence`.
@@ -93,7 +93,13 @@ impl EvidenceSource {
                     let next_path = format!("{}/", url.path());
                     url.set_path(&next_path);
                 }
-                Ok(Self::HttpBaseUrl(url))
+                // Disable redirects to prevent SSRF redirect escapes.
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| McpError::Config(format!("HTTP client init failed: {e}")))?;
+                Ok(Self::HttpBaseUrl { base: url, client })
             }
             (None, None) => Ok(Self::None),
         }
@@ -161,7 +167,9 @@ impl EvidenceSource {
         let raw_bytes = match self {
             Self::None => unreachable!(),
             Self::Directory(root) => read_confined_file(root, &ev_ref.uri, max_bytes)?,
-            Self::HttpBaseUrl(base) => fetch_confined_http(base, &ev_ref.uri, max_bytes).await?,
+            Self::HttpBaseUrl { base, client } => {
+                fetch_confined_http(client, base, &ev_ref.uri, max_bytes).await?
+            }
         };
 
         // 5. Verify digest against EvidenceRef.digest_alg.
@@ -233,33 +241,41 @@ fn find_evidence_ref(
     None
 }
 
+fn validate_relative_evidence_path<'a>(rel: &'a str, uri: &str) -> McpResult<&'a str> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.contains('?')
+        || rel.contains('#')
+        || rel.starts_with('/')
+        || rel.contains("://")
+    {
+        return Err(McpError::Evidence(format!(
+            "rejected unsafe relative evidence URI `{uri}`"
+        )));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(McpError::Evidence(format!(
+                "path traversal rejected in evidence URI `{uri}`"
+            )));
+        }
+    }
+    Ok(rel)
+}
+
 fn read_confined_file(root: &Path, uri: &str, max_bytes: usize) -> McpResult<Vec<u8>> {
     let rel = uri
         .strip_prefix("evidence://")
         .or_else(|| uri.strip_prefix("file://"))
         .unwrap_or(uri);
-
-    if rel.is_empty()
-        || rel.contains('\0')
-        || rel.contains('\\')
-        || rel.starts_with('/')
-        || rel.contains("://")
-    {
-        return Err(McpError::Evidence(format!(
-            "rejected unsafe evidence URI `{uri}` for directory source"
-        )));
-    }
+    let rel = validate_relative_evidence_path(rel, uri)?;
 
     let rel_path = Path::new(rel);
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(_) => {}
-            _ => {
-                return Err(McpError::Evidence(format!(
-                    "path traversal rejected in evidence URI `{uri}`"
-                )));
-            }
-        }
+    if !rel_path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(McpError::Evidence(format!(
+            "path traversal rejected in evidence URI `{uri}`"
+        )));
     }
 
     let candidate = root.join(rel_path);
@@ -284,55 +300,33 @@ fn read_confined_file(root: &Path, uri: &str, max_bytes: usize) -> McpResult<Vec
     Ok(buf)
 }
 
-async fn fetch_confined_http(base: &Url, uri: &str, max_bytes: usize) -> McpResult<Vec<u8>> {
+async fn fetch_confined_http(
+    client: &reqwest::Client,
+    base: &Url,
+    uri: &str,
+    max_bytes: usize,
+) -> McpResult<Vec<u8>> {
     let target = if uri.starts_with("http://") || uri.starts_with("https://") {
-        let parsed = Url::parse(uri)
-            .map_err(|e| McpError::Evidence(format!("invalid evidence URL `{uri}`: {e}")))?;
-        if parsed.scheme() != base.scheme()
-            || parsed.host_str() != base.host_str()
-            || parsed.port_or_known_default() != base.port_or_known_default()
-            || !parsed.path().starts_with(base.path())
-            || parsed.username() != ""
-            || parsed.password().is_some()
-        {
-            return Err(McpError::Evidence(format!(
-                "evidence URL `{uri}` escapes configured --evidence-base-url prefix"
-            )));
-        }
-        parsed
+        Url::parse(uri)
+            .map_err(|e| McpError::Evidence(format!("invalid evidence URL `{uri}`: {e}")))?
     } else {
-        if uri.is_empty()
-            || uri.contains('\0')
-            || uri.contains('\\')
-            || uri.contains("..")
-            || uri.starts_with('/')
-            || uri.contains("://")
-        {
-            return Err(McpError::Evidence(format!(
-                "rejected unsafe relative evidence URI `{uri}`"
-            )));
-        }
-        let joined = base
-            .join(uri)
-            .map_err(|e| McpError::Evidence(format!("invalid evidence URI `{uri}`: {e}")))?;
-        if joined.scheme() != base.scheme()
-            || joined.host_str() != base.host_str()
-            || joined.port_or_known_default() != base.port_or_known_default()
-            || !joined.path().starts_with(base.path())
-        {
-            return Err(McpError::Evidence(format!(
-                "resolved evidence URL `{joined}` escapes configured --evidence-base-url prefix"
-            )));
-        }
-        joined
+        let rel = uri.strip_prefix("evidence://").unwrap_or(uri);
+        let rel = validate_relative_evidence_path(rel, uri)?;
+        base.join(rel)
+            .map_err(|e| McpError::Evidence(format!("invalid evidence URI `{uri}`: {e}")))?
     };
 
-    // Disable redirects to prevent SSRF redirect escapes.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| McpError::Evidence(format!("HTTP client init failed: {e}")))?;
+    if target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+        || !target.path().starts_with(base.path())
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return Err(McpError::Evidence(format!(
+            "evidence URL `{uri}` escapes configured --evidence-base-url prefix"
+        )));
+    }
 
     let mut resp = client
         .get(target.clone())

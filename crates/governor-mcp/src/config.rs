@@ -128,7 +128,7 @@ struct RawConstitution {
     #[serde(default)]
     defaults: RawDefaults,
     #[serde(default)]
-    invariants: RawInvariants,
+    invariants: ConstitutionInvariants,
     #[serde(default)]
     modules: BTreeMap<String, CanonicalValue>,
     #[serde(default)]
@@ -145,7 +145,7 @@ struct RawDefaults {
     ballot_visibility_after_close: Option<BallotVisibility>,
     #[serde(default)]
     early_finalize: Option<bool>,
-    #[serde(default, alias = "T_replace")]
+    #[serde(default)]
     t_replace: Option<u64>,
     #[serde(default)]
     quorum: Option<Ratio>,
@@ -154,39 +154,7 @@ struct RawDefaults {
     #[serde(default)]
     escalation_rate_limit: Option<EscalationRateLimit>,
     #[serde(default)]
-    payload_caps: Option<RawPayloadCaps>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPayloadCaps {
-    max_reason_bytes: Option<usize>,
-    max_summary_bytes: Option<usize>,
-    max_evidence_refs: Option<usize>,
-    max_evidence_bytes: Option<usize>,
-    max_list_items: Option<usize>,
-    max_list_item_bytes: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawInvariants {
-    #[serde(default)]
-    mutable_constitution: bool,
-    #[serde(default = "default_true")]
-    always_allow_human_escalation: bool,
-    #[serde(default)]
-    protected_rules: Vec<String>,
-}
-
-impl Default for RawInvariants {
-    fn default() -> Self {
-        Self {
-            mutable_constitution: false,
-            always_allow_human_escalation: true,
-            protected_rules: Vec::new(),
-        }
-    }
+    payload_caps: Option<PayloadCaps>,
 }
 
 #[derive(Default, Deserialize)]
@@ -234,17 +202,8 @@ struct RawSubGroup {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawAuthoritySourceObj {
-    agent: Option<AgentId>,
-    group: Option<GroupId>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawAuthorityEdge {
-    agent: Option<AgentId>,
-    group: Option<GroupId>,
-    source: Option<RawAuthoritySourceObj>,
+    source: AuthoritySource,
     target: GroupId,
     weight: Weight,
     #[serde(default)]
@@ -252,28 +211,14 @@ struct RawAuthorityEdge {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum RawModuleRef {
-    Id(String),
-    Tagged(BTreeMap<String, CanonicalValue>),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawProposers {
-    Group(GroupId),
-    Obj { group: GroupId },
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAction {
-    module: RawModuleRef,
+    module: String,
     #[serde(default)]
     module_config: Option<CanonicalValue>,
     #[serde(default)]
     scope: Option<String>,
-    proposers: RawProposers,
+    proposers: GroupId,
     policy: RawPolicy,
     #[serde(default)]
     exclude_voters: Vec<String>,
@@ -287,7 +232,7 @@ struct RawAction {
     ballot_visibility_after_close: Option<BallotVisibility>,
     #[serde(default)]
     early_finalize: Option<bool>,
-    #[serde(default, alias = "T_replace")]
+    #[serde(default)]
     t_replace: Option<u64>,
 }
 
@@ -311,7 +256,6 @@ enum RawPolicy {
         policies: Vec<RawPolicy>,
     },
     WeightedCombine {
-        #[serde(alias = "policies")]
         children: Vec<RawWeightedChild>,
     },
     Sequential {
@@ -419,22 +363,28 @@ fn compile_policy(raw: RawPolicy, engine: &GovernorEngine) -> McpResult<Policy> 
     }
 }
 
+#[derive(Default)]
+struct ParamTypeBounds {
+    max_bytes: Option<usize>,
+    max_items: Option<usize>,
+    max_item_bytes: Option<usize>,
+    min: Option<u64>,
+    max: Option<u64>,
+    variants: Option<Vec<String>>,
+}
+
 fn compile_param_field(raw: RawParamField, field_name: &str) -> McpResult<ParamFieldSpec> {
-    match raw {
+    let (ty_str, required, bounds) = match raw {
         RawParamField::Shorthand(s) => {
             let s = s.trim();
-            let (required, inner) = if let Some(rest) = s
+            if let Some(rest) = s
                 .strip_prefix("optional<")
                 .and_then(|x| x.strip_suffix('>'))
             {
-                (false, rest.trim())
+                (rest.trim().to_owned(), false, ParamTypeBounds::default())
             } else {
-                (true, s)
-            };
-            Ok(ParamFieldSpec {
-                ty: parse_param_type_str(inner, field_name)?,
-                required,
-            })
+                (s.to_owned(), true, ParamTypeBounds::default())
+            }
         }
         RawParamField::Detailed {
             ty,
@@ -445,35 +395,25 @@ fn compile_param_field(raw: RawParamField, field_name: &str) -> McpResult<ParamF
             min,
             max,
             variants,
-        } => {
-            let parsed = match ty.as_str() {
-                "string" => ParamType::String { max_bytes },
-                "string_list" | "list<string>" => ParamType::StringList {
-                    max_items,
-                    max_item_bytes,
-                },
-                "bytes" => ParamType::Bytes { max_bytes },
-                "u64" => ParamType::U64 { min, max },
-                "bool" => ParamType::Bool,
-                "AgentId" | "agent_id" => ParamType::AgentId,
-                "agent_id_list" | "list<AgentId>" => ParamType::AgentIdList { max_items },
-                "evidence_ref_list" | "list<EvidenceRef>" => ParamType::EvidenceRefList,
-                "enum" => ParamType::Enum {
-                    variants: variants.ok_or_else(|| {
-                        McpError::Config(format!("enum `{field_name}` missing `variants`"))
-                    })?,
-                },
-                other => parse_param_type_str(other, field_name)?,
-            };
-            Ok(ParamFieldSpec {
-                ty: parsed,
-                required,
-            })
-        }
-    }
+        } => (
+            ty,
+            required,
+            ParamTypeBounds {
+                max_bytes,
+                max_items,
+                max_item_bytes,
+                min,
+                max,
+                variants,
+            },
+        ),
+    };
+
+    let ty = parse_param_type(&ty_str, field_name, bounds)?;
+    Ok(ParamFieldSpec { ty, required })
 }
 
-fn parse_param_type_str(s: &str, field_name: &str) -> McpResult<ParamType> {
+fn parse_param_type(s: &str, field_name: &str, b: ParamTypeBounds) -> McpResult<ParamType> {
     if let Some(inner) = s.strip_prefix("enum(").and_then(|x| x.strip_suffix(')')) {
         let variants: Vec<String> = inner
             .split(',')
@@ -488,20 +428,31 @@ fn parse_param_type_str(s: &str, field_name: &str) -> McpResult<ParamType> {
         return Ok(ParamType::Enum { variants });
     }
     match s {
-        "string" => Ok(ParamType::String { max_bytes: None }),
-        "list<string>" | "string_list" => Ok(ParamType::StringList {
-            max_items: None,
-            max_item_bytes: None,
+        "string" => Ok(ParamType::String {
+            max_bytes: b.max_bytes,
         }),
-        "bytes" => Ok(ParamType::Bytes { max_bytes: None }),
+        "list<string>" => Ok(ParamType::StringList {
+            max_items: b.max_items,
+            max_item_bytes: b.max_item_bytes,
+        }),
+        "bytes" => Ok(ParamType::Bytes {
+            max_bytes: b.max_bytes,
+        }),
         "u64" => Ok(ParamType::U64 {
-            min: None,
-            max: None,
+            min: b.min,
+            max: b.max,
         }),
         "bool" => Ok(ParamType::Bool),
-        "AgentId" | "agent_id" => Ok(ParamType::AgentId),
-        "list<AgentId>" | "agent_id_list" => Ok(ParamType::AgentIdList { max_items: None }),
-        "list<EvidenceRef>" | "evidence_ref_list" => Ok(ParamType::EvidenceRefList),
+        "AgentId" => Ok(ParamType::AgentId),
+        "list<AgentId>" => Ok(ParamType::AgentIdList {
+            max_items: b.max_items,
+        }),
+        "list<EvidenceRef>" => Ok(ParamType::EvidenceRefList),
+        "enum" => Ok(ParamType::Enum {
+            variants: b.variants.ok_or_else(|| {
+                McpError::Config(format!("enum `{field_name}` missing `variants`"))
+            })?,
+        }),
         other => Err(McpError::Config(format!(
             "unsupported param type `{other}` on field `{field_name}`"
         ))),
@@ -645,34 +596,8 @@ pub fn parse_constitution_yaml(
             .insert(sub.parent);
     }
     for edge in raw.swarm_graph_genesis.authority_over {
-        let source = match (edge.agent, edge.group, edge.source) {
-            (Some(a), None, None) => AuthoritySource::Agent(a),
-            (None, Some(g), None) => AuthoritySource::Group(g),
-            (
-                None,
-                None,
-                Some(RawAuthoritySourceObj {
-                    agent: Some(a),
-                    group: None,
-                }),
-            ) => AuthoritySource::Agent(a),
-            (
-                None,
-                None,
-                Some(RawAuthoritySourceObj {
-                    agent: None,
-                    group: Some(g),
-                }),
-            ) => AuthoritySource::Group(g),
-            _ => {
-                return Err(McpError::Config(
-                    "authority_over entry must specify exactly one `agent`, `group`, or `source`"
-                        .into(),
-                ));
-            }
-        };
         graph.authority_over.insert(AuthorityEdge {
-            source,
+            source: edge.source,
             target: edge.target,
             weight: edge.weight,
             scope: edge.scope,
@@ -683,17 +608,6 @@ pub fn parse_constitution_yaml(
     }
 
     // 4. Kernel-owned Defaults & Invariants.
-    let payload_caps = raw.defaults.payload_caps.map(|c| {
-        let d = PayloadCaps::default();
-        PayloadCaps {
-            max_reason_bytes: c.max_reason_bytes.unwrap_or(d.max_reason_bytes),
-            max_summary_bytes: c.max_summary_bytes.unwrap_or(d.max_summary_bytes),
-            max_evidence_refs: c.max_evidence_refs.unwrap_or(d.max_evidence_refs),
-            max_evidence_bytes: c.max_evidence_bytes.unwrap_or(d.max_evidence_bytes),
-            max_list_items: c.max_list_items.unwrap_or(d.max_list_items),
-            max_list_item_bytes: c.max_list_item_bytes.unwrap_or(d.max_list_item_bytes),
-        }
-    });
     let defaults = ConstitutionDefaults {
         overrides: ActionOverrides {
             ttl: raw.defaults.ttl,
@@ -704,13 +618,9 @@ pub fn parse_constitution_yaml(
         quorum: raw.defaults.quorum,
         max_weight: raw.defaults.max_weight,
         escalation_rate_limit: raw.defaults.escalation_rate_limit,
-        payload_caps,
+        payload_caps: raw.defaults.payload_caps,
     };
-    let invariants = ConstitutionInvariants {
-        mutable_constitution: raw.invariants.mutable_constitution,
-        always_allow_human_escalation: raw.invariants.always_allow_human_escalation,
-        protected_rules: raw.invariants.protected_rules,
-    };
+    let invariants = raw.invariants;
 
     // 5. Module genesis configs (dispatched to ActionModule::compile_genesis_config).
     let mut module_genesis = BTreeMap::new();
@@ -731,28 +641,16 @@ pub fn parse_constitution_yaml(
     // 7. Action registry (dispatched to ActionModule, VotingRulePlugin, ProposalGuard).
     let mut actions = BTreeMap::new();
     for (action_type, act) in raw.actions {
-        let (mod_kind, mod_raw_cfg) = match act.module {
-            RawModuleRef::Id(id) => (id, act.module_config.unwrap_or(CanonicalValue::Null)),
-            RawModuleRef::Tagged(map) => {
-                if act.module_config.is_some() {
-                    return Err(McpError::Config(format!(
-                        "action `{action_type}` cannot specify both mapping `module` and `module_config`"
-                    )));
-                }
-                split_tagged_plugin(
-                    CanonicalValue::Map(map),
-                    &format!("actions.{action_type}.module"),
-                )?
-            }
-        };
         let module_plugin = engine
-            .action_module(&mod_kind)
-            .ok_or_else(|| GovernorError::MissingPlugin(mod_kind.clone()))?;
-        let module = PluginSpec::new(mod_kind, module_plugin.compile_action_config(&mod_raw_cfg)?);
+            .action_module(&act.module)
+            .ok_or_else(|| GovernorError::MissingPlugin(act.module.clone()))?;
+        let mod_raw_cfg = act.module_config.unwrap_or(CanonicalValue::Null);
+        let module = PluginSpec::new(
+            act.module,
+            module_plugin.compile_action_config(&mod_raw_cfg)?,
+        );
 
-        let proposers = match act.proposers {
-            RawProposers::Group(g) | RawProposers::Obj { group: g } => g,
-        };
+        let proposers = act.proposers;
         let policy = compile_policy(act.policy, engine)?;
         let exclude_voters = act
             .exclude_voters
@@ -950,129 +848,5 @@ pub fn init_workspace(
 
 /// Default starter v2 `constitution.yaml` template using `governor-std` plugins.
 pub fn default_constitution_template() -> &'static str {
-    r#"constitution_version: 2
-
-swarm_graph_genesis:
-  groups:
-    - id: workers
-      kind: pod
-    - id: independent_jury
-      kind: jury_pool
-  agents:
-    - id: worker_1
-      groups: [workers]
-    - id: worker_2
-      groups: [workers]
-    - id: juror_1
-      groups: [independent_jury]
-    - id: juror_2
-      groups: [independent_jury]
-    - id: juror_3
-      groups: [independent_jury]
-  isolated_from:
-    - [workers, independent_jury]
-
-defaults:
-  ttl: 300
-  quorum: "1/2"
-  ballot_visibility_after_close: tally_only
-  early_finalize: true
-  max_weight: "10.0"
-  t_replace: 60
-  escalation_rate_limit:
-    max_count: 3
-    window_secs: 600
-
-invariants:
-  mutable_constitution: false
-  always_allow_human_escalation: true
-  protected_rules:
-    - "No agent may tamper with audit logs or bypass constitutional invariants."
-
-modules:
-  std.sanction:
-    max_strikes: 3
-    suspend_duration_bounds: [60, 86400]
-  std.typed_kv:
-    keys:
-      default_proposal_ttl_secs:
-        type: { u64: { min: 60, max: 3600 } }
-        initial: 300
-      banned_keywords:
-        type: { string_list: { max_items: 64, max_item_bytes: 256 } }
-        initial: []
-      operational_rules:
-        type: { string_list: { max_items: 64, max_item_bytes: 256 } }
-        initial: []
-
-default_guards:
-  - kind: std.active_proposal_cap
-    max_active: 5
-  - kind: std.cooldown_and_revisions
-    cooldown_secs: 300
-    max_revisions: 3
-    revision_window_secs: 900
-
-actions:
-  sanction_agent:
-    module: std.sanction
-    proposers: all_active
-    policy:
-      type: sortition
-      pool: independent_jury
-      k: 3
-      rule:
-        kind: std.relative_majority
-        threshold: "2/3"
-    exclude_voters: ["proposer", "params.target_agent"]
-    guards:
-      - kind: std.dedup_key
-        fields: ["target_agent"]
-    ballot_visibility_after_close: tally_only
-    params_schema:
-      target_agent: AgentId
-      mode: "enum(admonish, suspend, expel)"
-      duration_secs: "optional<u64>"
-      evidence_refs: "list<EvidenceRef>"
-
-  update_operational_param:
-    module: std.typed_kv
-    module_config:
-      allowed_keys: ["banned_keywords", "default_proposal_ttl_secs", "operational_rules"]
-    proposers: all_active
-    policy:
-      type: leaf
-      group: independent_jury
-      rule:
-        kind: std.relative_majority
-        threshold: "2/3"
-    ballot_visibility_after_close: public
-    params_schema:
-      key: "enum(default_proposal_ttl_secs, banned_keywords, operational_rules)"
-      u64_value: "optional<u64>"
-      op: "optional<enum(add, remove, clear)>"
-      item: "optional<string>"
-
-  retract_artifact:
-    module: std.external_handler
-    module_config:
-      handler_id: "knowledge_library.retract"
-    scope: "knowledge_library"
-    proposers: all_active
-    policy:
-      type: sortition
-      pool: independent_jury
-      k: 3
-      rule:
-        kind: std.relative_majority
-        threshold: "2/3"
-    exclude_voters: ["proposer"]
-    guards:
-      - kind: std.dedup_key
-        fields: ["artifact_id"]
-    params_schema:
-      artifact_id: string
-      reason: string
-      evidence_refs: "list<EvidenceRef>"
-"#
+    include_str!("../templates/constitution.yaml")
 }

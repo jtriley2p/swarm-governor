@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use governor_core::{
     ActionSpec, ActionType, AgentId, AgentStatus, BallotSchema, BallotValue, BallotVisibility,
-    CanonicalValue, Constitution, DigestAlg, EvalContext, EvidenceRef, GovernanceMode,
-    GovernorEngine, GroupId, LeafState, OrgGraph, Policy, ProposalId, ProposalState,
-    ProposalStatus, ResolvedOutcome, State, SubPolicyId, TypedParams, TypedValue, blake3_hash,
+    CanonicalValue, Constitution, DigestAlg, EvidenceRef, GovernanceMode, GovernorEngine, GroupId,
+    OrgGraph, Policy, ProposalId, ProposalState, ProposalStatus, ResolvedOutcome, State,
+    SubPolicyId, TypedParams, TypedValue, blake3_hash,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,15 +34,7 @@ impl UntrustedText {
     }
 
     pub fn to_canonical_value(&self) -> CanonicalValue {
-        let mut map = BTreeMap::new();
-        map.insert("untrusted".into(), CanonicalValue::Bool(self.untrusted));
-        map.insert("warning".into(), CanonicalValue::String(self.warning.clone()));
-        map.insert(
-            "delimited".into(),
-            CanonicalValue::String(self.delimited.clone()),
-        );
-        map.insert("raw".into(), CanonicalValue::String(self.raw.clone()));
-        CanonicalValue::Map(map)
+        CanonicalValue::from_serialize(self).expect("UntrustedText always encodes to CanonicalValue")
     }
 }
 
@@ -87,9 +79,9 @@ pub fn frame_typed_params(params: &TypedParams) -> BTreeMap<String, serde_json::
             TypedValue::U64(n) => serde_json::json!(n),
             TypedValue::Bool(b) => serde_json::json!(b),
             TypedValue::AgentId(a) => serde_json::json!(a.as_str()),
-            TypedValue::AgentIdList(list) => serde_json::json!(
-                list.iter().map(AgentId::as_str).collect::<Vec<_>>()
-            ),
+            TypedValue::AgentIdList(list) => {
+                serde_json::json!(list.iter().map(AgentId::as_str).collect::<Vec<_>>())
+            }
             TypedValue::EvidenceRefList(refs) => serde_json::Value::Array(
                 refs.iter()
                     .map(|r| serde_json::to_value(FramedEvidenceRef::from_ref(r)).unwrap())
@@ -103,15 +95,14 @@ pub fn frame_typed_params(params: &TypedParams) -> BTreeMap<String, serde_json::
 }
 
 fn collect_evidence_refs(params: &TypedParams) -> Vec<FramedEvidenceRef> {
-    let mut out = Vec::new();
-    for v in params.values() {
-        if let TypedValue::EvidenceRefList(refs) = v {
-            for r in refs {
-                out.push(FramedEvidenceRef::from_ref(r));
-            }
-        }
-    }
-    out
+    params
+        .values()
+        .filter_map(|v| match v {
+            TypedValue::EvidenceRefList(refs) => Some(refs.iter().map(FramedEvidenceRef::from_ref)),
+            _ => None,
+        })
+        .flatten()
+        .collect()
 }
 
 /// Compact `governor_health` block folded into `gov_status` by `SigningClient` (§6.2).
@@ -266,11 +257,14 @@ pub fn visible_tools_for_agent(
         tools.push("gov_propose");
     }
 
-    let can_vote = agent_can_ever_vote(state, constitution, agent_id)
-        || state
-            .proposals
-            .values()
-            .any(|p| p.status.is_pending() && !p.eligible_active_leaves(agent_id).is_empty());
+    let can_vote = constitution.actions.values().any(|spec| {
+        policy_target_groups(&spec.policy)
+            .iter()
+            .any(|g| state.org_graph.is_active_member_of(agent_id, g))
+    }) || state
+        .proposals
+        .values()
+        .any(|p| p.status.is_pending() && !p.eligible_active_leaves(agent_id).is_empty());
     if can_vote {
         tools.push("gov_vote");
         if evidence_configured {
@@ -283,26 +277,6 @@ pub fn visible_tools_for_agent(
     }
 
     tools
-}
-
-fn agent_can_ever_vote(state: &State, constitution: &Constitution, agent_id: &AgentId) -> bool {
-    constitution
-        .actions
-        .values()
-        .any(|spec| policy_includes_agent(&spec.policy, &state.org_graph, agent_id))
-}
-
-fn policy_includes_agent(policy: &Policy, graph: &OrgGraph, agent_id: &AgentId) -> bool {
-    match policy {
-        Policy::Immediate => false,
-        Policy::Leaf(leaf) => graph.is_active_member_of(agent_id, leaf.target_group()),
-        Policy::All(cs) | Policy::Any(cs) | Policy::Sequential(cs) => {
-            cs.iter().any(|c| policy_includes_agent(c, graph, agent_id))
-        }
-        Policy::WeightedCombine(wcs) => wcs
-            .iter()
-            .any(|(c, _)| policy_includes_agent(c, graph, agent_id)),
-    }
 }
 
 /// Build the strictly scoped, secret-ballot-redacted `gov_status` projection for `agent_id`.
@@ -343,29 +317,28 @@ pub fn build_agent_status_projection(
         let visibility = constitution.resolved_visibility(spec);
         let total_stages = spec.policy.stage_count();
 
+        // Lazily computed once per proposal when referenced by seats and/or proposal list.
+        let mut framed_cache: Option<(BTreeMap<String, serde_json::Value>, Vec<FramedEvidenceRef>)> =
+            None;
+        let mut get_framed = || {
+            framed_cache
+                .get_or_insert_with(|| {
+                    (
+                        frame_typed_params(&proposal.params),
+                        collect_evidence_refs(&proposal.params),
+                    )
+                })
+                .clone()
+        };
+
         // 1. Collect `my_pending_votes` (active stage eligible unvoted seats for Active agents).
         if agent.status.is_active() && proposal.status.is_pending() {
             for (sub_id, leaf_state) in proposal.active_leaves() {
                 if leaf_state.weights.contains_key(agent_id)
                     && !leaf_state.ballots.contains_key(agent_id)
                 {
-                    let (rule_kind, ballot_schema) = match spec
-                        .policy
-                        .find_stage_leaf(proposal.active_stage, sub_id)
-                    {
-                        Some(leaf_spec) => {
-                            let rule = engine
-                                .voting_rule(&leaf_spec.rule.kind)
-                                .ok_or_else(|| {
-                                    governor_core::GovernorError::MissingPlugin(
-                                        leaf_spec.rule.kind.clone(),
-                                    )
-                                })?;
-                            let schema = rule.ballot_schema(&leaf_spec.rule.config)?;
-                            (leaf_spec.rule.kind.clone(), schema)
-                        }
-                        None => (String::new(), BallotSchema::discrete(Vec::new())),
-                    };
+                    let (rule_kind, ballot_schema) =
+                        leaf_rule_and_schema(engine, spec, proposal.active_stage, sub_id)?;
                     let allowed_choices = ballot_schema
                         .choices
                         .iter()
@@ -377,6 +350,7 @@ pub fn build_agent_status_projection(
                         .filter(|c| c.requires_reason)
                         .map(|c| c.tag.clone())
                         .collect();
+                    let (params, evidence_refs) = get_framed();
 
                     my_pending_votes.push(PendingVoteSeat {
                         proposal_id: proposal.id.clone(),
@@ -390,8 +364,8 @@ pub fn build_agent_status_projection(
                         ballot_schema,
                         allowed_choices,
                         requires_reason_for,
-                        params: frame_typed_params(&proposal.params),
-                        evidence_refs: collect_evidence_refs(&proposal.params),
+                        params,
+                        evidence_refs,
                     });
                 }
             }
@@ -420,16 +394,11 @@ pub fn build_agent_status_projection(
 
         // 3. General `proposals` list with `auditor_only` need-to-know & `IsolatedFrom` filtering.
         let is_proposer = &proposal.proposer == agent_id;
-        let is_eligible = proposal.status.is_pending()
-            && !proposal.eligible_active_leaves(agent_id).is_empty();
-
-        match &proposal.status {
+        let resolved_fields = match &proposal.status {
             ProposalStatus::Pending => {
+                let is_eligible = !proposal.eligible_active_leaves(agent_id).is_empty();
                 if visibility == BallotVisibility::AuditorOnly {
-                    // Strict need-to-know while PENDING (§6.3):
-                    // Voters see it via `my_pending_votes` / `my_completed_votes`;
-                    // proposer sees status PENDING only (no jurors/tallies);
-                    // everyone else (including accused) sees NOTHING.
+                    // Strict need-to-know while PENDING (§6.3): only proposer sees status PENDING here.
                     if !is_proposer {
                         continue;
                     }
@@ -444,24 +413,7 @@ pub fn build_agent_status_projection(
                 {
                     continue;
                 }
-
-                // Redact all jurors, ballots, tallies, sortition_seed, and prior Sequential stages while PENDING.
-                proposals.push(RedactedProposalView {
-                    proposal_id: proposal.id.clone(),
-                    action_type: proposal.action_type.clone(),
-                    proposer: proposal.proposer.clone(),
-                    status: "pending".into(),
-                    active_stage: proposal.active_stage + 1,
-                    total_stages,
-                    stage_expires_at: proposal.stage_expires_at,
-                    supersedes: proposal.supersedes.clone(),
-                    params: frame_typed_params(&proposal.params),
-                    evidence_refs: collect_evidence_refs(&proposal.params),
-                    outcome: None,
-                    resolved_at: None,
-                    leaves: None,
-                    blocking_reasons: None,
-                });
+                None
             }
             ProposalStatus::Resolved {
                 outcome,
@@ -483,29 +435,34 @@ pub fn build_agent_status_projection(
                 {
                     continue;
                 }
-
                 let leaves = build_resolved_leaves(engine, spec, proposal, visibility)?;
                 let blocking_reasons =
                     build_blocking_reasons(engine, spec, proposal, outcome, visibility)?;
-
-                proposals.push(RedactedProposalView {
-                    proposal_id: proposal.id.clone(),
-                    action_type: proposal.action_type.clone(),
-                    proposer: proposal.proposer.clone(),
-                    status: "resolved".into(),
-                    active_stage: proposal.active_stage + 1,
-                    total_stages,
-                    stage_expires_at: proposal.stage_expires_at,
-                    supersedes: proposal.supersedes.clone(),
-                    params: frame_typed_params(&proposal.params),
-                    evidence_refs: collect_evidence_refs(&proposal.params),
-                    outcome: Some(outcome.clone()),
-                    resolved_at: Some(*resolved_at),
-                    leaves: Some(leaves),
-                    blocking_reasons,
-                });
+                Some((outcome.clone(), *resolved_at, leaves, blocking_reasons))
             }
-        }
+        };
+
+        let (params, evidence_refs) = get_framed();
+        let (status, outcome, resolved_at, leaves, blocking_reasons) = match resolved_fields {
+            None => ("pending", None, None, None, None),
+            Some((o, ts, ls, br)) => ("resolved", Some(o), Some(ts), Some(ls), br),
+        };
+        proposals.push(RedactedProposalView {
+            proposal_id: proposal.id.clone(),
+            action_type: proposal.action_type.clone(),
+            proposer: proposal.proposer.clone(),
+            status: status.into(),
+            active_stage: proposal.active_stage + 1,
+            total_stages,
+            stage_expires_at: proposal.stage_expires_at,
+            supersedes: proposal.supersedes.clone(),
+            params,
+            evidence_refs,
+            outcome,
+            resolved_at,
+            leaves,
+            blocking_reasons,
+        });
     }
 
     // 4. Generic plugin-projected `module_views` (sanitized against auditor_only, *_seq, and prompt injection).
@@ -529,11 +486,7 @@ pub fn build_agent_status_projection(
         governor_health: GovernorHealthSummary {
             mode: state.mode,
             agent_status: status_str,
-            checkpoint_id: if state.last_checkpoint_id > 0 {
-                Some(state.last_checkpoint_id)
-            } else {
-                None
-            },
+            checkpoint_id: (state.last_checkpoint_id > 0).then_some(state.last_checkpoint_id),
             // Filled/overridden to `true` locally by `SigningClient` after verifying
             // the signed `AgentCheckpointHeader` against the pinned `server_pubkey` (§6.2).
             checkpoint_verified: false,
@@ -584,15 +537,12 @@ fn sanitize_module_view(
             m.insert("hex".into(), CanonicalValue::String(hex::encode(b)));
             Some(CanonicalValue::Map(m))
         }
-        CanonicalValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                if let Some(clean) = sanitize_module_view(state, constitution, item) {
-                    out.push(clean);
-                }
-            }
-            Some(CanonicalValue::Array(out))
-        }
+        CanonicalValue::Array(items) => Some(CanonicalValue::Array(
+            items
+                .into_iter()
+                .filter_map(|item| sanitize_module_view(state, constitution, item))
+                .collect(),
+        )),
         CanonicalValue::Map(entries) => {
             // Hide any record referencing an `auditor_only` proposal.
             if let Some(CanonicalValue::String(pid)) = entries.get("proposal_id")
@@ -664,28 +614,51 @@ fn is_proposal_isolated_from(
     {
         return true;
     }
-    let mut leaf_groups = BTreeSet::new();
-    collect_policy_target_groups(&spec.policy, &mut leaf_groups);
-    leaf_groups.iter().any(|g| isolated_from_agent.contains(g))
+    policy_target_groups(&spec.policy)
+        .iter()
+        .any(|g| isolated_from_agent.contains(g))
 }
 
-fn collect_policy_target_groups(policy: &Policy, out: &mut BTreeSet<GroupId>) {
-    match policy {
-        Policy::Immediate => {}
-        Policy::Leaf(l) => {
-            out.insert(l.target_group().clone());
-        }
-        Policy::All(cs) | Policy::Any(cs) | Policy::Sequential(cs) => {
-            for c in cs {
-                collect_policy_target_groups(c, out);
+fn policy_target_groups(policy: &Policy) -> BTreeSet<GroupId> {
+    fn walk(policy: &Policy, out: &mut BTreeSet<GroupId>) {
+        match policy {
+            Policy::Immediate => {}
+            Policy::Leaf(l) => {
+                out.insert(l.target_group().clone());
             }
-        }
-        Policy::WeightedCombine(wcs) => {
-            for (c, _) in wcs {
-                collect_policy_target_groups(c, out);
+            Policy::All(cs) | Policy::Any(cs) | Policy::Sequential(cs) => {
+                for c in cs {
+                    walk(c, out);
+                }
+            }
+            Policy::WeightedCombine(wcs) => {
+                for (c, _) in wcs {
+                    walk(c, out);
+                }
             }
         }
     }
+    let mut out = BTreeSet::new();
+    walk(policy, &mut out);
+    out
+}
+
+fn leaf_rule_and_schema(
+    engine: &GovernorEngine,
+    spec: &ActionSpec,
+    stage_idx: usize,
+    sub_id: &SubPolicyId,
+) -> McpResult<(String, BallotSchema)> {
+    let Some(leaf_spec) = spec.policy.find_stage_leaf(stage_idx, sub_id) else {
+        return Ok((String::new(), BallotSchema::discrete(Vec::new())));
+    };
+    let rule = engine
+        .voting_rule(&leaf_spec.rule.kind)
+        .ok_or_else(|| governor_core::GovernorError::MissingPlugin(leaf_spec.rule.kind.clone()))?;
+    Ok((
+        leaf_spec.rule.kind.clone(),
+        rule.ballot_schema(&leaf_spec.rule.config)?,
+    ))
 }
 
 fn build_resolved_leaves(
@@ -704,24 +677,22 @@ fn build_resolved_leaves(
         })?;
         let rule = engine
             .voting_rule(&leaf_spec.rule.kind)
-            .ok_or_else(|| governor_core::GovernorError::MissingPlugin(leaf_spec.rule.kind.clone()))?;
+            .ok_or_else(|| {
+                governor_core::GovernorError::MissingPlugin(leaf_spec.rule.kind.clone())
+            })?;
         let tally = rule.summarize_tally(&leaf_spec.rule.config, &ls.tally)?;
 
-        let ballots = if visibility == BallotVisibility::Public {
-            Some(
-                ls.ballots
-                    .iter()
-                    .map(|(voter_id, b)| PublicBallotView {
-                        voter_id: voter_id.clone(),
-                        ballot: b.value.clone(),
-                        weight: b.weight.to_string(),
-                        reason: b.reason.as_deref().map(UntrustedText::new),
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
+        let ballots = (visibility == BallotVisibility::Public).then(|| {
+            ls.ballots
+                .iter()
+                .map(|(voter_id, b)| PublicBallotView {
+                    voter_id: voter_id.clone(),
+                    ballot: b.value.clone(),
+                    weight: b.weight.to_string(),
+                    reason: b.reason.as_deref().map(UntrustedText::new),
+                })
+                .collect()
+        });
 
         out.push(ResolvedLeafView {
             sub_policy_id: sub_id.clone(),
@@ -744,51 +715,46 @@ fn build_blocking_reasons(
     let ResolvedOutcome::Failed(failure) = outcome else {
         return Ok(None);
     };
-    if !failure.block_driven {
+    if !failure.block_driven || visibility == BallotVisibility::AuditorOnly {
+        return Ok(None);
+    }
+
+    let mut entries = Vec::new();
+    for (sub_id, ls) in &proposal.leaves {
+        let (_, schema) = leaf_rule_and_schema(engine, spec, ls.stage_idx, sub_id)?;
+        for (voter_id, b) in &ls.ballots {
+            let is_blocking = b
+                .value
+                .as_choice()
+                .and_then(|tag| schema.find_choice(tag))
+                .is_some_and(|choice| choice.is_blocking);
+            if is_blocking && let Some(ref r) = b.reason {
+                entries.push((voter_id.clone(), sub_id.clone(), b.value.clone(), r.clone()));
+            }
+        }
+    }
+    if entries.is_empty() {
         return Ok(None);
     }
 
     match visibility {
-        BallotVisibility::AuditorOnly => Ok(None),
-        BallotVisibility::Public => {
-            let mut reasons = Vec::new();
-            for (sub_id, ls) in &proposal.leaves {
-                let schema = leaf_ballot_schema(engine, spec, ls.stage_idx, sub_id)?;
-                for (voter_id, b) in &ls.ballots {
-                    if is_blocking_ballot(&schema, &b.value)
-                        && let Some(ref r) = b.reason
-                    {
-                        reasons.push(AttributedBlockingReason {
-                            voter_id: voter_id.clone(),
-                            sub_policy_id: sub_id.clone(),
-                            ballot: b.value.clone(),
-                            reason: UntrustedText::new(r),
-                        });
-                    }
-                }
-            }
-            if reasons.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(BlockingReasonsView::Attributed { reasons }))
-            }
-        }
+        BallotVisibility::Public => Ok(Some(BlockingReasonsView::Attributed {
+            reasons: entries
+                .into_iter()
+                .map(|(voter_id, sub_policy_id, ballot, r)| AttributedBlockingReason {
+                    voter_id,
+                    sub_policy_id,
+                    ballot,
+                    reason: UntrustedText::new(&r),
+                })
+                .collect(),
+        })),
         BallotVisibility::TallyOnly => {
             // Strip voter_id and timestamp; sort by BLAKE3(reason) to prevent timing correlation (§6.3).
-            let mut hashed: Vec<([u8; 32], String)> = Vec::new();
-            for (sub_id, ls) in &proposal.leaves {
-                let schema = leaf_ballot_schema(engine, spec, ls.stage_idx, sub_id)?;
-                for b in ls.ballots.values() {
-                    if is_blocking_ballot(&schema, &b.value)
-                        && let Some(ref r) = b.reason
-                    {
-                        hashed.push((blake3_hash(r.as_bytes()), r.clone()));
-                    }
-                }
-            }
-            if hashed.is_empty() {
-                return Ok(None);
-            }
+            let mut hashed: Vec<([u8; 32], String)> = entries
+                .into_iter()
+                .map(|(_, _, _, r)| (blake3_hash(r.as_bytes()), r))
+                .collect();
             hashed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             Ok(Some(BlockingReasonsView::Anonymized {
                 reasons: hashed
@@ -797,73 +763,6 @@ fn build_blocking_reasons(
                     .collect(),
             }))
         }
+        BallotVisibility::AuditorOnly => Ok(None),
     }
-}
-
-fn leaf_ballot_schema(
-    engine: &GovernorEngine,
-    spec: &ActionSpec,
-    stage_idx: usize,
-    sub_id: &SubPolicyId,
-) -> McpResult<BallotSchema> {
-    let Some(leaf_spec) = spec.policy.find_stage_leaf(stage_idx, sub_id) else {
-        return Ok(BallotSchema::discrete(Vec::new()));
-    };
-    let rule = engine
-        .voting_rule(&leaf_spec.rule.kind)
-        .ok_or_else(|| governor_core::GovernorError::MissingPlugin(leaf_spec.rule.kind.clone()))?;
-    Ok(rule.ballot_schema(&leaf_spec.rule.config)?)
-}
-
-fn is_blocking_ballot(schema: &BallotSchema, value: &BallotValue) -> bool {
-    value
-        .as_choice()
-        .and_then(|tag| schema.find_choice(tag))
-        .is_some_and(|spec| spec.is_blocking)
-}
-
-/// Helper: check whether a sortition leaf with exhausted reserves can still pass via its
-/// registered [`governor_core::VotingRulePlugin::can_still_pass`] (§4.3).
-pub fn sortition_leaf_can_still_pass(
-    state: &State,
-    engine: &GovernorEngine,
-    spec: &ActionSpec,
-    sub_policy_id: &SubPolicyId,
-    stage_idx: usize,
-    leaf_state: &LeafState,
-) -> bool {
-    let Ok(constitution) = state.constitution() else {
-        return true;
-    };
-    let Some(leaf_spec) = spec.policy.find_stage_leaf(stage_idx, sub_policy_id) else {
-        return true;
-    };
-    let Some(rule) = engine.voting_rule(&leaf_spec.rule.kind) else {
-        return true;
-    };
-    let remaining_active_unvoted_weight: u128 = leaf_state
-        .weights
-        .iter()
-        .filter(|(aid, _)| {
-            !leaf_state.ballots.contains_key(*aid)
-                && state
-                    .org_graph
-                    .agents
-                    .get(*aid)
-                    .is_some_and(|a| a.status.is_active())
-        })
-        .map(|(_, w)| w.as_u128())
-        .sum();
-    let ctx = EvalContext {
-        default_quorum: constitution.default_quorum(),
-        early_finalize: constitution.resolved_early_finalize(spec),
-        is_expired: false,
-    };
-    rule.can_still_pass(
-        &leaf_spec.rule.config,
-        &leaf_state.tally,
-        remaining_active_unvoted_weight,
-        &ctx,
-    )
-    .unwrap_or(true)
 }

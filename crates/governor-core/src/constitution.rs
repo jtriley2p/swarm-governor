@@ -46,6 +46,7 @@ impl Default for EscalationRateLimit {
 
 /// Pure structural payload size caps enforced by `governor-core`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PayloadCaps {
     pub max_reason_bytes: usize,
     pub max_summary_bytes: usize,
@@ -93,6 +94,7 @@ pub struct ConstitutionDefaults {
 
 /// Immutable constitutional invariants enforced by the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ConstitutionInvariants {
     /// Must always be `false` (agents cannot amend the constitution at runtime).
     pub mutable_constitution: bool,
@@ -100,6 +102,16 @@ pub struct ConstitutionInvariants {
     pub always_allow_human_escalation: bool,
     /// Immutable rules structurally unreachable by operational action modules.
     pub protected_rules: Vec<String>,
+}
+
+impl Default for ConstitutionInvariants {
+    fn default() -> Self {
+        Self {
+            mutable_constitution: false,
+            always_allow_human_escalation: true,
+            protected_rules: Vec::new(),
+        }
+    }
 }
 
 /// Constitution-driven voter exclusion selector.
