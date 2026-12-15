@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use governor_core::{AgentId, KeyId, PqcPublicKey};
+use governor_core::{AgentId, KeyId};
 use governor_mcp::{
-    DispatcherConfig, EventStore, EvidenceSource, FileKeyBackend, GovernorEngine, GovernorRuntime,
-    HandlerRegistry, HttpWebhookHandler, KeyBackend, McpError, McpResult, MlDsa65Seed,
-    MultiplexedSigner, ResearchManifest, SchedulerConfig, SigningClient, SlhDsaSeed,
-    build_admin_router, build_agent_router, default_constitution_template, default_engine,
-    init_workspace, run_stdio_proxy, unix_now_secs,
+    DispatcherConfig, EcdsaP384Seed, EventStore, EvidenceSource, FileKeyBackend, GovernorEngine,
+    GovernorRuntime, HandlerRegistry, HttpWebhookHandler, KeyBackend, McpError, McpResult,
+    MlDsa65Seed, MultiplexedSigner, ResearchManifest, SchedulerConfig, SigningClient,
+    SigningKeySeed, SlhDsaSeed, build_admin_router, build_agent_router,
+    default_constitution_template, default_engine, init_workspace, parse_server_pubkey,
+    public_key_from_alg_and_bytes, run_stdio_proxy, unix_now_secs,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -37,6 +38,14 @@ enum KeyAlg {
     MlDsa65,
     #[value(name = "slh-dsa")]
     SlhDsa,
+    #[value(name = "ecdsa-p384")]
+    EcdsaP384,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum KeyRole {
+    Agent,
+    Root,
 }
 
 /// Shared runtime & HTTP binding options for `governor up` and `governor serve`.
@@ -136,7 +145,7 @@ enum Commands {
         no_sockets: bool,
     },
 
-    /// Generate a host-side PQC keypair (`ml-dsa-65` for agents, `slh-dsa` for human root).
+    /// Generate a host-side keypair (`ml-dsa-65`, `slh-dsa`, or `ecdsa-p384`).
     Keygen {
         #[arg(long)]
         id: String,
@@ -144,6 +153,9 @@ enum Commands {
         keys_dir: PathBuf,
         #[arg(long, value_enum, default_value_t = KeyAlg::MlDsa65)]
         alg: KeyAlg,
+        /// Target key role (`agent` or `root`); defaults to `root` for `slh-dsa` and `agent` otherwise.
+        #[arg(long, value_enum)]
+        role: Option<KeyRole>,
     },
 
     /// Human/auditor full linear hash-chain, PQC signature, and state-root ledger verifier.
@@ -285,13 +297,12 @@ async fn run() -> McpResult<()> {
                     ));
                 }
             };
-            let pk_bytes = hex::decode(pk_hex.trim())
-                .map_err(|e| McpError::Config(format!("invalid server_pubkey hex: {e}")))?;
+            let server_pubkey = parse_server_pubkey(&pk_hex)?;
             let keys = Arc::new(FileKeyBackend::new(keys_dir)?);
             let client = Arc::new(SigningClient::new(
                 AgentId::new(agent),
                 server_url,
-                PqcPublicKey::MlDsa65(pk_bytes),
+                server_pubkey,
                 keys,
             )?);
             client.connect_and_authenticate().await?;
@@ -310,32 +321,36 @@ async fn run() -> McpResult<()> {
             axum::serve(listener, router).await?;
             Ok(())
         }
-        Commands::Keygen { id, keys_dir, alg } => {
+        Commands::Keygen {
+            id,
+            keys_dir,
+            alg,
+            role,
+        } => {
             let backend = FileKeyBackend::new(&keys_dir)?;
-            let (alg_name, pk_bytes) = match alg {
-                KeyAlg::MlDsa65 => {
-                    let seed = MlDsa65Seed::generate()?;
-                    let PqcPublicKey::MlDsa65(pk) = seed.public_key() else {
-                        unreachable!()
-                    };
-                    backend.set_agent_key(&AgentId::new(&id), seed)?;
-                    ("ml-dsa-65", pk)
-                }
-                KeyAlg::SlhDsa => {
-                    let seed = SlhDsaSeed::generate()?;
-                    let PqcPublicKey::SlhDsa(pk) = seed.public_key() else {
-                        unreachable!()
-                    };
-                    backend.set_human_root_key(&KeyId::new(&id), seed)?;
-                    ("slh-dsa-sha2-128s", pk)
-                }
+            let role = role.unwrap_or(match alg {
+                KeyAlg::SlhDsa => KeyRole::Root,
+                KeyAlg::MlDsa65 | KeyAlg::EcdsaP384 => KeyRole::Agent,
+            });
+            let seed: SigningKeySeed = match alg {
+                KeyAlg::MlDsa65 => MlDsa65Seed::generate()?.into(),
+                KeyAlg::SlhDsa => SlhDsaSeed::generate()?.into(),
+                KeyAlg::EcdsaP384 => EcdsaP384Seed::generate()?.into(),
             };
+            let pk = seed.public_key();
+            let alg_name = seed.alg_name();
+            match role {
+                KeyRole::Agent => backend.set_agent_key(&AgentId::new(&id), seed)?,
+                KeyRole::Root => backend.set_human_root_key(&KeyId::new(&id), seed)?,
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "id": id,
                     "alg": alg_name,
-                    "pubkey_hex": hex::encode(pk_bytes),
+                    "role": match role { KeyRole::Agent => "agent", KeyRole::Root => "root" },
+                    "pubkey_hex": hex::encode(pk.as_bytes()),
+                    "tagged_pubkey": format!("{alg_name}:{}", hex::encode(pk.as_bytes())),
                     "keys_dir": keys_dir,
                 }))?
             );
@@ -414,14 +429,11 @@ fn build_signer_from_manifest(
     let manifest: ResearchManifest = serde_json::from_str(&raw)?;
     let pk_bytes = hex::decode(manifest.server_pubkey_hex.trim())
         .map_err(|e| McpError::Config(format!("invalid server_pubkey_hex in manifest: {e}")))?;
+    let server_pubkey = public_key_from_alg_and_bytes(&manifest.server_pubkey_alg, pk_bytes)?;
 
     let file_keys = FileKeyBackend::new(keys_dir)?;
     let pool = Arc::new(file_keys.load_agents_into_memory()?);
-    let signer = MultiplexedSigner::new(
-        manifest.server_url,
-        PqcPublicKey::MlDsa65(pk_bytes),
-        Arc::clone(&pool),
-    );
+    let signer = MultiplexedSigner::new(manifest.server_url, server_pubkey, Arc::clone(&pool));
 
     for entry in manifest.agents {
         let seed = pool.get_agent_key(&entry.agent_id)?;

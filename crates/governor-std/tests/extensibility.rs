@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::{TestHarness, add_agent, add_group};
-use governor_core::crypto::MockPqcVerifier;
+use governor_core::crypto::MockSignatureScheme;
 use governor_core::payloads::*;
 use governor_core::*;
 use governor_std::*;
@@ -317,7 +317,7 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
         ("s1", "stewards"),
         ("s2", "stewards"),
     ] {
-        add_agent(&mut graph, id, MockPqcVerifier::ml_dsa_pubkey(id), &[g]);
+        add_agent(&mut graph, id, MockSignatureScheme::ml_dsa_pubkey(id), &[g]);
     }
 
     // Policy::All mixing `custom.score_threshold` on reviewers + `std.relative_majority` on stewards!
@@ -375,9 +375,9 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
     )]);
 
     let root_id = KeyId::new("root-1");
-    let root_pk = MockPqcVerifier::slh_dsa_pubkey("root-1");
-    let server_pk = MockPqcVerifier::ml_dsa_pubkey("server");
-    let server_cp_pk = MockPqcVerifier::slh_dsa_pubkey("server-cp");
+    let root_pk = MockSignatureScheme::slh_dsa_pubkey("root-1");
+    let server_pk = MockSignatureScheme::ml_dsa_pubkey("server");
+    let server_cp_pk = MockSignatureScheme::slh_dsa_pubkey("server-cp");
 
     let constitution = Constitution {
         constitution_version: CONSTITUTION_VERSION,
@@ -400,7 +400,9 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
         actions,
     };
 
-    let custom_engine = standard_builder(Arc::new(MockPqcVerifier))
+    let custom_engine = MockSignatureScheme::register_all(register_std_plugins(
+        GovernorEngine::builder(),
+    ))
         .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
         .with_action_module(Arc::new(CustomBudgetModule))
         .build();
@@ -545,17 +547,22 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
     h.verify_full_replay();
 
     // Fail-closed test 1: stock engine missing custom plugins MUST fail with MissingPlugin.
-    let stock_engine = standard_engine(Arc::new(MockPqcVerifier));
+    let stock_engine = MockSignatureScheme::register_all(register_std_plugins(
+        GovernorEngine::builder(),
+    ))
+    .build();
     assert!(matches!(
         stock_engine.verify_event_chain(&h.events),
         Err(GovernorError::MissingPlugin(_))
     ));
 
     // Fail-closed test 2: engine with mismatched plugin version ("2" vs "1") MUST fail with PluginVersionMismatch!
-    let wrong_ver_engine = standard_builder(Arc::new(MockPqcVerifier))
-        .with_voting_rule(Arc::new(CustomScoreRule { version: "2" }))
-        .with_action_module(Arc::new(CustomBudgetModule))
-        .build();
+    let wrong_ver_engine = MockSignatureScheme::register_all(register_std_plugins(
+        GovernorEngine::builder(),
+    ))
+    .with_voting_rule(Arc::new(CustomScoreRule { version: "2" }))
+    .with_action_module(Arc::new(CustomBudgetModule))
+    .build();
     assert!(matches!(
         wrong_ver_engine.verify_event_chain(&h.events),
         Err(GovernorError::PluginVersionMismatch { ref id, ref expected, ref got })
@@ -563,14 +570,41 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
     ));
 
     // Fail-closed test 3: engine with different WeightResolver (`core.uniform` vs `std.authority_over`) MUST fail!
-    let wrong_weights_engine = standard_builder(Arc::new(MockPqcVerifier))
-        .with_weight_resolver(Arc::new(UniformWeightResolver))
+    let wrong_weights_engine = MockSignatureScheme::register_all(register_std_plugins(
+        GovernorEngine::builder(),
+    ))
+    .with_weight_resolver(Arc::new(UniformWeightResolver))
+    .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
+    .with_action_module(Arc::new(CustomBudgetModule))
+    .build();
+    assert!(matches!(
+        wrong_weights_engine.verify_event_chain(&h.events),
+        Err(GovernorError::MissingPlugin(ref id)) if id == WEIGHT_RESOLVER_AUTHORITY_OVER
+    ));
+
+    // Fail-closed test 4: engine with mismatched SignatureScheme version MUST fail with PluginVersionMismatch!
+    let wrong_sig_ver_engine = MockSignatureScheme::register_all(register_std_plugins(
+        GovernorEngine::builder(),
+    ))
+    .with_signature_scheme(Arc::new(MockSignatureScheme::ml_dsa_65().with_version("2")))
+    .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
+    .with_action_module(Arc::new(CustomBudgetModule))
+    .build();
+    assert!(matches!(
+        wrong_sig_ver_engine.verify_event_chain(&h.events),
+        Err(GovernorError::PluginVersionMismatch { ref id, ref expected, ref got })
+            if id == ALG_ML_DSA_65 && expected == "1" && got == "2"
+    ));
+
+    // Fail-closed test 5: engine missing a SignatureScheme referenced in Genesis MUST fail with MissingPlugin!
+    let missing_sig_engine = register_std_plugins(GovernorEngine::builder())
+        .with_signature_scheme(Arc::new(MockSignatureScheme::slh_dsa()))
         .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
         .with_action_module(Arc::new(CustomBudgetModule))
         .build();
     assert!(matches!(
-        wrong_weights_engine.verify_event_chain(&h.events),
-        Err(GovernorError::MissingPlugin(ref id)) if id == WEIGHT_RESOLVER_AUTHORITY_OVER
+        missing_sig_engine.verify_event_chain(&h.events),
+        Err(GovernorError::MissingPlugin(ref id)) if id == ALG_ML_DSA_65
     ));
 }
 
@@ -635,13 +669,13 @@ fn std_plugins_compile_config_register_agent_escalate_and_active_cap() {
     add_agent(
         &mut graph,
         "w1",
-        MockPqcVerifier::ml_dsa_pubkey("w1"),
+        MockSignatureScheme::ml_dsa_pubkey("w1"),
         &["workers"],
     );
     add_agent(
         &mut graph,
         "w2",
-        MockPqcVerifier::ml_dsa_pubkey("w2"),
+        MockSignatureScheme::ml_dsa_pubkey("w2"),
         &["workers"],
     );
 
@@ -732,10 +766,8 @@ fn std_plugins_compile_config_register_agent_escalate_and_active_cap() {
     );
 
     // Propose registering w3 into `jury` (not in allowed_groups) -> rejected!
-    let w3_pk = MockPqcVerifier::ml_dsa_pubkey("w3");
-    let PqcPublicKey::MlDsa65(w3_pk_bytes) = w3_pk.clone() else {
-        unreachable!()
-    };
+    let w3_pk = MockSignatureScheme::ml_dsa_pubkey("w3");
+    let w3_pk_bytes = w3_pk.as_bytes().to_vec();
     assert!(matches!(
         h.submit(
             EventAuthor::Agent(AgentId::new("w1")),
@@ -775,9 +807,7 @@ fn std_plugins_compile_config_register_agent_escalate_and_active_cap() {
     let reg_pid = ProposalId::new(format!("prop-{}", ev.seq));
 
     // Second concurrent proposal by w1 hits std.active_proposal_cap (max_active = 1)!
-    let PqcPublicKey::MlDsa65(w4_pk_bytes) = MockPqcVerifier::ml_dsa_pubkey("w4") else {
-        unreachable!()
-    };
+    let w4_pk_bytes = MockSignatureScheme::ml_dsa_pubkey("w4").bytes;
     assert!(matches!(
         h.submit(
             EventAuthor::Agent(AgentId::new("w1")),

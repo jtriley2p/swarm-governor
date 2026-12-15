@@ -223,3 +223,37 @@ fn policy_depth_limit_enforced() {
         Err(GovernorError::InvalidPolicy(_))
     ));
 }
+
+#[test]
+fn mock_signature_scheme_role_and_algorithm_binding() {
+    use governor_core::crypto::MockSignatureScheme;
+
+    let scheme = MockSignatureScheme::ecdsa_p384();
+    assert!(scheme.supports_role(KeyRole::Agent));
+    assert!(scheme.supports_role(KeyRole::HumanRoot));
+    assert!(!MockSignatureScheme::ml_dsa_65().supports_role(KeyRole::HumanRoot));
+    assert!(!MockSignatureScheme::slh_dsa().supports_role(KeyRole::Agent));
+
+    let pk = MockSignatureScheme::ecdsa_p384_pubkey("agent-1");
+    let mut cmd = SignedCommand {
+        author: EventAuthor::Agent(AgentId::new("agent-1")),
+        author_nonce: 1,
+        recent_checkpoint: ZERO_HASH,
+        kind: EventKind::Escalate,
+        payload: CanonicalBytes(to_canonical_cbor(&"payload").unwrap()),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut cmd, &pk).unwrap();
+    verify_signed_command(&cmd, &pk, &scheme).unwrap();
+
+    // Algorithm mismatch is strictly rejected.
+    let wrong_alg_pk = PublicKey::new("ml-dsa-65", pk.bytes.clone());
+    assert_eq!(
+        verify_signed_command(&cmd, &wrong_alg_pk, &scheme),
+        Err(GovernorError::SignatureAlgorithmMismatch)
+    );
+    assert_eq!(
+        verify_signed_command(&cmd, &pk, &MockSignatureScheme::ml_dsa_65()),
+        Err(GovernorError::SignatureAlgorithmMismatch)
+    );
+}

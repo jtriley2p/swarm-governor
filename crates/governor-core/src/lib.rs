@@ -6,7 +6,7 @@
 //! - [`GovernorEngine::ingest`] validates a [`SignedCommand`], attaches server sequence/timestamp/`sortition_seed`
 //!   metadata outside the verbatim signed payload, and returns an [`Event`].
 //! - [`GovernorEngine::apply_event`] deterministically replays an [`Event`] against [`State`] (with no wall clock
-//!   or entropy), verifying plugin manifest compatibility, chain linkage, PQC signatures, and all kernel + plugin
+//!   or entropy), verifying plugin manifest compatibility, chain linkage, signatures, and all kernel + plugin
 //!   invariants, returning `(State, Vec<Effect>)`.
 //! - [`GovernorEngine::verify_event_chain`] replays and verifies a full linear ledger from Genesis #0.
 
@@ -32,7 +32,7 @@ pub use constitution::{
     ConstitutionInvariants, EscalationRateLimit, PayloadCaps, VoterExclusion,
     validate_action_params, validate_evidence_refs, validate_string_list,
 };
-pub use crypto::{PqcVerifier, RealPqcVerifier, command_signing_bytes, verify_signed_command};
+pub use crypto::{KeyRole, SignatureScheme, command_signing_bytes, verify_signed_command};
 pub use engine::{
     EngineBuilder, GovernorEngine, compute_params_hash, derive_command_id, event_hash,
 };
@@ -56,7 +56,7 @@ pub use types::{
     ActionCommand, ActionOutcomeStatus, ActionType, AgentId, BallotVisibility, CanonicalBytes,
     CheckpointBody, CommandId, DigestAlg, Effect, Event, EventAuthor, EventKind, EvidenceRef,
     GroupId, Hash, HashBytes, JurorReplacementReason, KeyId, ParamFieldSpec, ParamType,
-    ParamsSchema, PendingEffect, PqcPublicKey, PqcSignature, ProposalId, ServerEventMeta,
+    ParamsSchema, PendingEffect, ProposalId, PublicKey, ServerEventMeta, Signature,
     SignedCommand, SubPolicyId, TypedParams, TypedValue, ZERO_HASH,
 };
 pub use voting::{

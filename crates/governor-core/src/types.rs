@@ -213,24 +213,67 @@ impl fmt::Display for EventAuthor {
     }
 }
 
-/// Post-quantum public key bytes tagged by algorithm.
+/// Cryptographic public key bytes tagged by algorithm identifier (e.g. `"ml-dsa-65"`,
+/// `"slh-dsa-sha2-128s"`, `"ecdsa-p384"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PqcPublicKey {
-    /// NIST FIPS 204 ML-DSA-65 verifying key bytes.
-    MlDsa65(#[serde(with = "serde_bytes")] Vec<u8>),
-    /// NIST FIPS 205 SLH-DSA-SHA2-128s verifying key bytes.
-    SlhDsa(#[serde(with = "serde_bytes")] Vec<u8>),
+pub struct PublicKey {
+    pub alg: String,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
 }
 
-/// Post-quantum signature bytes tagged by algorithm.
+impl PublicKey {
+    pub fn new(alg: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            alg: alg.into(),
+            bytes,
+        }
+    }
+
+    /// Canonical algorithm identifier string.
+    pub fn alg(&self) -> &str {
+        &self.alg
+    }
+
+    /// Raw algorithm-specific verifying key bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Cryptographic signature bytes tagged by algorithm identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PqcSignature {
-    /// NIST FIPS 204 ML-DSA-65 signature bytes.
-    MlDsa65(#[serde(with = "serde_bytes")] Vec<u8>),
-    /// NIST FIPS 205 SLH-DSA-SHA2-128s signature bytes.
-    SlhDsa(#[serde(with = "serde_bytes")] Vec<u8>),
+pub struct Signature {
+    pub alg: String,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+}
+
+impl Signature {
+    pub fn new(alg: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            alg: alg.into(),
+            bytes,
+        }
+    }
+
+    /// Empty placeholder signature tagged with `alg` prior to signing.
+    pub fn empty(alg: impl Into<String>) -> Self {
+        Self {
+            alg: alg.into(),
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Canonical algorithm identifier string.
+    pub fn alg(&self) -> &str {
+        &self.alg
+    }
+
+    /// Raw signature bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// All command / event kinds in the governance ledger.
@@ -265,7 +308,7 @@ pub struct SignedCommand {
     pub recent_checkpoint: Hash,
     pub kind: EventKind,
     pub payload: CanonicalBytes,
-    pub author_sig: PqcSignature,
+    pub author_sig: Signature,
 }
 
 /// Host-supplied deterministic replay metadata attached outside `SignedCommand.payload`.
@@ -343,7 +386,7 @@ pub enum Effect {
     /// Immediate session termination & key revocation notice on `Expel`.
     RevokeAgent {
         agent_id: AgentId,
-        pubkey: PqcPublicKey,
+        pubkey: PublicKey,
         seq: u64,
     },
     /// Notice requiring MCP session re-handshake on `RotateAgentKey`.

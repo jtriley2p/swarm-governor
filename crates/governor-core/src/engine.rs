@@ -11,7 +11,7 @@ use crate::constitution::{
     ActionSpec, Constitution, resolve_excluded_voters, validate_action_params,
     validate_evidence_refs,
 };
-use crate::crypto::{PqcVerifier, verify_signed_command};
+use crate::crypto::{KeyRole, SignatureScheme, verify_signed_command};
 use crate::error::GovernorError;
 use crate::graph::{
     AgentStatus, OrgGraph, UniformWeightResolver, WeightContext, WeightResolver,
@@ -35,7 +35,8 @@ use crate::state::{
 use crate::types::{
     ActionCommand, ActionOutcomeStatus, ActionType, AgentId, CanonicalBytes, CheckpointBody,
     CommandId, Effect, Event, EventAuthor, EventKind, Hash, HashBytes, JurorReplacementReason,
-    PendingEffect, ProposalId, ServerEventMeta, SignedCommand, TypedParams, TypedValue, ZERO_HASH,
+    PendingEffect, ProposalId, PublicKey, ServerEventMeta, SignedCommand, TypedParams, TypedValue,
+    ZERO_HASH,
 };
 use crate::voting::{
     FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS, FailureOutcome, Policy, PolicyOutcome, VoterTarget,
@@ -68,32 +69,34 @@ pub fn derive_command_id(
     Ok(CommandId(hash))
 }
 
-/// Builder for configuring a [`GovernorEngine`] with a `PqcVerifier`, `WeightResolver`,
-/// and registered `VotingRulePlugin`, `ActionModule`, and `ProposalGuard` plugins.
+/// Builder for configuring a [`GovernorEngine`] with registered [`SignatureScheme`],
+/// [`WeightResolver`], [`VotingRulePlugin`], [`ActionModule`], and [`ProposalGuard`] plugins.
+#[derive(Default)]
 pub struct EngineBuilder {
-    verifier: Arc<dyn PqcVerifier>,
-    weight_resolver: Arc<dyn WeightResolver>,
+    signature_schemes: BTreeMap<String, Arc<dyn SignatureScheme>>,
+    weight_resolver: Option<Arc<dyn WeightResolver>>,
     voting_rules: BTreeMap<String, Arc<dyn VotingRulePlugin>>,
     action_modules: BTreeMap<String, Arc<dyn ActionModule>>,
     proposal_guards: BTreeMap<String, Arc<dyn ProposalGuard>>,
 }
 
 impl EngineBuilder {
-    /// Start building a [`GovernorEngine`] with the given PQC verifier and default [`UniformWeightResolver`].
-    pub fn new(verifier: Arc<dyn PqcVerifier>) -> Self {
-        Self {
-            verifier,
-            weight_resolver: Arc::new(UniformWeightResolver),
-            voting_rules: BTreeMap::new(),
-            action_modules: BTreeMap::new(),
-            proposal_guards: BTreeMap::new(),
-        }
+    /// Start building a [`GovernorEngine`] with default [`UniformWeightResolver`] and no plugins.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a [`SignatureScheme`] under its `scheme.id()`.
+    pub fn with_signature_scheme(mut self, scheme: Arc<dyn SignatureScheme>) -> Self {
+        self.signature_schemes
+            .insert(scheme.id().to_owned(), scheme);
+        self
     }
 
     /// Set the [`WeightResolver`] used for snapshotting voter weights across all `ingest`,
     /// `apply_event`, and `verify_event_chain` calls.
     pub fn with_weight_resolver(mut self, resolver: Arc<dyn WeightResolver>) -> Self {
-        self.weight_resolver = resolver;
+        self.weight_resolver = Some(resolver);
         self
     }
 
@@ -118,8 +121,10 @@ impl EngineBuilder {
     /// Finalize into an immutable, thread-safe [`GovernorEngine`].
     pub fn build(self) -> GovernorEngine {
         GovernorEngine {
-            verifier: self.verifier,
-            weight_resolver: self.weight_resolver,
+            signature_schemes: self.signature_schemes,
+            weight_resolver: self
+                .weight_resolver
+                .unwrap_or_else(|| Arc::new(UniformWeightResolver)),
             voting_rules: self.voting_rules,
             action_modules: self.action_modules,
             proposal_guards: self.proposal_guards,
@@ -130,7 +135,7 @@ impl EngineBuilder {
 /// Plugin-registry-driven deterministic governance transition engine.
 #[derive(Clone)]
 pub struct GovernorEngine {
-    verifier: Arc<dyn PqcVerifier>,
+    signature_schemes: BTreeMap<String, Arc<dyn SignatureScheme>>,
     weight_resolver: Arc<dyn WeightResolver>,
     voting_rules: BTreeMap<String, Arc<dyn VotingRulePlugin>>,
     action_modules: BTreeMap<String, Arc<dyn ActionModule>>,
@@ -146,12 +151,45 @@ struct ApplyCtx<'a> {
 
 impl GovernorEngine {
     /// Create a new [`EngineBuilder`].
-    pub fn builder(verifier: Arc<dyn PqcVerifier>) -> EngineBuilder {
-        EngineBuilder::new(verifier)
+    pub fn builder() -> EngineBuilder {
+        EngineBuilder::new()
     }
 
-    pub fn verifier(&self) -> &Arc<dyn PqcVerifier> {
-        &self.verifier
+    pub fn signature_scheme(&self, id: &str) -> Option<&Arc<dyn SignatureScheme>> {
+        self.signature_schemes.get(id)
+    }
+
+    pub fn signature_schemes(&self) -> &BTreeMap<String, Arc<dyn SignatureScheme>> {
+        &self.signature_schemes
+    }
+
+    /// Validate that `pubkey`'s algorithm is registered, permitted for `role`, and well-formed.
+    pub fn validate_pubkey_for_role(
+        &self,
+        pubkey: &PublicKey,
+        role: KeyRole,
+    ) -> Result<(), GovernorError> {
+        let scheme = self.require_signature_scheme(&pubkey.alg)?;
+        if !scheme.supports_role(role) {
+            return Err(GovernorError::SignatureAlgorithmMismatch);
+        }
+        scheme.validate_pubkey(&pubkey.bytes)
+    }
+
+    /// Verify raw signature bytes against `expected_pubkey` for `role` using the registered
+    /// [`SignatureScheme`] (useful for out-of-band session auth, checkpoint headers, and proofs).
+    pub fn verify_raw(
+        &self,
+        expected_pubkey: &PublicKey,
+        role: KeyRole,
+        msg: &[u8],
+        sig_bytes: &[u8],
+    ) -> Result<(), GovernorError> {
+        let scheme = self.require_signature_scheme(&expected_pubkey.alg)?;
+        if !scheme.supports_role(role) {
+            return Err(GovernorError::SignatureAlgorithmMismatch);
+        }
+        scheme.verify(&expected_pubkey.bytes, msg, sig_bytes)
     }
 
     pub fn weight_resolver(&self) -> &Arc<dyn WeightResolver> {
@@ -195,6 +233,18 @@ impl GovernorEngine {
             self.weight_resolver.id().to_owned(),
             self.weight_resolver.version().to_owned(),
         );
+
+        // Pin every SignatureScheme referenced by Genesis #0 keys.
+        for pk in constitution
+            .human_root_pubkeys
+            .values()
+            .chain(std::iter::once(&constitution.server_pubkey))
+            .chain(std::iter::once(&constitution.server_checkpoint_pubkey))
+            .chain(constitution.swarm_graph_genesis.agents.values().map(|a| &a.pubkey))
+        {
+            let scheme = self.require_signature_scheme(&pk.alg)?;
+            manifest.insert(pk.alg.clone(), scheme.version().to_owned());
+        }
 
         for mod_id in constitution.module_genesis.keys() {
             let module = self.require_action_module(mod_id)?;
@@ -263,6 +313,28 @@ impl GovernorEngine {
             }
         };
 
+        for pk in constitution
+            .human_root_pubkeys
+            .values()
+            .chain(std::iter::once(&constitution.server_pubkey))
+            .chain(std::iter::once(&constitution.server_checkpoint_pubkey))
+            .chain(constitution.swarm_graph_genesis.agents.values().map(|a| &a.pubkey))
+        {
+            let scheme = self.require_signature_scheme(&pk.alg)?;
+            check_pinned(&pk.alg, scheme.version())?;
+        }
+
+        for pk in constitution
+            .human_root_pubkeys
+            .values()
+            .chain(std::iter::once(&constitution.server_pubkey))
+            .chain(std::iter::once(&constitution.server_checkpoint_pubkey))
+            .chain(constitution.swarm_graph_genesis.agents.values().map(|a| &a.pubkey))
+        {
+            let scheme = self.require_signature_scheme(&pk.alg)?;
+            check_pinned(&pk.alg, scheme.version())?;
+        }
+
         for mod_id in constitution.module_genesis.keys() {
             let m = self.require_action_module(mod_id)?;
             check_pinned(mod_id, m.version())?;
@@ -297,6 +369,40 @@ impl GovernorEngine {
     pub fn validate_constitution(&self, constitution: &Constitution) -> Result<(), GovernorError> {
         constitution.validate_structure()?;
         self.validate_manifest(constitution)?;
+
+        // Validate all Genesis #0 public keys against registered SignatureSchemes and key roles.
+        for (kid, pk) in &constitution.human_root_pubkeys {
+            self.validate_pubkey_for_role(pk, KeyRole::HumanRoot)
+                .map_err(|e| match e {
+                    GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
+                        format!("human root key `{kid}` algorithm `{}` is not permitted for human roots", pk.alg),
+                    ),
+                    other => other,
+                })?;
+        }
+        self.validate_pubkey_for_role(&constitution.server_pubkey, KeyRole::ServerOperational)
+            .map_err(|e| match e {
+                GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
+                    format!(
+                        "server_pubkey algorithm `{}` is not permitted for server operational role",
+                        constitution.server_pubkey.alg
+                    ),
+                ),
+                other => other,
+            })?;
+        self.validate_pubkey_for_role(&constitution.server_checkpoint_pubkey, KeyRole::ServerCheckpoint)
+            .map_err(|e| match e {
+                GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
+                    format!(
+                        "server_checkpoint_pubkey algorithm `{}` is not permitted for checkpoint role",
+                        constitution.server_checkpoint_pubkey.alg
+                    ),
+                ),
+                other => other,
+            })?;
+        for node in constitution.swarm_graph_genesis.agents.values() {
+            self.validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
+        }
 
         // Validate module genesis configs.
         for (mod_id, cfg) in &constitution.module_genesis {
@@ -439,7 +545,7 @@ impl GovernorEngine {
         }
 
         // 3. Author-to-kind authorization and algorithm-to-principal signature verification.
-        verify_author_and_signature(state, constitution, &event.command, self.verifier.as_ref())?;
+        verify_author_and_signature(state, constitution, &event.command, self)?;
 
         // 4. Reject unexpected `server_meta` on non-Proposal events.
         if event.command.kind != EventKind::Proposal && event.server_meta.is_some() {
@@ -484,6 +590,7 @@ impl GovernorEngine {
             }
             EventKind::RegisterAgent => {
                 let payload: RegisterAgentPayload = from_cbor(raw_payload)?;
+                self.validate_pubkey_for_role(&payload.pubkey, KeyRole::Agent)?;
                 next.register_agent(payload, None)?;
             }
             EventKind::Expel => {
@@ -492,6 +599,7 @@ impl GovernorEngine {
             }
             EventKind::RotateAgentKey => {
                 let payload: RotateAgentKeyPayload = from_cbor(raw_payload)?;
+                self.validate_pubkey_for_role(&payload.new_pubkey, KeyRole::Agent)?;
                 apply_rotate_agent_key(&mut next, payload, event.seq, &mut effects)?;
             }
             EventKind::LiftSanction => {
@@ -634,7 +742,8 @@ impl GovernorEngine {
             .human_root_pubkeys
             .get(&key_id)
             .ok_or_else(|| GovernorError::UnknownHumanRootKey(key_id.clone()))?;
-        verify_signed_command(&event.command, root_pk, self.verifier.as_ref())?;
+        let root_scheme = self.require_signature_scheme(&root_pk.alg)?;
+        verify_signed_command(&event.command, root_pk, root_scheme.as_ref())?;
 
         let ev_hash = event_hash(event)?;
         let mut state = State::uninitialized();
@@ -676,6 +785,9 @@ impl GovernorEngine {
         if self.weight_resolver.id() == id {
             return Some(self.weight_resolver.version());
         }
+        if let Some(s) = self.signature_schemes.get(id) {
+            return Some(s.version());
+        }
         if let Some(r) = self.voting_rules.get(id) {
             return Some(r.version());
         }
@@ -686,6 +798,12 @@ impl GovernorEngine {
             return Some(g.version());
         }
         None
+    }
+
+    fn require_signature_scheme(&self, id: &str) -> Result<&Arc<dyn SignatureScheme>, GovernorError> {
+        self.signature_schemes
+            .get(id)
+            .ok_or_else(|| GovernorError::MissingPlugin(id.to_owned()))
     }
 
     fn require_voting_rule(&self, id: &str) -> Result<&Arc<dyn VotingRulePlugin>, GovernorError> {
@@ -792,9 +910,9 @@ fn verify_author_and_signature(
     state: &State,
     constitution: &Constitution,
     cmd: &SignedCommand,
-    verifier: &dyn PqcVerifier,
+    engine: &GovernorEngine,
 ) -> Result<(), GovernorError> {
-    match (&cmd.author, cmd.kind) {
+    let (pk, role) = match (&cmd.author, cmd.kind) {
         (
             EventAuthor::HumanRoot(key_id),
             EventKind::EmergencyPause
@@ -810,10 +928,10 @@ fn verify_author_and_signature(
                 .human_root_pubkeys
                 .get(key_id)
                 .ok_or_else(|| GovernorError::UnknownHumanRootKey(key_id.clone()))?;
-            verify_signed_command(cmd, pk, verifier)
+            (pk, KeyRole::HumanRoot)
         }
         (EventAuthor::Server, EventKind::Checkpoint) => {
-            verify_signed_command(cmd, &constitution.server_checkpoint_pubkey, verifier)
+            (&constitution.server_checkpoint_pubkey, KeyRole::ServerCheckpoint)
         }
         (
             EventAuthor::Server,
@@ -821,7 +939,7 @@ fn verify_author_and_signature(
             | EventKind::JurorReplaced
             | EventKind::SuspensionLifted
             | EventKind::ActionOutcome,
-        ) => verify_signed_command(cmd, &constitution.server_pubkey, verifier),
+        ) => (&constitution.server_pubkey, KeyRole::ServerOperational),
         (
             EventAuthor::Agent(agent_id),
             EventKind::Proposal | EventKind::Vote | EventKind::Escalate,
@@ -831,13 +949,20 @@ fn verify_author_and_signature(
                 .agents
                 .get(agent_id)
                 .ok_or_else(|| GovernorError::UnknownAgent(agent_id.clone()))?;
-            verify_signed_command(cmd, &agent.pubkey, verifier)
+            (&agent.pubkey, KeyRole::Agent)
         }
-        (author, kind) => Err(GovernorError::UnauthorizedAuthor {
-            author: author.to_string(),
-            kind,
-        }),
+        (author, kind) => {
+            return Err(GovernorError::UnauthorizedAuthor {
+                author: author.to_string(),
+                kind,
+            });
+        }
+    };
+    let scheme = engine.require_signature_scheme(&pk.alg)?;
+    if !scheme.supports_role(role) {
+        return Err(GovernorError::SignatureAlgorithmMismatch);
     }
+    verify_signed_command(cmd, pk, scheme.as_ref())
 }
 
 fn apply_expel_agent(
@@ -1059,7 +1184,14 @@ fn apply_proposal(
             resolving_event_hash: ctx.ev_hash,
             timestamp: ctx.event.timestamp,
         };
+        let before_agents: BTreeSet<AgentId> = state.org_graph.agents.keys().cloned().collect();
         module.execute(state, &exec_ctx, spec, &proposal, effects)?;
+        for (aid, node) in &state.org_graph.agents {
+            if !before_agents.contains(aid) {
+                ctx.engine
+                    .validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
+            }
+        }
         notify_guards_resolved(state, ctx, spec, &proposal, &outcome)?;
         state.proposals.insert(proposal_id, proposal);
         return Ok(());
@@ -1474,7 +1606,15 @@ fn evaluate_and_progress_proposal(
                 resolving_event_hash: ctx.ev_hash,
                 timestamp: ctx.event.timestamp,
             };
-            module.execute(state, &exec_ctx, spec, &passed_proposal, effects)
+            let before_agents: BTreeSet<AgentId> = state.org_graph.agents.keys().cloned().collect();
+            module.execute(state, &exec_ctx, spec, &passed_proposal, effects)?;
+            for (aid, node) in &state.org_graph.agents {
+                if !before_agents.contains(aid) {
+                    ctx.engine
+                        .validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
+                }
+            }
+            Ok(())
         }
         PolicyOutcome::Failed(failure) => {
             finalize_failed_proposal(state, ctx, spec, proposal_id, failure)

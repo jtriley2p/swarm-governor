@@ -9,7 +9,7 @@ use crate::graph::HumanGraphMutation;
 use crate::plugin::BallotValue;
 use crate::types::{
     ActionOutcomeStatus, ActionType, AgentId, CommandId, EvidenceRef, GroupId,
-    JurorReplacementReason, PqcPublicKey, ProposalId, SubPolicyId, TypedParams,
+    JurorReplacementReason, ProposalId, PublicKey, SubPolicyId, TypedParams,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +38,7 @@ pub type ResetStrikesPayload = AgentReasonPayload;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterAgentPayload {
     pub agent_id: AgentId,
-    pub pubkey: PqcPublicKey,
+    pub pubkey: PublicKey,
     pub groups: BTreeSet<GroupId>,
     pub metadata: BTreeMap<String, String>,
 }
@@ -46,7 +46,7 @@ pub struct RegisterAgentPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RotateAgentKeyPayload {
     pub agent_id: AgentId,
-    pub new_pubkey: PqcPublicKey,
+    pub new_pubkey: PublicKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

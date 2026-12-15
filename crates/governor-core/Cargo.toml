@@ -12,10 +12,8 @@ test-utils = []
 [dependencies]
 blake3.workspace = true
 ciborium.workspace = true
-ml-dsa = { workspace = true, default-features = false, features = ["alloc"] }
 serde.workspace = true
 serde_bytes.workspace = true
-slh-dsa.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

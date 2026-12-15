@@ -6,7 +6,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::{TestHarness, add_agent, add_group, sanction_schema, standard_default_guards};
-use governor_core::crypto::MockPqcVerifier;
+use governor_core::crypto::MockSignatureScheme;
 use governor_core::payloads::*;
 use governor_core::*;
 use governor_std::*;
@@ -14,14 +14,14 @@ use governor_std::*;
 fn base_graph_and_constitution() -> (
     Constitution,
     KeyId,
-    PqcPublicKey,
-    PqcPublicKey,
-    PqcPublicKey,
+    PublicKey,
+    PublicKey,
+    PublicKey,
 ) {
     let root_id = KeyId::new("root-1");
-    let root_pk = MockPqcVerifier::slh_dsa_pubkey("root-1");
-    let server_pk = MockPqcVerifier::ml_dsa_pubkey("server");
-    let server_cp_pk = MockPqcVerifier::slh_dsa_pubkey("server-cp");
+    let root_pk = MockSignatureScheme::slh_dsa_pubkey("root-1");
+    let server_pk = MockSignatureScheme::ml_dsa_pubkey("server");
+    let server_cp_pk = MockSignatureScheme::slh_dsa_pubkey("server-cp");
 
     let mut graph = OrgGraph::new();
     for (gid, kind) in [
@@ -59,7 +59,7 @@ fn base_graph_and_constitution() -> (
         ("j4", &["jury_pool"][..]),
         ("j5", &["jury_pool"][..]),
     ] {
-        add_agent(&mut graph, id, MockPqcVerifier::ml_dsa_pubkey(id), groups);
+        add_agent(&mut graph, id, MockSignatureScheme::ml_dsa_pubkey(id), groups);
     }
 
     // AuthorityOver: council has weight 3.0 over workers scoped to "ops"
@@ -1210,7 +1210,7 @@ fn escalation_rate_limit_pause_rotate_key_checkpoint_and_typed_kv() {
     assert_eq!(h.state.mode, GovernanceMode::Active);
 
     // RotateAgentKey swaps w1's pubkey while preserving nonce & memberships, emits ForceRehandshake.
-    let new_w1_pk = MockPqcVerifier::ml_dsa_pubkey("w1-rotated");
+    let new_w1_pk = MockSignatureScheme::ml_dsa_pubkey("w1-rotated");
     let (_, rot_effs) = h
         .submit(
             EventAuthor::HumanRoot(h.root_key_id.clone()),
@@ -1255,9 +1255,9 @@ fn escalation_rate_limit_pause_rotate_key_checkpoint_and_typed_kv() {
             })
             .unwrap(),
         ),
-        author_sig: PqcSignature::MlDsa65(vec![]),
+        author_sig: Signature::empty("ml-dsa-65"),
     };
-    MockPqcVerifier::sign_command(&mut stale_cmd, &h.agent_pks[&AgentId::new("w2")]).unwrap();
+    MockSignatureScheme::sign_command(&mut stale_cmd, &h.agent_pks[&AgentId::new("w2")]).unwrap();
     assert!(matches!(
         h.engine.ingest(&h.state, stale_cmd, h.now, [0u8; 32]),
         Err(GovernorError::StaleCheckpoint)

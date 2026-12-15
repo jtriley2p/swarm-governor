@@ -21,7 +21,7 @@ use governor_core::payloads::{
 use governor_core::{
     ActionCommand, ActionSpec, AgentId, AgentStatus, CanonicalBytes, CheckpointBody, CommandId,
     Effect, EvalContext, Event, EventAuthor, EventKind, GovernanceMode, GovernorEngine, Hash,
-    JurorReplacementReason, LeafState, PqcSignature, ProposalId, SignedCommand, State, SubPolicyId,
+    JurorReplacementReason, LeafState, ProposalId, PublicKey, SignedCommand, State, SubPolicyId,
     canonical_hash, event_hash, from_cbor, rank_sortition_candidates, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
@@ -34,8 +34,8 @@ use crate::dispatcher::{
 use crate::error::{McpError, McpResult};
 use crate::evidence::EvidenceSource;
 use crate::keys::{
-    AgentCheckpointHeader, DispatchProof, MlDsa65Seed, RevocationReceipt, SlhDsaSeed, random_bytes,
-    verify_session_auth,
+    AgentCheckpointHeader, DispatchProof, RevocationReceipt, SigningKeySeed, random_bytes,
+    verify_session_auth_with_engine,
 };
 use crate::store::EventStore;
 
@@ -112,7 +112,7 @@ pub struct AgentSession {
     pub session_token: String,
     pub agent_id: AgentId,
     pub created_at: i64,
-    pub pubkey_snapshot: governor_core::PqcPublicKey,
+    pub pubkey_snapshot: PublicKey,
     needs_rehandshake: bool,
 }
 
@@ -141,6 +141,7 @@ impl SessionManager {
 
     fn verify_and_create_session(
         &mut self,
+        engine: &GovernorEngine,
         state: &State,
         agent_id: &AgentId,
         challenge_id: &str,
@@ -167,7 +168,13 @@ impl SessionManager {
                 "agent `{agent_id}` is permanently expelled"
             )));
         }
-        verify_session_auth(agent_id, pending.challenge, signature, &agent.pubkey)?;
+        verify_session_auth_with_engine(
+            engine,
+            agent_id,
+            pending.challenge,
+            signature,
+            &agent.pubkey,
+        )?;
 
         // Prune stale pre-rotation sessions for this agent now that re-handshake succeeded.
         self.sessions
@@ -252,8 +259,8 @@ pub struct GovernorRuntime {
     store: Arc<EventStore>,
     state: RwLock<Arc<State>>,
     commit_lock: tokio::sync::Mutex<()>,
-    server_op_key: MlDsa65Seed,
-    server_cp_key: SlhDsaSeed,
+    server_op_key: SigningKeySeed,
+    server_cp_key: SigningKeySeed,
     registry: Arc<HandlerRegistry>,
     dispatcher_cfg: DispatcherConfig,
     evidence_source: EvidenceSource,
@@ -272,8 +279,8 @@ impl GovernorRuntime {
     pub fn open(
         engine: Arc<GovernorEngine>,
         store: Arc<EventStore>,
-        server_op_key: MlDsa65Seed,
-        server_cp_key: SlhDsaSeed,
+        server_op_key: SigningKeySeed,
+        server_cp_key: SigningKeySeed,
         registry: Arc<HandlerRegistry>,
         dispatcher_cfg: DispatcherConfig,
         scheduler_cfg: SchedulerConfig,
@@ -289,13 +296,12 @@ impl GovernorRuntime {
         let constitution = state.constitution()?;
         if server_op_key.public_key() != constitution.server_pubkey {
             return Err(McpError::Key(
-                "loaded server operational ML-DSA-65 key does not match Constitution.server_pubkey"
-                    .into(),
+                "loaded server operational key does not match Constitution.server_pubkey".into(),
             ));
         }
         if server_cp_key.public_key() != constitution.server_checkpoint_pubkey {
             return Err(McpError::Key(
-                "loaded server checkpoint SLH-DSA key does not match Constitution.server_checkpoint_pubkey"
+                "loaded server checkpoint key does not match Constitution.server_checkpoint_pubkey"
                     .into(),
             ));
         }
@@ -406,6 +412,7 @@ impl GovernorRuntime {
     ) -> McpResult<(AgentSession, u64, AgentCheckpointHeader)> {
         let st = self.state_snapshot();
         let session = self.sessions.write().unwrap().verify_and_create_session(
+            &self.engine,
             &st,
             agent_id,
             challenge_id,
@@ -662,7 +669,7 @@ impl GovernorRuntime {
                 .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
             kind,
             payload: CanonicalBytes(to_canonical_cbor(payload)?),
-            author_sig: PqcSignature::MlDsa65(Vec::new()),
+            author_sig: self.server_op_key.empty_signature(),
         };
         self.server_op_key.sign_command(&mut cmd)?;
         Ok(cmd)
@@ -745,7 +752,7 @@ impl GovernorRuntime {
                         .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
                     kind: EventKind::Checkpoint,
                     payload: CanonicalBytes(to_canonical_cbor(&body)?),
-                    author_sig: PqcSignature::SlhDsa(Vec::new()),
+                    author_sig: self.server_cp_key.empty_signature(),
                 };
                 self.server_cp_key.sign_command(&mut cmd)?;
                 Ok(cmd)

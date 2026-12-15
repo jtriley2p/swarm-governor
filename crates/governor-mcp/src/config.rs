@@ -11,17 +11,53 @@ use governor_core::{
     ActionOverrides, ActionSpec, ActionType, AgentId, AgentNode, AgentStatus, AuthorityEdge,
     AuthoritySource, BallotVisibility, CONSTITUTION_VERSION, CanonicalBytes, CanonicalValue,
     Constitution, ConstitutionDefaults, ConstitutionInvariants, EscalationRateLimit, EventAuthor,
-    EventKind, GovernorEngine, GovernorError, GroupId, GroupKind, GroupNode, KeyId, LeafPolicy,
-    OrgGraph, ParamFieldSpec, ParamType, ParamsSchema, PayloadCaps, PluginManifest, PluginSpec,
-    Policy, PqcPublicKey, PqcSignature, Ratio, SignedCommand, State, VoterExclusion, Weight,
-    ZERO_HASH, to_canonical_cbor,
+    EventKind, GovernorEngine, GovernorError, GroupId, GroupKind, GroupNode, KeyId, KeyRole,
+    LeafPolicy, OrgGraph, ParamFieldSpec, ParamType, ParamsSchema, PayloadCaps, PluginManifest,
+    PluginSpec, Policy, PublicKey, Ratio, SignedCommand, State, VoterExclusion, Weight, ZERO_HASH,
+    to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
 
 use crate::error::{McpError, McpResult};
-use crate::keys::{FileKeyBackend, KeyBackend, MlDsa65Seed, SlhDsaSeed, random_bytes};
+use crate::keys::{
+    ALG_ECDSA_P384, ALG_ML_DSA_65, ALG_SLH_DSA, EcdsaP384Seed, FileKeyBackend, KeyBackend,
+    MlDsa65Seed, SigningKeySeed, SlhDsaSeed, format_server_pubkey_file, normalize_alg_name,
+    parse_public_key, random_bytes,
+};
 use crate::store::EventStore;
+
+/// Default signature suite used when auto-minting keys during `constitution.yaml` compilation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureSuite {
+    /// Post-quantum suite: ML-DSA-65 (agents & server operational) + SLH-DSA-SHA2-128s (roots & checkpoints).
+    #[default]
+    Pqc,
+    /// Lightweight NIST P-384 ECDSA (`secp384r1` + SHA-384) across all roles.
+    #[serde(alias = "ecdsa-p384", alias = "p384", alias = "p-384")]
+    EcdsaP384,
+}
+
+impl SignatureSuite {
+    fn operational_alg(self) -> &'static str {
+        match self {
+            Self::Pqc => ALG_ML_DSA_65,
+            Self::EcdsaP384 => ALG_ECDSA_P384,
+        }
+    }
+
+    fn root_or_checkpoint_alg(self) -> &'static str {
+        match self {
+            Self::Pqc => ALG_SLH_DSA,
+            Self::EcdsaP384 => ALG_ECDSA_P384,
+        }
+    }
+}
+
+fn default_server_pubkey_alg() -> String {
+    ALG_ML_DSA_65.to_owned()
+}
 
 /// Output summary produced by `init_workspace` (`governor init`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +69,8 @@ pub struct InitSummary {
     pub mcp_json_path: PathBuf,
     pub research_manifest_path: PathBuf,
     pub genesis_event_hash_hex: String,
+    #[serde(default = "default_server_pubkey_alg")]
+    pub server_pubkey_alg: String,
     pub server_pubkey_hex: String,
     pub human_root_ids: Vec<KeyId>,
     pub agent_ids: Vec<AgentId>,
@@ -50,6 +88,8 @@ pub struct ResearchAgentEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResearchManifest {
     pub server_url: String,
+    #[serde(default = "default_server_pubkey_alg")]
+    pub server_pubkey_alg: String,
     pub server_pubkey_hex: String,
     pub signer_http_url: String,
     pub socket_dir: PathBuf,
@@ -118,6 +158,8 @@ const fn default_true() -> bool {
 struct RawConstitution {
     #[serde(default = "default_constitution_version")]
     constitution_version: u32,
+    #[serde(default)]
+    signature_suite: SignatureSuite,
     #[serde(default)]
     human_root_pubkeys: Option<BTreeMap<KeyId, Option<String>>>,
     #[serde(default)]
@@ -474,22 +516,43 @@ fn parse_voter_exclusion(s: &str) -> McpResult<VoterExclusion> {
     }
 }
 
+fn mint_seed_for_alg(alg: &str) -> McpResult<SigningKeySeed> {
+    match normalize_alg_name(alg)? {
+        ALG_ML_DSA_65 => Ok(MlDsa65Seed::generate()?.into()),
+        ALG_SLH_DSA => Ok(SlhDsaSeed::generate()?.into()),
+        ALG_ECDSA_P384 => Ok(EcdsaP384Seed::generate()?.into()),
+        _ => unreachable!(),
+    }
+}
+
 fn parse_or_mint_key(
     val: Option<&str>,
-    is_slh: bool,
-    mint: impl FnOnce() -> McpResult<PqcPublicKey>,
-) -> McpResult<PqcPublicKey> {
-    match val {
-        None => mint(),
-        Some(s) if s.trim().eq_ignore_ascii_case("auto") => mint(),
+    default_alg: &str,
+    store_seed: impl FnOnce(SigningKeySeed) -> McpResult<()>,
+) -> McpResult<PublicKey> {
+    match val.map(str::trim) {
+        None | Some("") => {
+            let seed = mint_seed_for_alg(default_alg)?;
+            let pk = seed.public_key();
+            store_seed(seed)?;
+            Ok(pk)
+        }
+        Some(s) if s.eq_ignore_ascii_case("auto") => {
+            let seed = mint_seed_for_alg(default_alg)?;
+            let pk = seed.public_key();
+            store_seed(seed)?;
+            Ok(pk)
+        }
         Some(s) => {
-            let bytes = hex::decode(s.trim())
-                .map_err(|e| McpError::Config(format!("invalid pubkey hex: {e}")))?;
-            Ok(if is_slh {
-                PqcPublicKey::SlhDsa(bytes)
-            } else {
-                PqcPublicKey::MlDsa65(bytes)
-            })
+            if let Some((prefix, rest)) = s.split_once(':')
+                && rest.trim().eq_ignore_ascii_case("auto")
+            {
+                let seed = mint_seed_for_alg(prefix)?;
+                let pk = seed.public_key();
+                store_seed(seed)?;
+                return Ok(pk);
+            }
+            parse_public_key(s, default_alg)
         }
     }
 }
@@ -513,23 +576,24 @@ pub fn parse_constitution_yaml(
         .deserialize_into()
         .map_err(|e| McpError::Config(format!("invalid constitution v2 YAML: {e}")))?;
 
-    // 1. Human root SLH-DSA keys (1-of-N).
+    let suite = raw.signature_suite;
+    let root_default_alg = suite.root_or_checkpoint_alg();
+    let op_default_alg = suite.operational_alg();
+
+    // 1. Human root keys (1-of-N: SLH-DSA or ECDSA P-384).
     let mut human_root_pubkeys = BTreeMap::new();
     match raw.human_root_pubkeys {
         Some(map) => {
             for (kid, pk_opt) in map {
-                let pk = parse_or_mint_key(pk_opt.as_deref(), true, || {
-                    let seed = SlhDsaSeed::generate()?;
-                    let pk = seed.public_key();
-                    keys.set_human_root_key(&kid, seed)?;
-                    Ok(pk)
+                let pk = parse_or_mint_key(pk_opt.as_deref(), root_default_alg, |seed| {
+                    keys.set_human_root_key(&kid, seed)
                 })?;
                 human_root_pubkeys.insert(kid, pk);
             }
         }
         None => {
             let kid = KeyId::new("root_1");
-            let seed = SlhDsaSeed::generate()?;
+            let seed = mint_seed_for_alg(root_default_alg)?;
             let pk = seed.public_key();
             keys.set_human_root_key(&kid, seed)?;
             human_root_pubkeys.insert(kid, pk);
@@ -541,20 +605,16 @@ pub fn parse_constitution_yaml(
         .cloned()
         .ok_or_else(|| McpError::Config("at least one human_root_pubkey is required".into()))?;
 
-    // 2. Server operational ML-DSA-65 and checkpoint SLH-DSA keys.
-    let server_pubkey = parse_or_mint_key(raw.server_pubkey.as_deref(), false, || {
-        let seed = MlDsa65Seed::generate()?;
-        let pk = seed.public_key();
-        keys.set_server_operational_key(seed)?;
-        Ok(pk)
-    })?;
-    let server_checkpoint_pubkey =
-        parse_or_mint_key(raw.server_checkpoint_pubkey.as_deref(), true, || {
-            let seed = SlhDsaSeed::generate()?;
-            let pk = seed.public_key();
-            keys.set_server_checkpoint_key(seed)?;
-            Ok(pk)
+    // 2. Server operational (`ML-DSA-65` or `ECDSA P-384`) and checkpoint (`SLH-DSA` or `ECDSA P-384`) keys.
+    let server_pubkey =
+        parse_or_mint_key(raw.server_pubkey.as_deref(), op_default_alg, |seed| {
+            keys.set_server_operational_key(seed)
         })?;
+    let server_checkpoint_pubkey = parse_or_mint_key(
+        raw.server_checkpoint_pubkey.as_deref(),
+        root_default_alg,
+        |seed| keys.set_server_checkpoint_key(seed),
+    )?;
 
     // 3. Swarm OrgGraph genesis.
     let mut graph = OrgGraph::new();
@@ -569,11 +629,8 @@ pub fn parse_constitution_yaml(
     }
     for a in raw.swarm_graph_genesis.agents {
         let id = a.id;
-        let pubkey = parse_or_mint_key(a.pubkey.as_deref(), false, || {
-            let seed = MlDsa65Seed::generate()?;
-            let pk = seed.public_key();
-            keys.set_agent_key(&id, seed)?;
-            Ok(pk)
+        let pubkey = parse_or_mint_key(a.pubkey.as_deref(), op_default_alg, |seed| {
+            keys.set_agent_key(&id, seed)
         })?;
         graph.agents.insert(
             id.clone(),
@@ -758,7 +815,7 @@ pub fn init_workspace(
         payload: CanonicalBytes(to_canonical_cbor(&GenesisPayload {
             constitution: constitution.clone(),
         })?),
-        author_sig: PqcSignature::SlhDsa(Vec::new()),
+        author_sig: root_seed.empty_signature(),
     };
     root_seed.sign_command(&mut genesis_cmd)?;
 
@@ -769,12 +826,16 @@ pub fn init_workspace(
     let store = EventStore::open(&ledger_path)?;
     let genesis_hash = store.append_event(&ev0)?;
 
-    let PqcPublicKey::MlDsa65(ref srv_pk_bytes) = constitution.server_pubkey else {
-        return Err(McpError::Config("server_pubkey must be ML-DSA-65".into()));
-    };
-    let server_pubkey_hex = hex::encode(srv_pk_bytes);
+    engine
+        .validate_pubkey_for_role(&constitution.server_pubkey, KeyRole::ServerOperational)
+        .map_err(|e| McpError::Config(format!("invalid server_pubkey: {e}")))?;
+    let server_pubkey_alg = constitution.server_pubkey.alg().to_owned();
+    let server_pubkey_hex = hex::encode(constitution.server_pubkey.as_bytes());
     let server_pubkey_path = data_dir.join("server_pubkey.hex");
-    fs::write(&server_pubkey_path, format!("{server_pubkey_hex}\n"))?;
+    fs::write(
+        &server_pubkey_path,
+        format!("{}\n", format_server_pubkey_file(&constitution.server_pubkey)),
+    )?;
 
     let agent_ids: Vec<AgentId> = constitution
         .swarm_graph_genesis
@@ -821,6 +882,7 @@ pub fn init_workspace(
     }
     let manifest = ResearchManifest {
         server_url: server_url.to_owned(),
+        server_pubkey_alg: server_pubkey_alg.clone(),
         server_pubkey_hex: server_pubkey_hex.clone(),
         signer_http_url: signer_http_url.to_owned(),
         socket_dir: sockets_dir,
@@ -840,6 +902,7 @@ pub fn init_workspace(
         mcp_json_path,
         research_manifest_path,
         genesis_event_hash_hex: hex::encode(genesis_hash),
+        server_pubkey_alg,
         server_pubkey_hex,
         human_root_ids,
         agent_ids,

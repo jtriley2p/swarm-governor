@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use governor_core::payloads::RegisterAgentPayload;
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
-    Effect, ExecutionContext, GovernorError, GroupId, PluginSpec, PqcPublicKey, ProposalState,
-    State, TypedParams, TypedValue, from_cbor, to_canonical_cbor,
+    Effect, ExecutionContext, GovernorError, GroupId, KeyRole, PluginSpec, ProposalState,
+    PublicKey, State, TypedParams, TypedValue, from_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,12 +29,12 @@ impl RegisterAgentActionConfig {
 
 struct ParsedRegisterAgentParams {
     agent_id: AgentId,
-    pubkey: PqcPublicKey,
+    pubkey: PublicKey,
     groups: BTreeSet<GroupId>,
 }
 
 impl ParsedRegisterAgentParams {
-    fn parse(params: &TypedParams) -> Result<Self, GovernorError> {
+    fn parse(params: &TypedParams, default_alg: &str) -> Result<Self, GovernorError> {
         let agent_id = match params.get("agent_id") {
             Some(TypedValue::AgentId(aid)) if !aid.as_str().trim().is_empty() => aid.clone(),
             _ => {
@@ -51,13 +51,22 @@ impl ParsedRegisterAgentParams {
                 ));
             }
         };
+        let pubkey_alg = match params.get("pubkey_alg") {
+            None => default_alg.to_owned(),
+            Some(TypedValue::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+            _ => {
+                return Err(GovernorError::InvalidParams(
+                    "std.register_agent `pubkey_alg` must be a non-empty string".into(),
+                ));
+            }
+        };
         let groups = match params.get("groups") {
             Some(TypedValue::StringList(gs)) => gs.iter().cloned().map(GroupId::new).collect(),
             _ => BTreeSet::new(),
         };
         Ok(Self {
             agent_id,
-            pubkey: PqcPublicKey::MlDsa65(pubkey_bytes),
+            pubkey: PublicKey::new(pubkey_alg, pubkey_bytes),
             groups,
         })
     }
@@ -117,7 +126,14 @@ impl ActionModule for RegisterAgentActionModule {
         params: &TypedParams,
     ) -> Result<(), GovernorError> {
         let cfg: RegisterAgentActionConfig = from_cbor(spec.module.config.as_slice())?;
-        let parsed = ParsedRegisterAgentParams::parse(params)?;
+        let default_alg = state.constitution()?.server_pubkey.alg.as_str();
+        let parsed = ParsedRegisterAgentParams::parse(params, default_alg)?;
+
+        if let Some(scheme) = crate::signatures::std_signature_scheme(&parsed.pubkey.alg)
+            && !scheme.supports_role(KeyRole::Agent)
+        {
+            return Err(GovernorError::SignatureAlgorithmMismatch);
+        }
 
         for gid in &parsed.groups {
             if !cfg.allowed_groups.contains(gid) {
@@ -142,7 +158,10 @@ impl ActionModule for RegisterAgentActionModule {
         effects: &mut Vec<Effect>,
     ) -> Result<(), GovernorError> {
         let cfg: RegisterAgentActionConfig = from_cbor(spec.module.config.as_slice())?;
-        let parsed = ParsedRegisterAgentParams::parse(&proposal.params)?;
+        let parsed = ParsedRegisterAgentParams::parse(
+            &proposal.params,
+            ctx.constitution.server_pubkey.alg.as_str(),
+        )?;
         let reg = RegisterAgentPayload {
             agent_id: parsed.agent_id,
             pubkey: parsed.pubkey,

@@ -16,13 +16,17 @@ pub mod store;
 
 use std::sync::Arc;
 
-pub use governor_core::{EngineBuilder, GovernorEngine, RealPqcVerifier};
-pub use governor_std::{register_std, standard_builder, standard_engine};
+pub use governor_core::{EngineBuilder, GovernorEngine, KeyRole, SignatureScheme};
+pub use governor_std::{
+    EcdsaP384Scheme, MlDsa65Scheme, SlhDsaScheme, register_std, register_std_plugins,
+    register_std_signatures, standard_builder, standard_engine,
+};
 
 pub use client::SigningClient;
 pub use config::{
-    InitSummary, ResearchAgentEntry, ResearchManifest, default_constitution_template,
-    init_workspace, parse_constitution_yaml, yaml_to_canonical_value,
+    InitSummary, ResearchAgentEntry, ResearchManifest, SignatureSuite,
+    default_constitution_template, init_workspace, parse_constitution_yaml,
+    yaml_to_canonical_value,
 };
 pub use dispatcher::{
     ActionHandler, DEFAULT_MAX_DISPATCH_ATTEMPTS, DispatchError, DispatcherConfig, EscalateHandler,
@@ -32,10 +36,12 @@ pub use dispatcher::{
 pub use error::{McpError, McpResult};
 pub use evidence::{EvidenceFetchResponse, EvidenceSource, UntrustedEvidenceContent};
 pub use keys::{
-    AGENT_CHECKPOINT_DOMAIN, AgentCheckpointHeader, DISPATCH_PROOF_DOMAIN, DispatchProof,
-    FileKeyBackend, InMemoryKeyBackend, KeyBackend, MlDsa65Seed, REVOCATION_RECEIPT_DOMAIN,
-    RevocationReceipt, SESSION_AUTH_DOMAIN, SlhDsaSeed, decode_hash32, random_bytes,
-    session_auth_signing_bytes, verify_session_auth,
+    AGENT_CHECKPOINT_DOMAIN, ALG_ECDSA_P384, ALG_ML_DSA_65, ALG_SLH_DSA, AgentCheckpointHeader,
+    DISPATCH_PROOF_DOMAIN, DispatchProof, EcdsaP384Seed, FileKeyBackend, InMemoryKeyBackend,
+    KeyBackend, MlDsa65Seed, REVOCATION_RECEIPT_DOMAIN, RevocationReceipt, SESSION_AUTH_DOMAIN,
+    SigningKeySeed, SlhDsaSeed, decode_hash32, format_server_pubkey_file, normalize_alg_name,
+    parse_public_key, parse_server_pubkey, public_key_from_alg_and_bytes, random_bytes,
+    session_auth_signing_bytes, verify_session_auth, verify_session_auth_with_engine,
 };
 pub use mcp::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, build_admin_router, build_agent_router,
@@ -55,18 +61,19 @@ pub use runtime::{
 pub use signer::MultiplexedSigner;
 pub use store::{EventStore, StoredHumanAlert, VerificationReport};
 
-/// Construct the stock [`GovernorEngine`] wired with [`RealPqcVerifier`] and all `governor-std` plugins.
+/// Construct the stock [`GovernorEngine`] wired with all `governor-std` plugins and signature schemes.
 ///
-/// Embedders who want to plug custom voting rules, action modules, or proposal guards can start from
-/// [`standard_builder`] instead:
+/// Embedders who want to plug custom signature schemes, voting rules, action modules, or proposal
+/// guards can start from [`standard_builder`] instead:
 /// ```ignore
 /// let engine = Arc::new(
-///     governor_mcp::standard_builder(Arc::new(governor_mcp::RealPqcVerifier))
+///     governor_mcp::standard_builder()
+///         .with_signature_scheme(Arc::new(MyCustomScheme))
 ///         .with_voting_rule(Arc::new(MyCustomRule))
 ///         .with_action_module(Arc::new(MyCustomAction))
 ///         .build(),
 /// );
 /// ```
 pub fn default_engine() -> Arc<GovernorEngine> {
-    Arc::new(standard_engine(Arc::new(RealPqcVerifier)))
+    Arc::new(standard_engine())
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::GovernorError;
 use crate::math::Weight;
-use crate::types::{AgentId, GroupId, Hash, PqcPublicKey, ProposalId, SubPolicyId};
+use crate::types::{AgentId, GroupId, Hash, ProposalId, PublicKey, SubPolicyId};
 
 /// Built-in reserved virtual group matching every `Agent` with `status == Active`.
 ///
@@ -37,7 +37,7 @@ impl AgentStatus {
 /// Operational agent node in `OrgGraph` (keyed by `AgentId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentNode {
-    pub pubkey: PqcPublicKey,
+    pub pubkey: PublicKey,
     pub status: AgentStatus,
     pub strikes: u32,
     pub metadata: BTreeMap<String, String>,
@@ -176,10 +176,10 @@ impl OrgGraph {
             }
         }
 
-        // 2. Validate agent pubkey algorithm and uniqueness.
+        // 2. Validate agent pubkey structure and uniqueness (scheme/role validation runs on GovernorEngine).
         let mut seen_pks = BTreeSet::new();
         for node in self.agents.values() {
-            if !matches!(node.pubkey, PqcPublicKey::MlDsa65(_)) {
+            if node.pubkey.alg.trim().is_empty() || node.pubkey.bytes.is_empty() {
                 return Err(GovernorError::SignatureAlgorithmMismatch);
             }
             if !seen_pks.insert(&node.pubkey) {
@@ -349,7 +349,7 @@ impl OrgGraph {
     }
 
     /// Returns `true` if any agent's current public key matches `pubkey`.
-    pub fn contains_pubkey(&self, pubkey: &PqcPublicKey) -> bool {
+    pub fn contains_pubkey(&self, pubkey: &PublicKey) -> bool {
         self.agents.values().any(|a| &a.pubkey == pubkey)
     }
 

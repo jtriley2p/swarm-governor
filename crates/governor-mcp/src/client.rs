@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use governor_core::{
-    AgentId, CanonicalBytes, EventAuthor, EventKind, ParamsSchema, PqcPublicKey, PqcSignature,
-    SignedCommand, to_canonical_cbor,
+    AgentId, CanonicalBytes, EventAuthor, EventKind, ParamsSchema, PublicKey, SignedCommand,
+    to_canonical_cbor,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -41,7 +41,7 @@ struct ClientInner {
 pub struct SigningClient {
     agent_id: AgentId,
     server_url: String,
-    pinned_server_pubkey: PqcPublicKey,
+    pinned_server_pubkey: PublicKey,
     key_backend: Arc<dyn KeyBackend>,
     http: reqwest::Client,
     inner: Mutex<ClientInner>,
@@ -52,7 +52,7 @@ impl SigningClient {
     pub fn new(
         agent_id: AgentId,
         server_url: impl Into<String>,
-        pinned_server_pubkey: PqcPublicKey,
+        pinned_server_pubkey: PublicKey,
         key_backend: Arc<dyn KeyBackend>,
     ) -> McpResult<Self> {
         let http = reqwest::Client::builder()
@@ -341,17 +341,16 @@ impl SigningClient {
                         _ => unreachable!(),
                     };
 
+                    let seed = self.key_backend.get_agent_key(&self.agent_id)?;
                     let mut cmd = SignedCommand {
                         author: EventAuthor::Agent(self.agent_id.clone()),
                         author_nonce: inner.last_nonce + 1,
                         recent_checkpoint: cp_hash,
                         kind,
                         payload: CanonicalBytes(payload_cbor),
-                        author_sig: PqcSignature::MlDsa65(Vec::new()),
+                        author_sig: seed.empty_signature(),
                     };
-                    self.key_backend
-                        .get_agent_key(&self.agent_id)?
-                        .sign_command(&mut cmd)?;
+                    seed.sign_command(&mut cmd)?;
                     params_obj.insert(
                         "_meta".into(),
                         json!({ "signed_command_cbor_hex": hex::encode(to_canonical_cbor(&cmd)?) }),

@@ -13,7 +13,7 @@ use crate::payloads::RegisterAgentPayload;
 use crate::plugin::BallotValue;
 use crate::types::{
     ActionType, AgentId, CanonicalBytes, CommandId, EventAuthor, GroupId, Hash, HashBytes,
-    PendingEffect, PqcPublicKey, ProposalId, SubPolicyId, TypedParams,
+    PendingEffect, ProposalId, PublicKey, SubPolicyId, TypedParams,
 };
 use crate::voting::{FailureOutcome, PolicyOutcome};
 
@@ -138,7 +138,7 @@ pub struct State {
     pub mode: GovernanceMode,
     pub constitution: Option<Constitution>,
     pub org_graph: OrgGraph,
-    pub revoked_pubkeys: BTreeSet<PqcPublicKey>,
+    pub revoked_pubkeys: BTreeSet<PublicKey>,
     pub author_nonces: BTreeMap<EventAuthor, u64>,
     pub recent_checkpoints: VecDeque<HashBytes>,
     pub last_checkpoint_id: u64,
@@ -229,10 +229,13 @@ impl State {
         self.module_state.insert(key.into(), value);
     }
 
-    /// Validate that a candidate agent public key is ML-DSA-65 and neither revoked nor colliding.
-    pub fn validate_new_agent_pubkey(&self, pubkey: &PqcPublicKey) -> Result<(), GovernorError> {
+    /// Validate that a candidate agent public key is non-empty and neither revoked nor colliding.
+    ///
+    /// Scheme registration, role compatibility (`KeyRole::Agent`), and byte-format checks are
+    /// enforced by [`crate::GovernorEngine::validate_pubkey_for_role`].
+    pub fn validate_new_agent_pubkey(&self, pubkey: &PublicKey) -> Result<(), GovernorError> {
         let constitution = self.constitution()?;
-        if !matches!(pubkey, PqcPublicKey::MlDsa65(_)) {
+        if pubkey.alg.trim().is_empty() || pubkey.bytes.is_empty() {
             return Err(GovernorError::SignatureAlgorithmMismatch);
         }
         if self.revoked_pubkeys.contains(pubkey)

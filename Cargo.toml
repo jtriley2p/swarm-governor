@@ -21,6 +21,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 getrandom = "0.4"
 hex = "0.4"
 ml-dsa = "0.1"
+p384 = "0.14"
 proptest = "1.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -47,4 +48,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.shake]
+opt-level = 3
+
+[profile.dev.package.p384]
 opt-level = 3

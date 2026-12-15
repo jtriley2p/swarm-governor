@@ -24,7 +24,7 @@ use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, AgentStatus, BallotInput, BallotPayloadKind,
     BallotSchema, CanonicalBytes, CanonicalValue, Constitution, Effect, EvalContext, EventAuthor,
     EventKind, ExecutionContext, FailureOutcome, GovernorError, KeyId, PolicyOutcome,
-    PqcPublicKey, PqcSignature, ProposalId, ProposalState, RealPqcVerifier, ResolvedOutcome,
+    ProposalId, ProposalState, PublicKey, ResolvedOutcome, Signature,
     SignedCommand, State, TypedParams, TypedValue, VotingRulePlugin, Weight, blake3_hash,
     from_cbor, to_canonical_cbor,
 };
@@ -235,7 +235,7 @@ actions:
 
 /// Recording handler that verifies `DispatchProof` cryptographically on every call!
 struct VerifyingHandler {
-    server_pubkey: PqcPublicKey,
+    server_pubkey: PublicKey,
     fail_transient_times: u32,
     always_fail_transient: bool,
     attempts: Arc<AtomicU32>,
@@ -1142,7 +1142,7 @@ async fn phase2_scheduler_juror_replacement_exhaustion_and_suspension_lifted() {
                 })
                 .unwrap(),
             ),
-            author_sig: PqcSignature::SlhDsa(Vec::new()),
+            author_sig: Signature::empty("slh-dsa-sha2-128s"),
         };
         root_sk.sign_command(&mut expel_cmd).unwrap();
         runtime
@@ -1381,7 +1381,7 @@ async fn phase2_multiplexed_signer_proxy_key_rotation_and_expel_zeroize() {
             })
             .unwrap(),
         ),
-        author_sig: PqcSignature::SlhDsa(Vec::new()),
+        author_sig: Signature::empty("slh-dsa-sha2-128s"),
     };
     root_sk.sign_command(&mut rot_cmd).unwrap();
 
@@ -1399,7 +1399,7 @@ async fn phase2_multiplexed_signer_proxy_key_rotation_and_expel_zeroize() {
     assert_eq!(runtime.active_session_count(&AgentId::new("worker_2")), 0);
 
     // Swap seed in signer RAM pool & let `SigningClient` automatically re-handshake on next call!
-    pool.set_agent_key(&AgentId::new("worker_2"), new_w2_seed)
+    pool.set_agent_key(&AgentId::new("worker_2"), new_w2_seed.into())
         .unwrap();
     let after_rot: JsonRpcResponse = http
         .post(format!("http://{signer_addr}/mcp"))
@@ -1434,7 +1434,7 @@ async fn phase2_multiplexed_signer_proxy_key_rotation_and_expel_zeroize() {
             })
             .unwrap(),
         ),
-        author_sig: PqcSignature::SlhDsa(Vec::new()),
+        author_sig: Signature::empty("slh-dsa-sha2-128s"),
     };
     root_sk.sign_command(&mut expel_cmd).unwrap();
 
@@ -1932,7 +1932,7 @@ actions:
 
     // Build custom engine extending `governor-std` with zero edits to core or mcp!
     let custom_engine = Arc::new(
-        standard_builder(Arc::new(RealPqcVerifier))
+        standard_builder()
             .with_voting_rule(Arc::new(CustomScoreRule))
             .with_action_module(Arc::new(CustomBudgetAction))
             .build(),

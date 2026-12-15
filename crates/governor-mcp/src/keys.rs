@@ -1,5 +1,5 @@
-//! Post-quantum key management (`KeyBackend` trait, `FileKeyBackend`, `InMemoryKeyBackend`),
-//! ML-DSA-65 & SLH-DSA-SHA2-128s signing helpers, and runtime cryptographic envelopes:
+//! Cryptographic key management (`KeyBackend` trait, `FileKeyBackend`, `InMemoryKeyBackend`),
+//! `ML-DSA-65`, `SLH-DSA-SHA2-128s`, and `ECDSA P-384` signing helpers, and runtime cryptographic envelopes:
 //! - Session auth challenge-response (`governor.session_auth.v1`)
 //! - Agent-scoped checkpoint header (`governor.agent_checkpoint.v1`)
 //! - Action dispatch proof (`governor.dispatch_proof.v1`)
@@ -13,11 +13,15 @@ use std::sync::RwLock;
 
 use base64::Engine as _;
 use governor_core::{
-    AgentId, CommandId, Hash, HashBytes, KeyId, PqcPublicKey, PqcSignature, PqcVerifier,
-    ProposalId, RealPqcVerifier, SignedCommand, command_signing_bytes, from_cbor,
-    to_canonical_cbor,
+    AgentId, CommandId, GovernorEngine, Hash, HashBytes, KeyId, KeyRole, ProposalId, PublicKey,
+    Signature, SignedCommand, command_signing_bytes, from_cbor, to_canonical_cbor,
 };
+pub use governor_std::{
+    ALG_ECDSA_P384, ALG_ML_DSA_65, ALG_SLH_DSA, ECDSA_P384_COMPRESSED_PUBKEY_LEN,
+};
+use governor_std::verify_with_std_scheme;
 use ml_dsa::{KeyExport, Keypair, MlDsa65, Seed, Signer as MlSigner, SigningKey as MlSigningKey};
+use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
 use serde::{Deserialize, Serialize};
 use slh_dsa::{Sha2_128s, SigningKey as SlhSigningKey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -61,8 +65,11 @@ impl MlDsa65Seed {
         MlSigningKey::<MlDsa65>::from_seed(&Seed::from(self.seed))
     }
 
-    pub fn public_key(&self) -> PqcPublicKey {
-        PqcPublicKey::MlDsa65(self.signing_key().verifying_key().to_bytes().to_vec())
+    pub fn public_key(&self) -> PublicKey {
+        PublicKey::new(
+            ALG_ML_DSA_65,
+            self.signing_key().verifying_key().to_bytes().to_vec(),
+        )
     }
 
     pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
@@ -71,7 +78,7 @@ impl MlDsa65Seed {
 
     pub fn sign_command(&self, cmd: &mut SignedCommand) -> McpResult<()> {
         let msg = command_signing_bytes(cmd)?;
-        cmd.author_sig = PqcSignature::MlDsa65(self.sign_raw(&msg));
+        cmd.author_sig = Signature::new(ALG_ML_DSA_65, self.sign_raw(&msg));
         Ok(())
     }
 }
@@ -133,8 +140,8 @@ impl SlhDsaSeed {
         SlhSigningKey::<Sha2_128s>::slh_keygen_internal(&self.sk_seed, &self.sk_prf, &self.pk_seed)
     }
 
-    pub fn public_key(&self) -> PqcPublicKey {
-        PqcPublicKey::SlhDsa(self.signing_key().verifying_key().to_vec())
+    pub fn public_key(&self) -> PublicKey {
+        PublicKey::new(ALG_SLH_DSA, self.signing_key().verifying_key().to_vec())
     }
 
     pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
@@ -143,35 +150,240 @@ impl SlhDsaSeed {
 
     pub fn sign_command(&self, cmd: &mut SignedCommand) -> McpResult<()> {
         let msg = command_signing_bytes(cmd)?;
-        cmd.author_sig = PqcSignature::SlhDsa(self.sign_raw(&msg));
+        cmd.author_sig = Signature::new(ALG_SLH_DSA, self.sign_raw(&msg));
         Ok(())
+    }
+}
+
+/// Zeroizing 48-byte NIST P-384 (`secp384r1`) ECDSA private scalar (NIST FIPS 186-5).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct EcdsaP384Seed {
+    scalar: [u8; 48],
+}
+
+impl EcdsaP384Seed {
+    /// Generate a uniformly random valid P-384 private scalar via OS CSPRNG rejection sampling.
+    pub fn generate() -> McpResult<Self> {
+        loop {
+            let mut candidate = random_bytes::<48>()?;
+            if P384SigningKey::from_slice(&candidate).is_ok() {
+                return Ok(Self { scalar: candidate });
+            }
+            candidate.zeroize();
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> McpResult<Self> {
+        if bytes.len() != 48 {
+            return Err(McpError::Key(format!(
+                "expected 48-byte ECDSA P-384 private key, got {}",
+                bytes.len()
+            )));
+        }
+        P384SigningKey::from_slice(bytes)
+            .map_err(|_| McpError::Key("invalid ECDSA P-384 private scalar (zero or >= n)".into()))?;
+        let mut scalar = [0u8; 48];
+        scalar.copy_from_slice(bytes);
+        Ok(Self { scalar })
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 48] {
+        &self.scalar
+    }
+
+    pub fn signing_key(&self) -> P384SigningKey {
+        P384SigningKey::from_slice(&self.scalar)
+            .expect("EcdsaP384Seed scalar validated at construction")
+    }
+
+    /// Canonical 49-byte SEC1 compressed verifying key.
+    pub fn public_key(&self) -> PublicKey {
+        PublicKey::new(
+            ALG_ECDSA_P384,
+            self.signing_key()
+                .verifying_key()
+                .to_sec1_point(true)
+                .as_bytes()
+                .to_vec(),
+        )
+    }
+
+    /// Sign `msg` with deterministic RFC 6979 ECDSA-SHA384, producing a canonical
+    /// 96-byte low-S normalized `(r || s)` signature.
+    pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
+        let sig: P384Signature = self.signing_key().sign(msg);
+        sig.normalize_s().to_bytes().to_vec()
+    }
+
+    pub fn sign_command(&self, cmd: &mut SignedCommand) -> McpResult<()> {
+        let msg = command_signing_bytes(cmd)?;
+        cmd.author_sig = Signature::new(ALG_ECDSA_P384, self.sign_raw(&msg));
+        Ok(())
+    }
+}
+
+/// Algorithm-tagged zeroizing signing key seed supporting ML-DSA-65, SLH-DSA, and ECDSA P-384.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub enum SigningKeySeed {
+    MlDsa65(MlDsa65Seed),
+    SlhDsa(SlhDsaSeed),
+    EcdsaP384(EcdsaP384Seed),
+}
+
+impl From<MlDsa65Seed> for SigningKeySeed {
+    fn from(s: MlDsa65Seed) -> Self {
+        Self::MlDsa65(s)
+    }
+}
+
+impl From<SlhDsaSeed> for SigningKeySeed {
+    fn from(s: SlhDsaSeed) -> Self {
+        Self::SlhDsa(s)
+    }
+}
+
+impl From<EcdsaP384Seed> for SigningKeySeed {
+    fn from(s: EcdsaP384Seed) -> Self {
+        Self::EcdsaP384(s)
+    }
+}
+
+impl SigningKeySeed {
+    pub fn alg_name(&self) -> &'static str {
+        match self {
+            Self::MlDsa65(_) => ALG_ML_DSA_65,
+            Self::SlhDsa(_) => ALG_SLH_DSA,
+            Self::EcdsaP384(_) => ALG_ECDSA_P384,
+        }
+    }
+
+    pub fn is_operational_alg(&self) -> bool {
+        matches!(self, Self::MlDsa65(_) | Self::EcdsaP384(_))
+    }
+
+    pub fn is_root_or_checkpoint_alg(&self) -> bool {
+        matches!(self, Self::SlhDsa(_) | Self::EcdsaP384(_))
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        match self {
+            Self::MlDsa65(s) => s.public_key(),
+            Self::SlhDsa(s) => s.public_key(),
+            Self::EcdsaP384(s) => s.public_key(),
+        }
+    }
+
+    pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
+        match self {
+            Self::MlDsa65(s) => s.sign_raw(msg),
+            Self::SlhDsa(s) => s.sign_raw(msg),
+            Self::EcdsaP384(s) => s.sign_raw(msg),
+        }
+    }
+
+    pub fn sign_command(&self, cmd: &mut SignedCommand) -> McpResult<()> {
+        match self {
+            Self::MlDsa65(s) => s.sign_command(cmd),
+            Self::SlhDsa(s) => s.sign_command(cmd),
+            Self::EcdsaP384(s) => s.sign_command(cmd),
+        }
+    }
+
+    /// Empty placeholder [`Signature`] matching this seed's algorithm variant.
+    pub fn empty_signature(&self) -> Signature {
+        Signature::empty(self.alg_name())
+    }
+}
+
+/// Normalize an algorithm label (`ml-dsa-65`, `slh-dsa`, `slh-dsa-sha2-128s`, `ecdsa-p384`, `p384`, `p-384`).
+pub fn normalize_alg_name(alg: &str) -> McpResult<&'static str> {
+    match alg.trim().to_ascii_lowercase().as_str() {
+        "ml-dsa-65" | "ml_dsa_65" => Ok(ALG_ML_DSA_65),
+        "slh-dsa" | "slh_dsa" | "slh-dsa-sha2-128s" | "slh_dsa_sha2_128s" => Ok(ALG_SLH_DSA),
+        "ecdsa-p384" | "ecdsa_p384" | "p384" | "p-384" => Ok(ALG_ECDSA_P384),
+        other => Err(McpError::Config(format!(
+            "unsupported signature algorithm `{other}` (expected `ml-dsa-65`, `slh-dsa`, or `ecdsa-p384`)"
+        ))),
+    }
+}
+
+/// Build a [`PublicKey`] from an algorithm name and raw key bytes.
+pub fn public_key_from_alg_and_bytes(alg: &str, bytes: Vec<u8>) -> McpResult<PublicKey> {
+    let canonical = normalize_alg_name(alg)?;
+    Ok(PublicKey::new(canonical, bytes))
+}
+
+/// Parse a public key string that may be tagged (`"<alg>:<hex>"`) or bare hex (interpreted using `default_alg`).
+pub fn parse_public_key(input: &str, default_alg: &str) -> McpResult<PublicKey> {
+    let trimmed = input.trim();
+    let (alg, hex_part) = match trimmed.split_once(':') {
+        Some((prefix, rest)) => (prefix.trim(), rest.trim()),
+        None => (default_alg, trimmed),
+    };
+    let bytes = hex::decode(hex_part)
+        .map_err(|e| McpError::Config(format!("invalid pubkey hex: {e}")))?;
+    public_key_from_alg_and_bytes(alg, bytes)
+}
+
+/// Parse a pinned server operational public key from either `"<alg>:<hex>"` or bare hex.
+///
+/// For bare hex without an explicit prefix, 49-byte SEC1 compressed points (`0x02`/`0x03`)
+/// are parsed as `ECDSA P-384` and all other byte strings default to `ML-DSA-65`.
+pub fn parse_server_pubkey(input: &str) -> McpResult<PublicKey> {
+    let trimmed = input.trim();
+    if trimmed.contains(':') {
+        let pk = parse_public_key(trimmed, ALG_ML_DSA_65)?;
+        if pk.alg() == ALG_SLH_DSA {
+            return Err(McpError::Config(format!(
+                "server_pubkey must be ML-DSA-65 or ECDSA P-384, got `{}`",
+                pk.alg()
+            )));
+        }
+        return Ok(pk);
+    }
+    let bytes = hex::decode(trimmed)
+        .map_err(|e| McpError::Config(format!("invalid server_pubkey hex: {e}")))?;
+    if bytes.len() == ECDSA_P384_COMPRESSED_PUBKEY_LEN && matches!(bytes[0], 0x02 | 0x03) {
+        Ok(PublicKey::new(ALG_ECDSA_P384, bytes))
+    } else {
+        Ok(PublicKey::new(ALG_ML_DSA_65, bytes))
+    }
+}
+
+/// Format a server public key for `server_pubkey.hex`: bare hex for ML-DSA-65 (preserving
+/// legacy format) and `"<alg>:<hex>"` for all other algorithms.
+pub fn format_server_pubkey_file(pk: &PublicKey) -> String {
+    if pk.alg() == ALG_ML_DSA_65 {
+        hex::encode(pk.as_bytes())
+    } else {
+        format!("{}:{}", pk.alg(), hex::encode(pk.as_bytes()))
     }
 }
 
 /// Pluggable host-side key storage backend (abstracts file store, in-memory pool, or future KMS/HSM).
 pub trait KeyBackend: Send + Sync {
-    fn get_agent_key(&self, agent_id: &AgentId) -> McpResult<MlDsa65Seed>;
-    fn set_agent_key(&self, agent_id: &AgentId, seed: MlDsa65Seed) -> McpResult<()>;
+    fn get_agent_key(&self, agent_id: &AgentId) -> McpResult<SigningKeySeed>;
+    fn set_agent_key(&self, agent_id: &AgentId, seed: SigningKeySeed) -> McpResult<()>;
     fn remove_and_zeroize_agent_key(&self, agent_id: &AgentId) -> McpResult<bool>;
     fn list_agents(&self) -> McpResult<Vec<AgentId>>;
 
-    fn get_server_operational_key(&self) -> McpResult<MlDsa65Seed>;
-    fn set_server_operational_key(&self, seed: MlDsa65Seed) -> McpResult<()>;
+    fn get_server_operational_key(&self) -> McpResult<SigningKeySeed>;
+    fn set_server_operational_key(&self, seed: SigningKeySeed) -> McpResult<()>;
 
-    fn get_server_checkpoint_key(&self) -> McpResult<SlhDsaSeed>;
-    fn set_server_checkpoint_key(&self, seed: SlhDsaSeed) -> McpResult<()>;
+    fn get_server_checkpoint_key(&self) -> McpResult<SigningKeySeed>;
+    fn set_server_checkpoint_key(&self, seed: SigningKeySeed) -> McpResult<()>;
 
-    fn get_human_root_key(&self, key_id: &KeyId) -> McpResult<SlhDsaSeed>;
-    fn set_human_root_key(&self, key_id: &KeyId, seed: SlhDsaSeed) -> McpResult<()>;
+    fn get_human_root_key(&self, key_id: &KeyId) -> McpResult<SigningKeySeed>;
+    fn set_human_root_key(&self, key_id: &KeyId, seed: SigningKeySeed) -> McpResult<()>;
 }
 
 /// In-memory keypool with explicit zeroization on removal/drop (used by `governor signer` and tests).
 #[derive(Default)]
 pub struct InMemoryKeyBackend {
-    agents: RwLock<BTreeMap<AgentId, MlDsa65Seed>>,
-    server_op: RwLock<Option<MlDsa65Seed>>,
-    server_cp: RwLock<Option<SlhDsaSeed>>,
-    human_roots: RwLock<BTreeMap<KeyId, SlhDsaSeed>>,
+    agents: RwLock<BTreeMap<AgentId, SigningKeySeed>>,
+    server_op: RwLock<Option<SigningKeySeed>>,
+    server_cp: RwLock<Option<SigningKeySeed>>,
+    human_roots: RwLock<BTreeMap<KeyId, SigningKeySeed>>,
 }
 
 impl InMemoryKeyBackend {
@@ -181,16 +393,22 @@ impl InMemoryKeyBackend {
 }
 
 impl KeyBackend for InMemoryKeyBackend {
-    fn get_agent_key(&self, agent_id: &AgentId) -> McpResult<MlDsa65Seed> {
+    fn get_agent_key(&self, agent_id: &AgentId) -> McpResult<SigningKeySeed> {
         self.agents
             .read()
             .unwrap()
             .get(agent_id)
             .cloned()
-            .ok_or_else(|| McpError::Key(format!("no ML-DSA-65 key loaded for agent `{agent_id}`")))
+            .ok_or_else(|| McpError::Key(format!("no key loaded for agent `{agent_id}`")))
     }
 
-    fn set_agent_key(&self, agent_id: &AgentId, seed: MlDsa65Seed) -> McpResult<()> {
+    fn set_agent_key(&self, agent_id: &AgentId, seed: SigningKeySeed) -> McpResult<()> {
+        if !seed.is_operational_alg() {
+            return Err(McpError::Key(format!(
+                "agent key must be ML-DSA-65 or ECDSA P-384, got `{}`",
+                seed.alg_name()
+            )));
+        }
         self.agents.write().unwrap().insert(agent_id.clone(), seed);
         Ok(())
     }
@@ -209,42 +427,60 @@ impl KeyBackend for InMemoryKeyBackend {
         Ok(self.agents.read().unwrap().keys().cloned().collect())
     }
 
-    fn get_server_operational_key(&self) -> McpResult<MlDsa65Seed> {
+    fn get_server_operational_key(&self) -> McpResult<SigningKeySeed> {
         self.server_op
             .read()
             .unwrap()
             .clone()
-            .ok_or_else(|| McpError::Key("server operational ML-DSA-65 key not loaded".into()))
+            .ok_or_else(|| McpError::Key("server operational key not loaded".into()))
     }
 
-    fn set_server_operational_key(&self, seed: MlDsa65Seed) -> McpResult<()> {
+    fn set_server_operational_key(&self, seed: SigningKeySeed) -> McpResult<()> {
+        if !seed.is_operational_alg() {
+            return Err(McpError::Key(format!(
+                "server operational key must be ML-DSA-65 or ECDSA P-384, got `{}`",
+                seed.alg_name()
+            )));
+        }
         *self.server_op.write().unwrap() = Some(seed);
         Ok(())
     }
 
-    fn get_server_checkpoint_key(&self) -> McpResult<SlhDsaSeed> {
+    fn get_server_checkpoint_key(&self) -> McpResult<SigningKeySeed> {
         self.server_cp
             .read()
             .unwrap()
             .clone()
-            .ok_or_else(|| McpError::Key("server checkpoint SLH-DSA key not loaded".into()))
+            .ok_or_else(|| McpError::Key("server checkpoint key not loaded".into()))
     }
 
-    fn set_server_checkpoint_key(&self, seed: SlhDsaSeed) -> McpResult<()> {
+    fn set_server_checkpoint_key(&self, seed: SigningKeySeed) -> McpResult<()> {
+        if !seed.is_root_or_checkpoint_alg() {
+            return Err(McpError::Key(format!(
+                "server checkpoint key must be SLH-DSA or ECDSA P-384, got `{}`",
+                seed.alg_name()
+            )));
+        }
         *self.server_cp.write().unwrap() = Some(seed);
         Ok(())
     }
 
-    fn get_human_root_key(&self, key_id: &KeyId) -> McpResult<SlhDsaSeed> {
+    fn get_human_root_key(&self, key_id: &KeyId) -> McpResult<SigningKeySeed> {
         self.human_roots
             .read()
             .unwrap()
             .get(key_id)
             .cloned()
-            .ok_or_else(|| McpError::Key(format!("no SLH-DSA human root key `{key_id}`")))
+            .ok_or_else(|| McpError::Key(format!("no human root key `{key_id}`")))
     }
 
-    fn set_human_root_key(&self, key_id: &KeyId, seed: SlhDsaSeed) -> McpResult<()> {
+    fn set_human_root_key(&self, key_id: &KeyId, seed: SigningKeySeed) -> McpResult<()> {
+        if !seed.is_root_or_checkpoint_alg() {
+            return Err(McpError::Key(format!(
+                "human root key must be SLH-DSA or ECDSA P-384, got `{}`",
+                seed.alg_name()
+            )));
+        }
         self.human_roots
             .write()
             .unwrap()
@@ -333,55 +569,87 @@ impl FileKeyBackend {
         Ok(())
     }
 
-    fn write_key_file(path: &Path, alg: &str, seed_bytes: &[u8], pubkey: &PqcPublicKey) -> McpResult<()> {
-        let pk_bytes = match pubkey {
-            PqcPublicKey::MlDsa65(b) | PqcPublicKey::SlhDsa(b) => b,
-        };
-        let rec = KeyFileRecord {
-            alg: alg.to_owned(),
-            seed_hex: hex::encode(seed_bytes),
-            pubkey_hex: hex::encode(pk_bytes),
+    fn write_seed_file(path: &Path, seed: &SigningKeySeed) -> McpResult<()> {
+        let pubkey = seed.public_key();
+        let rec = match seed {
+            SigningKeySeed::MlDsa65(s) => KeyFileRecord {
+                alg: ALG_ML_DSA_65.to_owned(),
+                seed_hex: hex::encode(s.as_bytes()),
+                pubkey_hex: hex::encode(pubkey.as_bytes()),
+            },
+            SigningKeySeed::SlhDsa(s) => {
+                let mut raw = s.to_bytes();
+                let seed_hex = hex::encode(raw);
+                raw.zeroize();
+                KeyFileRecord {
+                    alg: ALG_SLH_DSA.to_owned(),
+                    seed_hex,
+                    pubkey_hex: hex::encode(pubkey.as_bytes()),
+                }
+            }
+            SigningKeySeed::EcdsaP384(s) => KeyFileRecord {
+                alg: ALG_ECDSA_P384.to_owned(),
+                seed_hex: hex::encode(s.as_bytes()),
+                pubkey_hex: hex::encode(pubkey.as_bytes()),
+            },
         };
         Self::write_restricted(path, &rec)
     }
 
-    fn read_seed_bytes(path: &Path, expected_alg: &str, expected_len: usize) -> McpResult<Vec<u8>> {
+    fn read_seed_file(path: &Path) -> McpResult<SigningKeySeed> {
         let data = fs::read(path).map_err(|e| {
             McpError::Key(format!("failed to read key file `{}`: {e}", path.display()))
         })?;
         let rec: KeyFileRecord = serde_json::from_slice(&data)?;
-        if rec.alg != expected_alg {
-            return Err(McpError::Key(format!(
-                "expected {expected_alg} key in `{}`, got `{}`",
-                path.display(),
-                rec.alg
-            )));
-        }
         let mut raw = hex::decode(&rec.seed_hex)
             .map_err(|e| McpError::Key(format!("invalid seed_hex: {e}")))?;
-        if raw.len() != expected_len {
-            let got = raw.len();
-            raw.zeroize();
+
+        let parsed = match rec.alg.as_str() {
+            ALG_ML_DSA_65 => {
+                if raw.len() != 32 {
+                    let got = raw.len();
+                    raw.zeroize();
+                    return Err(McpError::Key(format!(
+                        "{ALG_ML_DSA_65} seed must be 32 bytes, got {got}"
+                    )));
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                Ok(SigningKeySeed::MlDsa65(MlDsa65Seed::from_bytes(arr)))
+            }
+            ALG_SLH_DSA => SlhDsaSeed::from_bytes(&raw).map(SigningKeySeed::SlhDsa),
+            ALG_ECDSA_P384 => EcdsaP384Seed::from_bytes(&raw).map(SigningKeySeed::EcdsaP384),
+            other => Err(McpError::Key(format!(
+                "unsupported key algorithm `{other}` in `{}`",
+                path.display()
+            ))),
+        };
+        raw.zeroize();
+        parsed
+    }
+
+    fn read_operational_seed(path: &Path, label: &str) -> McpResult<SigningKeySeed> {
+        let seed = Self::read_seed_file(path)?;
+        if !seed.is_operational_alg() {
             return Err(McpError::Key(format!(
-                "{expected_alg} seed must be {expected_len} bytes, got {got}"
+                "{label} in `{}` must be ML-DSA-65 or ECDSA P-384, got `{}`",
+                path.display(),
+                seed.alg_name()
             )));
         }
-        Ok(raw)
+        Ok(seed)
     }
 
-    fn read_ml_dsa(path: &Path) -> McpResult<MlDsa65Seed> {
-        let mut raw = Self::read_seed_bytes(path, "ml-dsa-65", 32)?;
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&raw);
-        raw.zeroize();
-        Ok(MlDsa65Seed::from_bytes(arr))
-    }
-
-    fn read_slh_dsa(path: &Path) -> McpResult<SlhDsaSeed> {
-        let mut raw = Self::read_seed_bytes(path, "slh-dsa-sha2-128s", 48)?;
-        let res = SlhDsaSeed::from_bytes(&raw);
-        raw.zeroize();
-        res
+    fn read_root_or_checkpoint_seed(path: &Path, label: &str) -> McpResult<SigningKeySeed> {
+        let seed = Self::read_seed_file(path)?;
+        if !seed.is_root_or_checkpoint_alg() {
+            return Err(McpError::Key(format!(
+                "{label} in `{}` must be SLH-DSA or ECDSA P-384, got `{}`",
+                path.display(),
+                seed.alg_name()
+            )));
+        }
+        Ok(seed)
     }
 
     /// Load all agent keys currently stored on disk into an `InMemoryKeyBackend` pool.
@@ -396,17 +664,18 @@ impl FileKeyBackend {
 }
 
 impl KeyBackend for FileKeyBackend {
-    fn get_agent_key(&self, agent_id: &AgentId) -> McpResult<MlDsa65Seed> {
-        Self::read_ml_dsa(&self.agent_path(agent_id)?)
+    fn get_agent_key(&self, agent_id: &AgentId) -> McpResult<SigningKeySeed> {
+        Self::read_operational_seed(&self.agent_path(agent_id)?, "agent key")
     }
 
-    fn set_agent_key(&self, agent_id: &AgentId, seed: MlDsa65Seed) -> McpResult<()> {
-        Self::write_key_file(
-            &self.agent_path(agent_id)?,
-            "ml-dsa-65",
-            seed.as_bytes(),
-            &seed.public_key(),
-        )
+    fn set_agent_key(&self, agent_id: &AgentId, seed: SigningKeySeed) -> McpResult<()> {
+        if !seed.is_operational_alg() {
+            return Err(McpError::Key(format!(
+                "agent key must be ML-DSA-65 or ECDSA P-384, got `{}`",
+                seed.alg_name()
+            )));
+        }
+        Self::write_seed_file(&self.agent_path(agent_id)?, &seed)
     }
 
     fn remove_and_zeroize_agent_key(&self, agent_id: &AgentId) -> McpResult<bool> {
@@ -440,49 +709,49 @@ impl KeyBackend for FileKeyBackend {
         Ok(out)
     }
 
-    fn get_server_operational_key(&self) -> McpResult<MlDsa65Seed> {
-        Self::read_ml_dsa(&self.root_dir.join("server_op.key.json"))
+    fn get_server_operational_key(&self) -> McpResult<SigningKeySeed> {
+        Self::read_operational_seed(&self.root_dir.join("server_op.key.json"), "server_op key")
     }
 
-    fn set_server_operational_key(&self, seed: MlDsa65Seed) -> McpResult<()> {
-        Self::write_key_file(
-            &self.root_dir.join("server_op.key.json"),
-            "ml-dsa-65",
-            seed.as_bytes(),
-            &seed.public_key(),
+    fn set_server_operational_key(&self, seed: SigningKeySeed) -> McpResult<()> {
+        if !seed.is_operational_alg() {
+            return Err(McpError::Key(format!(
+                "server operational key must be ML-DSA-65 or ECDSA P-384, got `{}`",
+                seed.alg_name()
+            )));
+        }
+        Self::write_seed_file(&self.root_dir.join("server_op.key.json"), &seed)
+    }
+
+    fn get_server_checkpoint_key(&self) -> McpResult<SigningKeySeed> {
+        Self::read_root_or_checkpoint_seed(
+            &self.root_dir.join("server_cp.key.json"),
+            "server_cp key",
         )
     }
 
-    fn get_server_checkpoint_key(&self) -> McpResult<SlhDsaSeed> {
-        Self::read_slh_dsa(&self.root_dir.join("server_cp.key.json"))
+    fn set_server_checkpoint_key(&self, seed: SigningKeySeed) -> McpResult<()> {
+        if !seed.is_root_or_checkpoint_alg() {
+            return Err(McpError::Key(format!(
+                "server checkpoint key must be SLH-DSA or ECDSA P-384, got `{}`",
+                seed.alg_name()
+            )));
+        }
+        Self::write_seed_file(&self.root_dir.join("server_cp.key.json"), &seed)
     }
 
-    fn set_server_checkpoint_key(&self, seed: SlhDsaSeed) -> McpResult<()> {
-        let mut raw = seed.to_bytes();
-        let res = Self::write_key_file(
-            &self.root_dir.join("server_cp.key.json"),
-            "slh-dsa-sha2-128s",
-            &raw,
-            &seed.public_key(),
-        );
-        raw.zeroize();
-        res
+    fn get_human_root_key(&self, key_id: &KeyId) -> McpResult<SigningKeySeed> {
+        Self::read_root_or_checkpoint_seed(&self.root_path(key_id)?, "human root key")
     }
 
-    fn get_human_root_key(&self, key_id: &KeyId) -> McpResult<SlhDsaSeed> {
-        Self::read_slh_dsa(&self.root_path(key_id)?)
-    }
-
-    fn set_human_root_key(&self, key_id: &KeyId, seed: SlhDsaSeed) -> McpResult<()> {
-        let mut raw = seed.to_bytes();
-        let res = Self::write_key_file(
-            &self.root_path(key_id)?,
-            "slh-dsa-sha2-128s",
-            &raw,
-            &seed.public_key(),
-        );
-        raw.zeroize();
-        res
+    fn set_human_root_key(&self, key_id: &KeyId, seed: SigningKeySeed) -> McpResult<()> {
+        if !seed.is_root_or_checkpoint_alg() {
+            return Err(McpError::Key(format!(
+                "human root key must be SLH-DSA or ECDSA P-384, got `{}`",
+                seed.alg_name()
+            )));
+        }
+        Self::write_seed_file(&self.root_path(key_id)?, &seed)
     }
 }
 
@@ -490,36 +759,43 @@ impl KeyBackend for FileKeyBackend {
 // Canonical Signing Envelopes (§5.2, §6.2, §7.2)
 // ---------------------------------------------------------------------------
 
-fn sign_cbor_ml_dsa<T: Serialize>(input: &T, key: &MlDsa65Seed) -> McpResult<String> {
+fn sign_cbor_operational<T: Serialize>(input: &T, key: &SigningKeySeed) -> McpResult<String> {
+    if !key.is_operational_alg() {
+        return Err(McpError::Key(format!(
+            "operational signing key must be ML-DSA-65 or ECDSA P-384, got `{}`",
+            key.alg_name()
+        )));
+    }
     let msg = to_canonical_cbor(input)?;
     Ok(hex::encode(key.sign_raw(&msg)))
 }
 
-fn verify_ml_dsa_raw(
+fn verify_operational_raw(
     msg: &[u8],
     sig: &[u8],
-    pubkey: &PqcPublicKey,
-    key_label: &str,
+    pubkey: &PublicKey,
+    role: KeyRole,
     err_label: &str,
+    engine: Option<&GovernorEngine>,
 ) -> McpResult<()> {
-    let PqcPublicKey::MlDsa65(pk) = pubkey else {
-        return Err(McpError::Auth(format!("{key_label} must be ML-DSA-65")));
+    let res = match engine {
+        Some(eng) => eng.verify_raw(pubkey, role, msg, sig),
+        None => verify_with_std_scheme(pubkey, role, msg, sig),
     };
-    RealPqcVerifier
-        .verify_ml_dsa_65(pk, msg, sig)
-        .map_err(|e| McpError::Auth(format!("{err_label}: {e}")))
+    res.map_err(|e| McpError::Auth(format!("{err_label}: {e}")))
 }
 
-fn verify_cbor_ml_dsa<T: Serialize>(
+fn verify_cbor_operational<T: Serialize>(
     input: &T,
     signature_hex: &str,
-    pubkey: &PqcPublicKey,
+    pubkey: &PublicKey,
     err_label: &str,
+    engine: Option<&GovernorEngine>,
 ) -> McpResult<()> {
     let sig = hex::decode(signature_hex)
         .map_err(|e| McpError::Auth(format!("invalid signature hex ({err_label}): {e}")))?;
     let msg = to_canonical_cbor(input)?;
-    verify_ml_dsa_raw(&msg, &sig, pubkey, "server_pubkey", err_label)
+    verify_operational_raw(&msg, &sig, pubkey, KeyRole::ServerOperational, err_label, engine)
 }
 
 #[derive(Serialize)]
@@ -538,20 +814,40 @@ pub fn session_auth_signing_bytes(agent_id: &AgentId, challenge: Hash) -> McpRes
     })?)
 }
 
-/// Verify an ML-DSA-65 session-auth signature against `pubkey`.
+/// Verify an agent session-auth signature against `pubkey` using the standard schemes from `governor-std`.
 pub fn verify_session_auth(
     agent_id: &AgentId,
     challenge: Hash,
     signature: &[u8],
-    pubkey: &PqcPublicKey,
+    pubkey: &PublicKey,
 ) -> McpResult<()> {
     let msg = session_auth_signing_bytes(agent_id, challenge)?;
-    verify_ml_dsa_raw(
+    verify_operational_raw(
         &msg,
         signature,
         pubkey,
-        "agent pubkey",
+        KeyRole::Agent,
         "session auth verification failed",
+        None,
+    )
+}
+
+/// Verify an agent session-auth signature using the [`SignatureScheme`]s registered on `engine`.
+pub fn verify_session_auth_with_engine(
+    engine: &GovernorEngine,
+    agent_id: &AgentId,
+    challenge: Hash,
+    signature: &[u8],
+    pubkey: &PublicKey,
+) -> McpResult<()> {
+    let msg = session_auth_signing_bytes(agent_id, challenge)?;
+    verify_operational_raw(
+        &msg,
+        signature,
+        pubkey,
+        KeyRole::Agent,
+        "session auth verification failed",
+        Some(engine),
     )
 }
 
@@ -573,7 +869,11 @@ struct AgentCheckpointInput {
 }
 
 impl AgentCheckpointHeader {
-    fn signing_input(checkpoint_id: u64, checkpoint_hash: Hash, timestamp: i64) -> AgentCheckpointInput {
+    fn signing_input(
+        checkpoint_id: u64,
+        checkpoint_hash: Hash,
+        timestamp: i64,
+    ) -> AgentCheckpointInput {
         AgentCheckpointInput {
             domain: AGENT_CHECKPOINT_DOMAIN,
             checkpoint_id,
@@ -586,9 +886,9 @@ impl AgentCheckpointHeader {
         checkpoint_id: u64,
         checkpoint_hash: Hash,
         timestamp: i64,
-        server_op_key: &MlDsa65Seed,
+        server_op_key: &SigningKeySeed,
     ) -> McpResult<Self> {
-        let signature_hex = sign_cbor_ml_dsa(
+        let signature_hex = sign_cbor_operational(
             &Self::signing_input(checkpoint_id, checkpoint_hash, timestamp),
             server_op_key,
         )?;
@@ -604,18 +904,31 @@ impl AgentCheckpointHeader {
         decode_hash32(&self.checkpoint_hash_hex)
     }
 
-    /// Verify locally against the Genesis-pinned `server_pubkey` (ML-DSA-65).
-    pub fn verify(&self, server_pubkey: &PqcPublicKey) -> McpResult<()> {
+    /// Verify locally against the Genesis-pinned `server_pubkey` using standard schemes from `governor-std`.
+    pub fn verify(&self, server_pubkey: &PublicKey) -> McpResult<()> {
         let hash = self.checkpoint_hash()?;
-        verify_cbor_ml_dsa(
+        verify_cbor_operational(
             &Self::signing_input(self.checkpoint_id, hash, self.timestamp),
             &self.signature_hex,
             server_pubkey,
             "agent checkpoint signature invalid",
+            None,
         )
     }
 
-    /// Encode into a compact ASCII HTTP header value (`base64(CBOR(id, hash, ts, sig))`, ~4.5 KB).
+    /// Verify locally against `server_pubkey` using the [`SignatureScheme`]s registered on `engine`.
+    pub fn verify_with(&self, server_pubkey: &PublicKey, engine: &GovernorEngine) -> McpResult<()> {
+        let hash = self.checkpoint_hash()?;
+        verify_cbor_operational(
+            &Self::signing_input(self.checkpoint_id, hash, self.timestamp),
+            &self.signature_hex,
+            server_pubkey,
+            "agent checkpoint signature invalid",
+            Some(engine),
+        )
+    }
+
+    /// Encode into a compact ASCII HTTP header value (`base64(CBOR(id, hash, ts, sig))`).
     pub fn encode_header_value(&self) -> McpResult<String> {
         let hash = self.checkpoint_hash()?;
         let sig = hex::decode(&self.signature_hex)
@@ -635,9 +948,8 @@ impl AgentCheckpointHeader {
             .decode(encoded.trim())
             .map_err(|e| McpError::Protocol(format!("invalid checkpoint header base64: {e}")))?;
         let (checkpoint_id, hash, timestamp, sig): (u64, HashBytes, i64, serde_bytes::ByteBuf) =
-            from_cbor(&raw).map_err(|e| {
-                McpError::Protocol(format!("invalid checkpoint header CBOR: {e}"))
-            })?;
+            from_cbor(&raw)
+                .map_err(|e| McpError::Protocol(format!("invalid checkpoint header CBOR: {e}")))?;
         Ok(Self {
             checkpoint_id,
             checkpoint_hash_hex: hex::encode(hash.0),
@@ -684,9 +996,10 @@ impl DispatchProof {
     pub fn sign(
         cmd: &governor_core::ActionCommand,
         state_root_hash: Hash,
-        server_op_key: &MlDsa65Seed,
+        server_op_key: &SigningKeySeed,
     ) -> McpResult<Self> {
-        let signature_hex = sign_cbor_ml_dsa(&Self::signing_input(cmd, state_root_hash), server_op_key)?;
+        let signature_hex =
+            sign_cbor_operational(&Self::signing_input(cmd, state_root_hash), server_op_key)?;
         Ok(Self {
             state_root_hash_hex: hex::encode(state_root_hash),
             signature_hex,
@@ -696,14 +1009,31 @@ impl DispatchProof {
     pub fn verify(
         &self,
         cmd: &governor_core::ActionCommand,
-        server_pubkey: &PqcPublicKey,
+        server_pubkey: &PublicKey,
     ) -> McpResult<()> {
         let state_root_hash = decode_hash32(&self.state_root_hash_hex)?;
-        verify_cbor_ml_dsa(
+        verify_cbor_operational(
             &Self::signing_input(cmd, state_root_hash),
             &self.signature_hex,
             server_pubkey,
             "dispatch proof verification failed",
+            None,
+        )
+    }
+
+    pub fn verify_with(
+        &self,
+        cmd: &governor_core::ActionCommand,
+        server_pubkey: &PublicKey,
+        engine: &GovernorEngine,
+    ) -> McpResult<()> {
+        let state_root_hash = decode_hash32(&self.state_root_hash_hex)?;
+        verify_cbor_operational(
+            &Self::signing_input(cmd, state_root_hash),
+            &self.signature_hex,
+            server_pubkey,
+            "dispatch proof verification failed",
+            Some(engine),
         )
     }
 }
@@ -722,7 +1052,7 @@ pub struct RevocationReceipt {
 struct RevocationReceiptInput<'a> {
     domain: &'static str,
     agent_id: &'a AgentId,
-    pubkey: &'a PqcPublicKey,
+    pubkey: &'a PublicKey,
     revoked_seq: u64,
     timestamp: i64,
 }
@@ -730,12 +1060,12 @@ struct RevocationReceiptInput<'a> {
 impl RevocationReceipt {
     pub fn sign(
         agent_id: AgentId,
-        pubkey: &PqcPublicKey,
+        pubkey: &PublicKey,
         revoked_seq: u64,
         timestamp: i64,
-        server_op_key: &MlDsa65Seed,
+        server_op_key: &SigningKeySeed,
     ) -> McpResult<Self> {
-        let signature_hex = sign_cbor_ml_dsa(
+        let signature_hex = sign_cbor_operational(
             &RevocationReceiptInput {
                 domain: REVOCATION_RECEIPT_DOMAIN,
                 agent_id: &agent_id,
@@ -745,12 +1075,9 @@ impl RevocationReceipt {
             },
             server_op_key,
         )?;
-        let pk_bytes = match pubkey {
-            PqcPublicKey::MlDsa65(b) | PqcPublicKey::SlhDsa(b) => b,
-        };
         Ok(Self {
             agent_id,
-            pubkey_hex: hex::encode(pk_bytes),
+            pubkey_hex: hex::encode(pubkey.as_bytes()),
             revoked_seq,
             timestamp,
             signature_hex,

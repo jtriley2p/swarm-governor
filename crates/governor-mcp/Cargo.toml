@@ -20,6 +20,7 @@ governor-core = { path = "../governor-core" }
 governor-std = { path = "../governor-std" }
 hex.workspace = true
 ml-dsa = { workspace = true, default-features = false, features = ["alloc"] }
+p384 = { workspace = true, default-features = false, features = ["ecdsa", "alloc"] }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

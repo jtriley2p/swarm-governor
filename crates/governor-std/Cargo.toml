@@ -3,14 +3,20 @@ name = "governor-std"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Standard library of deterministic governance plugins (voting rules, action modules, weight resolvers, and proposal guards) for governor-core."
+description = "Standard library of deterministic governance plugins (signature schemes, voting rules, action modules, weight resolvers, and proposal guards) for governor-core."
+
+[features]
+default = ["pqc", "ecdsa-p384"]
+pqc = ["dep:ml-dsa", "dep:slh-dsa"]
+ecdsa-p384 = ["dep:p384"]
 
 [dependencies]
 governor-core = { path = "../governor-core" }
+ml-dsa = { workspace = true, default-features = false, features = ["alloc"], optional = true }
+p384 = { workspace = true, default-features = false, features = ["ecdsa", "alloc"], optional = true }
 serde.workspace = true
+slh-dsa = { workspace = true, optional = true }
 
 [dev-dependencies]
 governor-core = { path = "../governor-core", features = ["test-utils"] }
-ml-dsa = { workspace = true, default-features = false, features = ["alloc"] }
 proptest.workspace = true
-slh-dsa.workspace = true

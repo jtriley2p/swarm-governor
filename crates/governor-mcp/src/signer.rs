@@ -18,14 +18,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use governor_core::{AgentId, PqcPublicKey};
+use governor_core::{AgentId, PublicKey};
 use tokio::io::BufReader;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::client::SigningClient;
 use crate::error::{McpError, McpResult};
-use crate::keys::{InMemoryKeyBackend, KeyBackend, MlDsa65Seed};
+use crate::keys::{InMemoryKeyBackend, KeyBackend, SigningKeySeed};
 use crate::mcp::{ERR_AUTH_REQUIRED, JsonRpcRequest, JsonRpcResponse, extract_bearer_header};
 use crate::proxy::run_stdio_bridge;
 
@@ -42,7 +42,7 @@ struct ManagedAgent {
 /// Host-side multiplexed signer managing dedicated per-agent upstream MCP sessions and RAM keypool.
 pub struct MultiplexedSigner {
     server_url: String,
-    pinned_server_pubkey: PqcPublicKey,
+    pinned_server_pubkey: PublicKey,
     keypool: Arc<InMemoryKeyBackend>,
     agents: RwLock<BTreeMap<AgentId, ManagedAgent>>,
     token_to_agent: RwLock<BTreeMap<String, AgentId>>,
@@ -51,7 +51,7 @@ pub struct MultiplexedSigner {
 impl MultiplexedSigner {
     pub fn new(
         server_url: impl Into<String>,
-        pinned_server_pubkey: PqcPublicKey,
+        pinned_server_pubkey: PublicKey,
         keypool: Arc<InMemoryKeyBackend>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -72,7 +72,7 @@ impl MultiplexedSigner {
     pub fn register_agent(
         self: &Arc<Self>,
         agent_id: AgentId,
-        seed: MlDsa65Seed,
+        seed: impl Into<SigningKeySeed>,
         bearer_token: Option<String>,
         socket_path: Option<PathBuf>,
     ) -> McpResult<()> {
@@ -81,7 +81,7 @@ impl MultiplexedSigner {
             self.cleanup_managed(prev);
         }
 
-        self.keypool.set_agent_key(&agent_id, seed)?;
+        self.keypool.set_agent_key(&agent_id, seed.into())?;
         let weak_self = Arc::downgrade(self);
         let client = Arc::new(
             SigningClient::new(
@@ -214,13 +214,13 @@ impl MultiplexedSigner {
         }
     }
 
-    /// Handle `RotateAgentKey`: swap the agent's ML-DSA-65 seed in RAM and force upstream re-handshake.
+    /// Handle `RotateAgentKey`: swap the agent's signing key seed in RAM and force upstream re-handshake.
     pub async fn rotate_agent_key(
         &self,
         agent_id: &AgentId,
-        new_seed: MlDsa65Seed,
+        new_seed: impl Into<SigningKeySeed>,
     ) -> McpResult<()> {
-        self.keypool.set_agent_key(agent_id, new_seed)?;
+        self.keypool.set_agent_key(agent_id, new_seed.into())?;
         if let Some(client) = self.client_for(agent_id) {
             client.invalidate_session().await;
             client.connect_and_authenticate().await?;

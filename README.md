@@ -1,8 +1,8 @@
 # Swarm Governor MCP Server
 
-`governor` (`crates/governor-mcp`) is a post-quantum (ML-DSA-65 / SLH-DSA) MCP governance server, local signing proxy/daemon, persistent SQLite ledger, and offline auditor.
+`governor` (`crates/governor-mcp`) is an authenticated MCP governance server, local signing proxy/daemon, persistent SQLite ledger, and offline auditor supporting post-quantum signatures (`ML-DSA-65` / `SLH-DSA`) and lightweight `ECDSA P-384` (`secp384r1` + SHA-384).
 
-**Security model:** Agents never see private keys, nonces, or raw ledger sequences. Every agent connects through a host-side signer (`governor proxy` or `governor signer`) that binds the agent's identity at the transport boundary, authenticates via ML-DSA-65 challenge-response, signs mutations (`gov_propose`, `gov_vote`, `gov_escalate`), and verifies server checkpoints locally.
+**Security model:** Agents never see private keys, nonces, or raw ledger sequences. Every agent connects through a host-side signer (`governor proxy` or `governor signer`) that binds the agent's identity at the transport boundary, authenticates via cryptographic challenge-response, signs mutations (`gov_propose`, `gov_vote`, `gov_escalate`), and verifies server checkpoints locally.
 
 ## Quickstart
 
@@ -91,7 +91,7 @@ Tool visibility is dynamically filtered per agent by live `OrgGraph` role and st
 
 See the starter template at [`crates/governor-mcp/templates/constitution.yaml`](crates/governor-mcp/templates/constitution.yaml). Key authoring rules:
 - **No bare floats:** IEEE-754 float literals are rejected; quote decimals and ratios (e.g., `"2/3"`, `"10.0"`).
-- **Key minting:** Omit pubkeys (or set them to `"auto"`) to auto-generate keys during `init`, or supply hex pubkeys from `governor keygen`.
+- **Key minting & signature suites:** Omit pubkeys (or set them to `"auto"`) to auto-generate keys during `init`, or supply hex pubkeys from `governor keygen`. Set `signature_suite: ecdsa-p384` (default: `pqc`) at the top level of `constitution.yaml` to mint lightweight NIST P-384 ECDSA keys across all roles, or override individual keys with `<alg>:auto` / `<alg>:<hex>` (e.g., `ecdsa-p384:auto`, `ml-dsa-65:<hex>`, `slh-dsa:<hex>`).
 - **Built-in `governor-std` plugins** ([`crates/governor-std/src/lib.rs`](crates/governor-std/src/lib.rs)):
   - **Voting rules:** `std.relative_majority`, `std.absolute_threshold`, `std.consensus`, `std.sociocracy`
   - **Action modules:** `std.sanction`, `std.register_agent`, `std.escalate`, `std.typed_kv`, `std.external_handler`
@@ -125,9 +125,10 @@ Set `--admin-token <token>` or `GOVERNOR_ADMIN_TOKEN` (required if binding non-l
 # Re-verify full hash chain, PQC signatures, and state root from Genesis #0
 governor verify --data-dir .governor
 
-# Pre-generate keys (ml-dsa-65 for agents, slh-dsa for human roots)
-governor keygen --id worker_3 --alg ml-dsa-65 --keys-dir .governor/keys
-governor keygen --id root_1   --alg slh-dsa   --keys-dir .governor/keys
+# Pre-generate keys (`ml-dsa-65` or `ecdsa-p384` for agents, `slh-dsa` or `ecdsa-p384 --role root` for human roots)
+governor keygen --id worker_3 --alg ml-dsa-65  --keys-dir .governor/keys
+governor keygen --id worker_4 --alg ecdsa-p384 --keys-dir .governor/keys
+governor keygen --id root_1   --alg slh-dsa    --keys-dir .governor/keys
 ```
 
 ## CLI Summary
@@ -140,5 +141,5 @@ governor keygen --id root_1   --alg slh-dsa   --keys-dir .governor/keys
 | `governor serve [--checkpoint-every 50] [--checkpoint-interval-secs 60]` | Run agent MCP server (`:8787`), admin API (`:8788`), scheduler, and dispatcher. |
 | `governor proxy --agent <id> --keys-dir <dir> --server-pubkey-file <path>` | Single-agent `stdio` MCP signing proxy. |
 | `governor signer --manifest <path> --keys-dir <dir>` | Multi-agent Unix socket + localhost bearer-token HTTP signer (`:8789`). |
-| `governor keygen --id <id> [--alg ml-dsa-65\|slh-dsa]` | Generate a PQC keypair into `--keys-dir`. |
+| `governor keygen --id <id> [--alg ml-dsa-65\|slh-dsa\|ecdsa-p384] [--role agent\|root]` | Generate a keypair into `--keys-dir`. |
 | `governor verify [--ledger <path> \| --data-dir .governor]` | Offline full hash-chain, PQC signature, and state-root audit. |

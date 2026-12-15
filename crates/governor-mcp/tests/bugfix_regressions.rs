@@ -10,18 +10,19 @@ use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
-use governor_core::payloads::ExpelPayload;
+use governor_core::payloads::{ExpelPayload, RotateAgentKeyPayload};
 use governor_core::{
-    AgentId, CanonicalBytes, DigestAlg, EventAuthor, EventKind, EvidenceRef, KeyId, PqcPublicKey,
-    PqcSignature, ProposalId, SignedCommand, TypedParams, TypedValue, blake3_hash,
+    AgentId, CanonicalBytes, DigestAlg, EventAuthor, EventKind, EvidenceRef, KeyId, ProposalId,
+    PublicKey, Signature, SignedCommand, TypedParams, TypedValue, blake3_hash,
     to_canonical_cbor,
 };
 use governor_mcp::mcp::{HEADER_CHECKPOINT, HEADER_CHECKPOINT_ID};
 use governor_mcp::{
-    AgentCheckpointHeader, DispatcherConfig, EventStore, EvidenceSource, FileKeyBackend,
-    GovernorRuntime, HandlerRegistry, InMemoryKeyBackend, KeyBackend, MultiplexedSigner,
-    SchedulerConfig, SigningClient, build_admin_router, build_agent_router, default_engine,
-    init_workspace, parse_constitution_yaml, unix_now_secs,
+    AgentCheckpointHeader, ALG_ECDSA_P384, DispatchProof, DispatcherConfig, EcdsaP384Seed,
+    EventStore, EvidenceSource, FileKeyBackend, GovernorRuntime, HandlerRegistry,
+    InMemoryKeyBackend, KeyBackend, MultiplexedSigner, SchedulerConfig, SigningClient,
+    build_admin_router, build_agent_router, default_engine, init_workspace,
+    parse_constitution_yaml, parse_server_pubkey, unix_now_secs,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -109,7 +110,7 @@ async fn boot_test_env(
     TempDir,
     Arc<GovernorRuntime>,
     FileKeyBackend,
-    PqcPublicKey,
+    PublicKey,
     String,
     String,
 ) {
@@ -193,7 +194,7 @@ async fn submit_root_cmd<T: serde::Serialize>(
         recent_checkpoint: snap.latest_checkpoint_hash().unwrap(),
         kind,
         payload: CanonicalBytes(to_canonical_cbor(payload).unwrap()),
-        author_sig: PqcSignature::SlhDsa(Vec::new()),
+        author_sig: Signature::empty("slh-dsa-sha2-128s"),
     };
     root_seed.sign_command(&mut cmd).unwrap();
     runtime.submit_signed_command(cmd, now).await.unwrap();
@@ -818,4 +819,152 @@ async fn o2_reduced_http_round_trips_and_checkpoint_header_piggyback() {
     decoded.verify(&server_pk).unwrap();
     decoded.checkpoint_id += 1;
     assert!(decoded.verify(&server_pk).is_err());
+}
+
+#[tokio::test]
+async fn ecdsa_p384_signature_suite_end_to_end_mcp_and_audit() {
+    let dir = TempDir::new().unwrap();
+    let const_path = dir.path().join("constitution.yaml");
+    let yaml = regression_constitution_yaml().replacen(
+        "constitution_version: 2",
+        "constitution_version: 2\nsignature_suite: ecdsa-p384",
+        1,
+    );
+    std::fs::write(&const_path, yaml).unwrap();
+
+    let engine = default_engine();
+    let data_dir = dir.path().join("data");
+    let now = unix_now_secs();
+    let summary = init_workspace(
+        &const_path,
+        &data_dir,
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:0",
+        now,
+        &engine,
+    )
+    .unwrap();
+    assert_eq!(summary.server_pubkey_alg, ALG_ECDSA_P384);
+
+    // Pinned `server_pubkey.hex` parses cleanly as a 49-byte SEC1 compressed ECDSA P-384 key.
+    let raw_pk_file = std::fs::read_to_string(&summary.server_pubkey_path).unwrap();
+    assert!(raw_pk_file.starts_with("ecdsa-p384:"));
+    let server_pk = parse_server_pubkey(&raw_pk_file).unwrap();
+    assert_eq!(server_pk.alg(), ALG_ECDSA_P384);
+    assert_eq!(server_pk.as_bytes().len(), 49);
+
+    let keys = FileKeyBackend::new(&summary.keys_dir).unwrap();
+    let store = Arc::new(EventStore::open(&summary.ledger_path).unwrap());
+    let server_op = keys.get_server_operational_key().unwrap();
+    let server_cp = keys.get_server_checkpoint_key().unwrap();
+    assert_eq!(server_op.alg_name(), ALG_ECDSA_P384);
+    assert_eq!(server_cp.alg_name(), ALG_ECDSA_P384);
+
+    let runtime = GovernorRuntime::open(
+        Arc::clone(&engine),
+        Arc::clone(&store),
+        server_op.clone(),
+        server_cp,
+        Arc::new(HandlerRegistry::with_builtins(None, None)),
+        DispatcherConfig {
+            max_attempts: 2,
+            initial_backoff: Duration::from_millis(1),
+        },
+        SchedulerConfig {
+            checkpoint_every_n_events: 0,
+            checkpoint_interval_secs: 0,
+            tick_interval: Duration::from_secs(60),
+        },
+        EvidenceSource::None,
+    )
+    .unwrap();
+
+    let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_addr = agent_listener.local_addr().unwrap();
+    let agent_router = build_agent_router(Arc::clone(&runtime));
+    tokio::spawn(async move {
+        let _ = axum::serve(agent_listener, agent_router).await;
+    });
+
+    let server_url = format!("http://{agent_addr}");
+    let w1 = SigningClient::new(
+        AgentId::new("worker_1"),
+        server_url.clone(),
+        server_pk.clone(),
+        Arc::new(keys.clone()),
+    )
+    .unwrap();
+    w1.connect_and_authenticate().await.unwrap();
+
+    // Compact P-384 checkpoint header is tiny (< 300 chars base64 vs ~4.5 KB for ML-DSA-65).
+    let hdr = runtime.agent_checkpoint_header();
+    let encoded_hdr = hdr.encode_header_value().unwrap();
+    assert!(
+        encoded_hdr.len() < 300,
+        "expected compact ECDSA P-384 checkpoint header, got {} bytes",
+        encoded_hdr.len()
+    );
+    AgentCheckpointHeader::decode_header_value(&encoded_hdr)
+        .unwrap()
+        .verify(&server_pk)
+        .unwrap();
+
+    // Propose an immediate action signed with worker_1's ECDSA P-384 key.
+    let prop = w1
+        .call_tool(
+            "gov_propose",
+            json!({ "action_type": "immediate_hook", "params": { "tag": "p384-live" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prop["accepted"].as_bool(), Some(true));
+
+    // Verify P-384 DispatchProof signing & verification.
+    let st_snap = runtime.state_snapshot();
+    let pending_cmd = st_snap
+        .pending_effects
+        .values()
+        .next()
+        .map(|pe| pe.command.clone());
+    if let Some(cmd) = pending_cmd {
+        let proof = DispatchProof::sign(&cmd, st_snap.state_root_hash().unwrap(), &server_op).unwrap();
+        proof.verify(&cmd, &server_pk).unwrap();
+    }
+
+    // Rotate worker_1's key to a fresh ECDSA P-384 key via HumanRoot P-384 command and verify seamless re-handshake.
+    let new_w1_seed = EcdsaP384Seed::generate().unwrap();
+    let root_seed = keys.get_human_root_key(&KeyId::new("root_1")).unwrap();
+    let mut rot_cmd = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root_1")),
+        author_nonce: 1,
+        recent_checkpoint: runtime.state_snapshot().latest_checkpoint_hash().unwrap(),
+        kind: EventKind::RotateAgentKey,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&RotateAgentKeyPayload {
+                agent_id: AgentId::new("worker_1"),
+                new_pubkey: new_w1_seed.public_key(),
+            })
+            .unwrap(),
+        ),
+        author_sig: root_seed.empty_signature(),
+    };
+    root_seed.sign_command(&mut rot_cmd).unwrap();
+    runtime
+        .submit_signed_command(rot_cmd, unix_now_secs() + 1)
+        .await
+        .unwrap();
+    keys.set_agent_key(&AgentId::new("worker_1"), new_w1_seed.into())
+        .unwrap();
+
+    // SigningClient automatically re-handshakes with the rotated P-384 key.
+    let status = w1.call_tool("gov_status", json!({})).await.unwrap();
+    assert_eq!(
+        status["governor_health"]["checkpoint_verified"].as_bool(),
+        Some(true)
+    );
+
+    // Emit a P-384 checkpoint and run full offline ledger verification.
+    runtime.emit_checkpoint(unix_now_secs() + 2).await.unwrap();
+    let report = store.verify_ledger(&engine).unwrap();
+    assert!(report.event_count >= 4);
 }

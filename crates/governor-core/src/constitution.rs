@@ -11,7 +11,7 @@ use crate::math::{Ratio, Weight};
 use crate::plugin::PluginManifest;
 use crate::types::{
     ActionType, AgentId, BallotVisibility, CanonicalBytes, EvidenceRef, GroupId, KeyId, ParamType,
-    ParamsSchema, PqcPublicKey, TypedParams, TypedValue,
+    ParamsSchema, PublicKey, TypedParams, TypedValue,
 };
 use crate::voting::Policy;
 
@@ -149,12 +149,12 @@ pub struct Constitution {
     pub constitution_version: u32,
     /// Fail-closed manifest mapping each required plugin ID to its exact expected version.
     pub plugin_manifest: PluginManifest,
-    /// `1-of-N` SLH-DSA trust roots for human operators.
-    pub human_root_pubkeys: BTreeMap<KeyId, PqcPublicKey>,
-    /// ML-DSA-65 verifying key for `Server` operational events, `DispatchProof`, and agent checkpoints.
-    pub server_pubkey: PqcPublicKey,
-    /// SLH-DSA verifying key for long-lived ledger `EventKind::Checkpoint` events.
-    pub server_checkpoint_pubkey: PqcPublicKey,
+    /// `1-of-N` trust roots for human operators (algorithm validated by registered [`crate::SignatureScheme`]s).
+    pub human_root_pubkeys: BTreeMap<KeyId, PublicKey>,
+    /// Operational verifying key for `Server` events, `DispatchProof`, and agent checkpoints.
+    pub server_pubkey: PublicKey,
+    /// Checkpoint verifying key for long-lived ledger `EventKind::Checkpoint` events.
+    pub server_checkpoint_pubkey: PublicKey,
     pub swarm_graph_genesis: OrgGraph,
     pub defaults: ConstitutionDefaults,
     pub invariants: ConstitutionInvariants,
@@ -257,17 +257,17 @@ impl Constitution {
             ));
         }
 
-        // Validate trust root keys and algorithm bindings.
+        // Validate trust root keys structurally (scheme/role/byte validation runs in GovernorEngine::validate_constitution).
         if self.human_root_pubkeys.is_empty() {
             return Err(GovernorError::InvalidConstitution(
-                "human_root_pubkeys must contain at least one SLH-DSA key".into(),
+                "human_root_pubkeys must contain at least one root key".into(),
             ));
         }
         let mut seen_root_pks = BTreeSet::new();
         for (kid, pk) in &self.human_root_pubkeys {
-            if !matches!(pk, PqcPublicKey::SlhDsa(_)) {
+            if pk.alg.trim().is_empty() || pk.bytes.is_empty() {
                 return Err(GovernorError::InvalidConstitution(format!(
-                    "human root key `{kid}` must be SLH-DSA"
+                    "human root key `{kid}` must have non-empty alg and bytes"
                 )));
             }
             if !seen_root_pks.insert(pk) {
@@ -276,14 +276,16 @@ impl Constitution {
                 )));
             }
         }
-        if !matches!(self.server_pubkey, PqcPublicKey::MlDsa65(_)) {
+        if self.server_pubkey.alg.trim().is_empty() || self.server_pubkey.bytes.is_empty() {
             return Err(GovernorError::InvalidConstitution(
-                "server_pubkey must be ML-DSA-65".into(),
+                "server_pubkey must have non-empty alg and bytes".into(),
             ));
         }
-        if !matches!(self.server_checkpoint_pubkey, PqcPublicKey::SlhDsa(_)) {
+        if self.server_checkpoint_pubkey.alg.trim().is_empty()
+            || self.server_checkpoint_pubkey.bytes.is_empty()
+        {
             return Err(GovernorError::InvalidConstitution(
-                "server_checkpoint_pubkey must be SLH-DSA".into(),
+                "server_checkpoint_pubkey must have non-empty alg and bytes".into(),
             ));
         }
 

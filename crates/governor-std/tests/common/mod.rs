@@ -1,15 +1,14 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
-use governor_core::crypto::MockPqcVerifier;
+use governor_core::crypto::MockSignatureScheme;
 use governor_core::payloads::GenesisPayload;
 use governor_core::*;
 use governor_std::{
     ActiveProposalCapConfig, CooldownAndRevisionsConfig, DEFAULT_COOLDOWN_SECS,
     DEFAULT_MAX_ACTIVE_PROPOSALS, DEFAULT_MAX_REVISIONS, DEFAULT_REVISION_WINDOW_SECS,
-    standard_engine,
+    register_std_plugins,
 };
 
 pub struct TestHarness {
@@ -17,10 +16,10 @@ pub struct TestHarness {
     pub state: State,
     pub events: Vec<Event>,
     pub root_key_id: KeyId,
-    pub root_pk: PqcPublicKey,
-    pub server_pk: PqcPublicKey,
-    pub server_cp_pk: PqcPublicKey,
-    pub agent_pks: BTreeMap<AgentId, PqcPublicKey>,
+    pub root_pk: PublicKey,
+    pub server_pk: PublicKey,
+    pub server_cp_pk: PublicKey,
+    pub agent_pks: BTreeMap<AgentId, PublicKey>,
     pub now: i64,
     entropy_counter: u64,
 }
@@ -29,12 +28,15 @@ impl TestHarness {
     pub fn new(
         constitution: Constitution,
         root_key_id: KeyId,
-        root_pk: PqcPublicKey,
-        server_pk: PqcPublicKey,
-        server_cp_pk: PqcPublicKey,
+        root_pk: PublicKey,
+        server_pk: PublicKey,
+        server_cp_pk: PublicKey,
         start_now: i64,
     ) -> Self {
-        let engine = standard_engine(Arc::new(MockPqcVerifier));
+        let engine = MockSignatureScheme::register_all(register_std_plugins(
+            GovernorEngine::builder(),
+        ))
+        .build();
         Self::with_engine(
             engine,
             constitution,
@@ -50,12 +52,12 @@ impl TestHarness {
         engine: GovernorEngine,
         mut constitution: Constitution,
         root_key_id: KeyId,
-        root_pk: PqcPublicKey,
-        server_pk: PqcPublicKey,
-        server_cp_pk: PqcPublicKey,
+        root_pk: PublicKey,
+        server_pk: PublicKey,
+        server_cp_pk: PublicKey,
         start_now: i64,
     ) -> Self {
-        let agent_pks: BTreeMap<AgentId, PqcPublicKey> = constitution
+        let agent_pks: BTreeMap<AgentId, PublicKey> = constitution
             .swarm_graph_genesis
             .agents
             .iter()
@@ -77,9 +79,9 @@ impl TestHarness {
             recent_checkpoint: ZERO_HASH,
             kind: EventKind::Genesis,
             payload,
-            author_sig: PqcSignature::SlhDsa(vec![]),
+            author_sig: Signature::empty(root_pk.alg()),
         };
-        MockPqcVerifier::sign_command(&mut cmd, &root_pk).unwrap();
+        MockSignatureScheme::sign_command(&mut cmd, &root_pk).unwrap();
 
         let state = State::uninitialized();
         let ev = engine.ingest(&state, cmd, start_now, [0u8; 32]).unwrap();
@@ -107,9 +109,9 @@ impl TestHarness {
         start_now: i64,
     ) -> Self {
         let root_id = KeyId::new("root-1");
-        let root_pk = MockPqcVerifier::slh_dsa_pubkey("root-1");
-        let server_pk = MockPqcVerifier::ml_dsa_pubkey("server");
-        let server_cp_pk = MockPqcVerifier::slh_dsa_pubkey("server-cp");
+        let root_pk = MockSignatureScheme::slh_dsa_pubkey("root-1");
+        let server_pk = MockSignatureScheme::ml_dsa_pubkey("server");
+        let server_cp_pk = MockSignatureScheme::slh_dsa_pubkey("server-cp");
         let constitution = Constitution {
             constitution_version: CONSTITUTION_VERSION,
             plugin_manifest: PluginManifest::new(),
@@ -156,7 +158,7 @@ impl TestHarness {
                 .agent_pks
                 .get(id)
                 .cloned()
-                .unwrap_or_else(|| MockPqcVerifier::ml_dsa_pubkey("unknown")),
+                .unwrap_or_else(|| MockSignatureScheme::ml_dsa_pubkey("unknown")),
         };
         let mut cmd = SignedCommand {
             author: author.clone(),
@@ -164,9 +166,9 @@ impl TestHarness {
             recent_checkpoint: self.state.latest_checkpoint_hash().unwrap_or(ZERO_HASH),
             kind,
             payload: CanonicalBytes(to_canonical_cbor(body)?),
-            author_sig: PqcSignature::MlDsa65(vec![]),
+            author_sig: Signature::empty(pk.alg()),
         };
-        MockPqcVerifier::sign_command(&mut cmd, &pk)?;
+        MockSignatureScheme::sign_command(&mut cmd, &pk)?;
         let entropy = self.next_entropy();
         let ev = self.engine.ingest(&self.state, cmd, self.now, entropy)?;
         let (next, effects) = self.engine.apply_event(&self.state, &ev)?;
@@ -219,7 +221,7 @@ pub fn add_group(graph: &mut OrgGraph, id: &str, kind: GroupKind) {
     );
 }
 
-pub fn add_agent(graph: &mut OrgGraph, id: &str, pubkey: PqcPublicKey, groups: &[&str]) {
+pub fn add_agent(graph: &mut OrgGraph, id: &str, pubkey: PublicKey, groups: &[&str]) {
     let aid = AgentId::new(id);
     graph.agents.insert(
         aid.clone(),
