@@ -49,8 +49,9 @@ pub use plugin::{
     ProposalResolvedCtx, VotingRulePlugin,
 };
 pub use state::{
-    BallotRecord, GovernanceMode, LeafState, ProposalState, ProposalStatus,
-    RECENT_CHECKPOINTS_CAPACITY, ResolvedOutcome, SortitionLeafState, State,
+    AllProposalsIter, BallotRecord, GovernanceMode, LeafState, ProposalState, ProposalStatus,
+    RECENT_CHECKPOINTS_CAPACITY, RESOLVED_PROPOSALS_DIGEST_DOMAIN, ResolvedOutcome,
+    STATE_ROOT_DOMAIN, SortitionLeafState, State,
 };
 pub use types::{
     ActionCommand, ActionOutcomeStatus, ActionType, AgentId, BallotVisibility, CanonicalBytes,

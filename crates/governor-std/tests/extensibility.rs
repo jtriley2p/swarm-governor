@@ -499,7 +499,7 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
         )
         .unwrap();
     }
-    assert!(h.state.proposals[&pid].status.is_pending());
+    assert!(h.state.proposal(&pid).unwrap().status.is_pending());
 
     // Stewards approve using `std.relative_majority` => Policy::All passes & mutates custom module_state!
     h.submit(
@@ -527,7 +527,7 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
         .unwrap();
     assert_eq!(effs.len(), 1);
     assert!(matches!(
-        h.state.proposals[&pid].status,
+        h.state.proposal(&pid).unwrap().status,
         ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Passed,
             ..

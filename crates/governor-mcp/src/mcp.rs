@@ -921,7 +921,7 @@ async fn admin_health(AxumState(runtime): AxumState<Arc<GovernorRuntime>>) -> Js
         "state_root_hash_hex": root,
         "last_checkpoint_id": snap.last_checkpoint_id,
         "agent_count": snap.org_graph.agents.len(),
-        "proposal_count": snap.proposals.len(),
+        "proposal_count": snap.proposal_count(),
         "pending_effects_count": snap.pending_effects.len(),
     }))
 }

@@ -552,13 +552,10 @@ impl GovernorRuntime {
         // Durable WAL append BEFORE updating in-memory state.
         let ev_hash = self.store.append_event(&event)?;
 
-        let proposal_resolved = current.proposals.iter().any(|(pid, prev_p)| {
-            prev_p.status.is_pending()
-                && next_state
-                    .proposals
-                    .get(pid)
-                    .is_some_and(|np| !np.status.is_pending())
-        });
+        let proposal_resolved = current
+            .pending_proposals
+            .keys()
+            .any(|pid| next_state.resolved_proposal(pid).is_some());
         let resumed_from_pause = current.mode == GovernanceMode::Paused
             && next_state.mode == GovernanceMode::Active;
         let sanctioned_agents_changed = next_state.org_graph.agents.iter().any(|(aid, na)| {
@@ -818,9 +815,9 @@ impl GovernorRuntime {
         // 3. Expire proposals past `stage_expires_at` (`ProposalExpired`).
         let expired_proposals: Vec<ProposalId> = {
             let st = self.state_snapshot();
-            st.proposals
+            st.pending_proposals
                 .values()
-                .filter(|p| p.status.is_pending() && now >= p.stage_expires_at)
+                .filter(|p| now >= p.stage_expires_at)
                 .map(|p| p.id.clone())
                 .collect()
         };
@@ -869,9 +866,7 @@ impl GovernorRuntime {
                 let constitution = st.constitution()?;
                 let mut alerted = self.exhausted_alerts_sent.lock().unwrap();
                 // Prune alert deduplication keys for resolved proposals.
-                alerted.retain(|(pid, _)| {
-                    st.proposals.get(pid).is_some_and(|p| p.status.is_pending())
-                });
+                alerted.retain(|(pid, _)| st.pending_proposals.contains_key(pid));
                 find_next_juror_replacement(
                     &st,
                     constitution,
@@ -959,10 +954,7 @@ fn find_next_juror_replacement(
 ) -> NextJurorAction {
     let mut exhausted: Option<NextJurorAction> = None;
 
-    for proposal in state.proposals.values() {
-        if !proposal.status.is_pending() {
-            continue;
-        }
+    for proposal in state.pending_proposals.values() {
         let Some(spec) = constitution.actions.get(&proposal.action_type) else {
             continue;
         };

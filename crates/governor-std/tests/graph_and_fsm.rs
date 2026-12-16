@@ -461,7 +461,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
     ));
 
     // Seated jurors (k=3 from jury_pool) vote Approve (2/3 suffices to early-pass!).
-    let jurors: Vec<AgentId> = h.state.proposals[&prop_id]
+    let jurors: Vec<AgentId> = h.state.proposal(&prop_id).unwrap()
         .leaves
         .values()
         .next()
@@ -586,7 +586,7 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
         )
         .unwrap();
     let prop2_id = ProposalId::new(format!("prop-{}", prop2_ev.seq));
-    let jurors2: Vec<AgentId> = h.state.proposals[&prop2_id]
+    let jurors2: Vec<AgentId> = h.state.proposal(&prop2_id).unwrap()
         .leaves
         .values()
         .next()
@@ -680,7 +680,7 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
     let prop_id = ProposalId::new(format!("prop-{}", prop_ev.seq));
     let sub_id = SubPolicyId::new("leaf");
 
-    let prop = &h.state.proposals[&prop_id];
+    let prop = h.state.proposal(&prop_id).unwrap();
     let seed = prop.sortition_seed.unwrap().0;
     let initial_jurors: Vec<AgentId> = prop.leaves[&sub_id].weights.keys().cloned().collect();
     let eligible_all = h
@@ -718,7 +718,7 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
     )
     .unwrap();
     // j0's cast Approve still stands in tally!
-    let tally = WeightedTally::from_bytes(&h.state.proposals[&prop_id].leaves[&sub_id].tally)
+    let tally = WeightedTally::from_bytes(&h.state.proposal(&prop_id).unwrap().leaves[&sub_id].tally)
         .unwrap();
     assert_eq!(tally.approve_weight, Weight::ONE.as_u128());
 
@@ -820,7 +820,7 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
     )
     .unwrap();
     assert!(matches!(
-        h.state.proposals[&prop_id].status,
+        h.state.proposal(&prop_id).unwrap().status,
         ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Passed,
             ..
@@ -880,7 +880,7 @@ fn supersedes_block_revision_and_cooldown_waiver() {
     )
     .unwrap();
     assert!(matches!(
-        &h.state.proposals[&p1].status,
+        &h.state.proposal(&p1).unwrap().status,
         ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Failed(FailureOutcome {
                 code,
@@ -965,7 +965,7 @@ fn supersedes_block_revision_and_cooldown_waiver() {
     )
     .unwrap();
     assert!(matches!(
-        h.state.proposals[&p2].status,
+        h.state.proposal(&p2).unwrap().status,
         ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Passed,
             ..
@@ -1026,7 +1026,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         },
     )
     .unwrap();
-    assert!(h.state.proposals[&pid].status.is_pending());
+    assert!(h.state.proposal(&pid).unwrap().status.is_pending());
 
     h.submit(
         EventAuthor::Agent(AgentId::new("w2")),
@@ -1040,7 +1040,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
     )
     .unwrap();
     assert!(matches!(
-        h.state.proposals[&pid].status,
+        h.state.proposal(&pid).unwrap().status,
         ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Passed,
             ..
@@ -1061,8 +1061,8 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         )
         .unwrap();
     let spid = ProposalId::new(format!("prop-{}", sev.seq));
-    assert_eq!(h.state.proposals[&spid].active_stage, 0);
-    assert_eq!(h.state.proposals[&spid].stage_expires_at, 2_100);
+    assert_eq!(h.state.proposal(&spid).unwrap().active_stage, 0);
+    assert_eq!(h.state.proposal(&spid).unwrap().stage_expires_at, 2_100);
 
     // Stage 0 passes at t=2050 -> Stage 1 opens with fresh TTL 2050 + 100 = 2150!
     h.now = 2_050;
@@ -1088,10 +1088,10 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
         },
     )
     .unwrap();
-    assert_eq!(h.state.proposals[&spid].active_stage, 1);
-    assert_eq!(h.state.proposals[&spid].stage_expires_at, 2_150);
+    assert_eq!(h.state.proposal(&spid).unwrap().active_stage, 1);
+    assert_eq!(h.state.proposal(&spid).unwrap().stage_expires_at, 2_150);
 
-    let stage1_jurors: Vec<AgentId> = h.state.proposals[&spid].leaves[&SubPolicyId::new("seq.1")]
+    let stage1_jurors: Vec<AgentId> = h.state.proposal(&spid).unwrap().leaves[&SubPolicyId::new("seq.1")]
         .weights
         .keys()
         .cloned()
@@ -1122,7 +1122,7 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
     )
     .unwrap();
     assert!(matches!(
-        h.state.proposals[&spid].status,
+        h.state.proposal(&spid).unwrap().status,
         ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Passed,
             ..

@@ -756,7 +756,11 @@ async fn phase2_auditor_only_and_anonymized_blocking_reasons() {
         .unwrap();
 
     // Because early_finalize=false, still PENDING until TTL expiry -> drive scheduler_tick!
-    let exp_at = runtime.state_snapshot().proposals[&ProposalId::new(&cons_pid)].stage_expires_at;
+    let exp_at = runtime
+        .state_snapshot()
+        .proposal(&ProposalId::new(&cons_pid))
+        .unwrap()
+        .stage_expires_at;
     let tick = runtime.scheduler_tick(exp_at + 1).await.unwrap();
     assert_eq!(tick.proposals_expired, 1);
 
@@ -1096,7 +1100,11 @@ async fn phase2_scheduler_juror_replacement_exhaustion_and_suspension_lifted() {
         .unwrap()
         .to_owned();
 
-    let prop_before = runtime.state_snapshot().proposals[&ProposalId::new(&pid)].clone();
+    let prop_before = runtime
+        .state_snapshot()
+        .proposal(&ProposalId::new(&pid))
+        .unwrap()
+        .clone();
     let initial_seated: Vec<AgentId> = prop_before
         .leaves
         .values()
@@ -1113,7 +1121,11 @@ async fn phase2_scheduler_juror_replacement_exhaustion_and_suspension_lifted() {
     let tick1 = runtime.scheduler_tick(t_open + 35).await.unwrap();
     assert_eq!(tick1.jurors_replaced, 2);
 
-    let prop_after_swap = runtime.state_snapshot().proposals[&ProposalId::new(&pid)].clone();
+    let prop_after_swap = runtime
+        .state_snapshot()
+        .proposal(&ProposalId::new(&pid))
+        .unwrap()
+        .clone();
     let new_seated: Vec<AgentId> = prop_after_swap
         .leaves
         .values()

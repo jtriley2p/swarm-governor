@@ -685,7 +685,7 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
         .unwrap();
     }
     assert!(matches!(
-        &h.state.proposals[&peer_pid].status,
+        &h.state.proposal(&peer_pid).unwrap().status,
         ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Failed(FailureOutcome { code, .. }),
             ..
@@ -710,7 +710,7 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
         )
         .unwrap();
     let ind_pid = ProposalId::new(format!("prop-{}", ind_ev.seq));
-    let seated: Vec<AgentId> = h.state.proposals[&ind_pid].leaves[&SubPolicyId::new("leaf")]
+    let seated: Vec<AgentId> = h.state.proposal(&ind_pid).unwrap().leaves[&SubPolicyId::new("leaf")]
         .weights
         .keys()
         .cloned()
@@ -833,7 +833,7 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
     )
     .unwrap();
 
-    assert!(h.state.proposals[&pid].status.is_pending());
+    assert!(h.state.proposal(&pid).unwrap().status.is_pending());
 
     h.now = 1_300;
     let (_, effs) = h
@@ -847,7 +847,7 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
         .unwrap();
 
     assert!(matches!(
-        h.state.proposals[&pid].status,
+        h.state.proposal(&pid).unwrap().status,
         ProposalStatus::Resolved {
             outcome: ResolvedOutcome::Passed,
             ..

@@ -262,9 +262,9 @@ pub fn visible_tools_for_agent(
             .iter()
             .any(|g| state.org_graph.is_active_member_of(agent_id, g))
     }) || state
-        .proposals
+        .pending_proposals
         .values()
-        .any(|p| p.status.is_pending() && !p.eligible_active_leaves(agent_id).is_empty());
+        .any(|p| !p.eligible_active_leaves(agent_id).is_empty());
     if can_vote {
         tools.push("gov_vote");
         if evidence_configured {
@@ -310,7 +310,7 @@ pub fn build_agent_status_projection(
     let mut my_completed_votes = Vec::new();
     let mut proposals = Vec::new();
 
-    for proposal in state.proposals.values() {
+    for (_, proposal) in state.all_proposals() {
         let Some(spec) = constitution.actions.get(&proposal.action_type) else {
             continue;
         };
@@ -546,7 +546,7 @@ fn sanitize_module_view(
         CanonicalValue::Map(entries) => {
             // Hide any record referencing an `auditor_only` proposal.
             if let Some(CanonicalValue::String(pid)) = entries.get("proposal_id")
-                && let Some(prop) = state.proposals.get(&ProposalId::new(pid))
+                && let Some(prop) = state.proposal(&ProposalId::new(pid))
                 && let Some(spec) = constitution.actions.get(&prop.action_type)
                 && constitution.resolved_visibility(spec) == BallotVisibility::AuditorOnly
             {

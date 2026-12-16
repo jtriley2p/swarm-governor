@@ -141,8 +141,7 @@ impl EvidenceSource {
 
         // 2. Proposal must exist, be PENDING, and caller must be currently eligible/seated.
         let proposal = state
-            .proposals
-            .get(proposal_id)
+            .proposal(proposal_id)
             .ok_or_else(|| McpError::Forbidden(format!("unknown proposal `{proposal_id}`")))?;
         if !proposal.status.is_pending() {
             return Err(McpError::Forbidden(format!(

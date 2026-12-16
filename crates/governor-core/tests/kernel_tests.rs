@@ -257,3 +257,299 @@ fn mock_signature_scheme_role_and_algorithm_binding() {
         Err(GovernorError::SignatureAlgorithmMismatch)
     );
 }
+
+#[test]
+fn resolved_proposals_running_digest_ordering_and_serde_roundtrip() {
+    use std::sync::Arc;
+
+    use governor_core::crypto::MockSignatureScheme;
+    use governor_core::payloads::{GenesisPayload, ProposalPayload, VotePayload};
+
+    struct SimpleRule;
+    impl VotingRulePlugin for SimpleRule {
+        fn id(&self) -> &'static str {
+            "test.simple_rule"
+        }
+        fn compile_config(&self, _raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+            Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))
+        }
+        fn validate_config(&self, _cfg: &CanonicalBytes) -> Result<(), GovernorError> {
+            Ok(())
+        }
+        fn ballot_schema(&self, _cfg: &CanonicalBytes) -> Result<BallotSchema, GovernorError> {
+            Ok(BallotSchema::discrete(vec![
+                BallotChoiceSpec::simple("approve"),
+                BallotChoiceSpec::simple("reject"),
+            ]))
+        }
+        fn init_tally(
+            &self,
+            _cfg: &CanonicalBytes,
+            _weights: &BTreeMap<AgentId, Weight>,
+        ) -> Result<CanonicalBytes, GovernorError> {
+            Ok(CanonicalBytes(to_canonical_cbor(&0u64)?))
+        }
+        fn record_ballot(
+            &self,
+            _cfg: &CanonicalBytes,
+            tally: &CanonicalBytes,
+            ballot: &BallotInput<'_>,
+        ) -> Result<CanonicalBytes, GovernorError> {
+            let mut votes: u64 = from_cbor(tally.as_slice())?;
+            if ballot.value.as_choice() == Some("approve") {
+                votes += 1;
+            }
+            Ok(CanonicalBytes(to_canonical_cbor(&votes)?))
+        }
+        fn evaluate(
+            &self,
+            _cfg: &CanonicalBytes,
+            tally: &CanonicalBytes,
+            _ctx: &EvalContext,
+        ) -> Result<PolicyOutcome, GovernorError> {
+            let votes: u64 = from_cbor(tally.as_slice())?;
+            if votes >= 1 {
+                Ok(PolicyOutcome::Passed)
+            } else {
+                Ok(PolicyOutcome::Pending)
+            }
+        }
+        fn can_still_pass(
+            &self,
+            _cfg: &CanonicalBytes,
+            _tally: &CanonicalBytes,
+            _remaining: u128,
+            _ctx: &EvalContext,
+        ) -> Result<bool, GovernorError> {
+            Ok(true)
+        }
+        fn summarize_tally(
+            &self,
+            _cfg: &CanonicalBytes,
+            tally: &CanonicalBytes,
+        ) -> Result<CanonicalValue, GovernorError> {
+            let votes: u64 = from_cbor(tally.as_slice())?;
+            Ok(CanonicalValue::Int(i128::from(votes)))
+        }
+    }
+
+    struct SimpleAction;
+    impl ActionModule for SimpleAction {
+        fn id(&self) -> &'static str {
+            "test.simple_action"
+        }
+        fn compile_action_config(
+            &self,
+            _raw: &CanonicalValue,
+        ) -> Result<CanonicalBytes, GovernorError> {
+            Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))
+        }
+        fn validate_action_spec(
+            &self,
+            _constitution: &Constitution,
+            _action_type: &ActionType,
+            _spec: &ActionSpec,
+        ) -> Result<(), GovernorError> {
+            Ok(())
+        }
+        fn validate_proposal(
+            &self,
+            _state: &State,
+            _spec: &ActionSpec,
+            _proposer: &AgentId,
+            _params: &TypedParams,
+        ) -> Result<(), GovernorError> {
+            Ok(())
+        }
+        fn execute(
+            &self,
+            _state: &mut State,
+            _ctx: &ExecutionContext<'_>,
+            _spec: &ActionSpec,
+            _proposal: &ProposalState,
+            _effects: &mut Vec<Effect>,
+        ) -> Result<(), GovernorError> {
+            Ok(())
+        }
+    }
+
+    let engine = MockSignatureScheme::register_all(GovernorEngine::builder())
+        .with_voting_rule(Arc::new(SimpleRule))
+        .with_action_module(Arc::new(SimpleAction))
+        .build();
+
+    let root_pk = MockSignatureScheme::slh_dsa_pubkey("root");
+    let srv_pk = MockSignatureScheme::ml_dsa_pubkey("srv");
+    let cp_pk = MockSignatureScheme::slh_dsa_pubkey("cp");
+    let a1_pk = MockSignatureScheme::ml_dsa_pubkey("a1");
+
+    let mut graph = OrgGraph::new();
+    graph.groups.insert(
+        GroupId::new("pod"),
+        GroupNode {
+            kind: GroupKind::Pod,
+            metadata: BTreeMap::new(),
+        },
+    );
+    graph.agents.insert(
+        AgentId::new("a1"),
+        AgentNode {
+            pubkey: a1_pk.clone(),
+            status: AgentStatus::Active,
+            strikes: 0,
+            metadata: BTreeMap::new(),
+        },
+    );
+    graph
+        .member_of
+        .insert(AgentId::new("a1"), [GroupId::new("pod")].into_iter().collect());
+
+    let mut constitution = Constitution {
+        constitution_version: CONSTITUTION_VERSION,
+        plugin_manifest: PluginManifest::new(),
+        human_root_pubkeys: BTreeMap::from([(KeyId::new("root"), root_pk.clone())]),
+        server_pubkey: srv_pk,
+        server_checkpoint_pubkey: cp_pk,
+        swarm_graph_genesis: graph,
+        defaults: ConstitutionDefaults::default(),
+        invariants: ConstitutionInvariants {
+            mutable_constitution: false,
+            always_allow_human_escalation: true,
+            protected_rules: vec![],
+        },
+        module_genesis: BTreeMap::new(),
+        default_guards: vec![],
+        actions: BTreeMap::from([(
+            ActionType::new("op"),
+            ActionSpec {
+                module: PluginSpec::empty("test.simple_action"),
+                scope: None,
+                proposers: GroupId::new("pod"),
+                policy: Policy::Leaf(LeafPolicy::group("pod", PluginSpec::empty("test.simple_rule"))),
+                exclude_voters: vec![],
+                guards: vec![],
+                params_schema: BTreeMap::new(),
+                overrides: ActionOverrides::default(),
+            },
+        )]),
+    };
+    engine.populate_manifest(&mut constitution).unwrap();
+
+    let mut state = State::uninitialized();
+    let mut events = Vec::new();
+
+    // Genesis #0
+    let mut gen_cmd = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root")),
+        author_nonce: 0,
+        recent_checkpoint: ZERO_HASH,
+        kind: EventKind::Genesis,
+        payload: CanonicalBytes(to_canonical_cbor(&GenesisPayload { constitution }).unwrap()),
+        author_sig: Signature::empty("slh-dsa-sha2-128s"),
+    };
+    MockSignatureScheme::sign_command(&mut gen_cmd, &root_pk).unwrap();
+    let ev0 = engine.ingest(&state, gen_cmd, 100, [0u8; 32]).unwrap();
+    let (next, _) = engine.apply_event(&state, &ev0).unwrap();
+    state = next;
+    events.push(ev0);
+    assert_eq!(state.resolved_proposals_digest(), ZERO_HASH);
+    assert!(state.constitution_hash().is_some());
+
+    // Submit 2 proposals: prop-1 and prop-2
+    for seq_i in 1..=2u64 {
+        let mut prop = SignedCommand {
+            author: EventAuthor::Agent(AgentId::new("a1")),
+            author_nonce: seq_i,
+            recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+            kind: EventKind::Proposal,
+            payload: CanonicalBytes(
+                to_canonical_cbor(&ProposalPayload {
+                    action_type: ActionType::new("op"),
+                    params: TypedParams::new(),
+                    supersedes: None,
+                })
+                .unwrap(),
+            ),
+            author_sig: Signature::empty("ml-dsa-65"),
+        };
+        MockSignatureScheme::sign_command(&mut prop, &a1_pk).unwrap();
+        let ev = engine.ingest(&state, prop, 100 + seq_i as i64, [0u8; 32]).unwrap();
+        let (next, _) = engine.apply_event(&state, &ev).unwrap();
+        state = next;
+        events.push(ev);
+    }
+    assert_eq!(state.pending_proposals.len(), 2);
+    assert_eq!(state.resolved_proposals_len(), 0);
+    assert_eq!(state.active_proposal_count(&AgentId::new("a1")), 2);
+
+    // Resolve prop-2 first (leaving prop-1 pending) to exercise interleaved AllProposalsIter order.
+    let p1 = ProposalId::from_seq(1);
+    let p2 = ProposalId::from_seq(2);
+    let mut vote = SignedCommand {
+        author: EventAuthor::Agent(AgentId::new("a1")),
+        author_nonce: 3,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::Vote,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&VotePayload {
+                proposal_id: p2.clone(),
+                sub_policy_id: None,
+                value: BallotValue::choice("approve"),
+                reason: None,
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ml-dsa-65"),
+    };
+    MockSignatureScheme::sign_command(&mut vote, &a1_pk).unwrap();
+    let ev3 = engine.ingest(&state, vote, 103, [0u8; 32]).unwrap();
+    let (next, _) = engine.apply_event(&state, &ev3).unwrap();
+    state = next;
+    events.push(ev3);
+
+    assert_eq!(state.pending_proposals.len(), 1);
+    assert_eq!(state.resolved_proposals_len(), 1);
+    assert_eq!(state.proposal_count(), 2);
+    assert_eq!(state.active_proposal_count(&AgentId::new("a1")), 1);
+    assert!(state.pending_proposal(&p1).is_some());
+    assert!(state.resolved_proposal(&p2).is_some());
+    assert_ne!(state.resolved_proposals_digest(), ZERO_HASH);
+
+    // AllProposalsIter must yield [prop-1, prop-2] in ascending ProposalId order.
+    let ids: Vec<ProposalId> = state.all_proposals().map(|(id, _)| id.clone()).collect();
+    assert_eq!(ids, vec![p1.clone(), p2.clone()]);
+
+    // Voting on already-resolved prop-2 must return ProposalNotPending (not UnknownProposal).
+    let mut dup_vote = SignedCommand {
+        author: EventAuthor::Agent(AgentId::new("a1")),
+        author_nonce: 4,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::Vote,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&VotePayload {
+                proposal_id: p2.clone(),
+                sub_policy_id: None,
+                value: BallotValue::choice("approve"),
+                reason: None,
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ml-dsa-65"),
+    };
+    MockSignatureScheme::sign_command(&mut dup_vote, &a1_pk).unwrap();
+    assert!(matches!(
+        engine.ingest(&state, dup_vote, 104, [0u8; 32]),
+        Err(GovernorError::ProposalNotPending(id)) if id == p2
+    ));
+
+    // Full replay and Canonical CBOR serde roundtrip preserve identical state_root_hash.
+    let replayed = engine.verify_event_chain(&events).unwrap();
+    assert_eq!(replayed.state_root_hash().unwrap(), state.state_root_hash().unwrap());
+    let cbor = to_canonical_cbor(&state).unwrap();
+    let deserialized: State = from_cbor(&cbor).unwrap();
+    assert_eq!(deserialized, state);
+    assert_eq!(
+        deserialized.state_root_hash().unwrap(),
+        state.state_root_hash().unwrap()
+    );
+}

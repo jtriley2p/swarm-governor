@@ -771,7 +771,7 @@ impl GovernorEngine {
             }
         }
 
-        state.constitution = Some(constitution);
+        state.set_constitution(constitution)?;
         state
             .author_nonces
             .insert(EventAuthor::HumanRoot(key_id), 0);
@@ -1193,7 +1193,7 @@ fn apply_proposal(
             }
         }
         notify_guards_resolved(state, ctx, spec, &proposal, &outcome)?;
-        state.proposals.insert(proposal_id, proposal);
+        state.archive_resolved_proposal(proposal)?;
         return Ok(());
     }
 
@@ -1207,7 +1207,7 @@ fn apply_proposal(
         ctx.event.timestamp,
     )?;
 
-    state.proposals.insert(proposal_id, proposal);
+    state.pending_proposals.insert(proposal_id, proposal);
     Ok(())
 }
 
@@ -1320,13 +1320,7 @@ fn apply_vote(
     require_active_agent(state, &voter)?;
 
     // 2. Lookup proposal and ensure PENDING.
-    let proposal = state
-        .proposals
-        .get_mut(&payload.proposal_id)
-        .ok_or_else(|| GovernorError::UnknownProposal(payload.proposal_id.clone()))?;
-    if !proposal.status.is_pending() {
-        return Err(GovernorError::ProposalNotPending(payload.proposal_id));
-    }
+    let proposal = state.require_pending_proposal_mut(&payload.proposal_id)?;
 
     let spec = ctx
         .constitution
@@ -1464,13 +1458,7 @@ fn apply_proposal_expired(
     payload: ProposalExpiredPayload,
     effects: &mut Vec<Effect>,
 ) -> Result<(), GovernorError> {
-    let proposal = state
-        .proposals
-        .get(&payload.proposal_id)
-        .ok_or_else(|| GovernorError::UnknownProposal(payload.proposal_id.clone()))?;
-    if !proposal.status.is_pending() {
-        return Err(GovernorError::ProposalNotPending(payload.proposal_id));
-    }
+    let proposal = state.require_pending_proposal(&payload.proposal_id)?;
     if ctx.event.timestamp < proposal.stage_expires_at {
         return Err(GovernorError::ProposalNotExpired {
             proposal: payload.proposal_id,
@@ -1504,9 +1492,9 @@ fn evaluate_and_progress_proposal(
 
     let (active_stage, stage_outcome) = {
         let proposal = state
-            .proposals
+            .pending_proposals
             .get_mut(proposal_id)
-            .expect("proposal exists");
+            .expect("pending proposal exists");
         let stage_idx = proposal.active_stage;
         let (stage_policy, prefix) = spec
             .policy
@@ -1543,9 +1531,9 @@ fn evaluate_and_progress_proposal(
             let ttl = ctx.constitution.resolved_ttl(spec) as i64;
             let open_res = {
                 let proposal = state
-                    .proposals
+                    .pending_proposals
                     .get_mut(proposal_id)
-                    .expect("proposal exists");
+                    .expect("pending proposal exists");
                 proposal.active_stage = next_stage;
                 proposal.stage_opened_at = ctx.event.timestamp;
                 proposal.stage_expires_at = ctx.event.timestamp.saturating_add(ttl);
@@ -1584,20 +1572,18 @@ fn evaluate_and_progress_proposal(
             }
         }
         PolicyOutcome::Passed => {
-            // Final stage passed: resolve Passed, notify guards, and execute ActionModule.
+            // Final stage passed: resolve Passed, archive into running digest, notify guards, and execute ActionModule.
             let outcome = ResolvedOutcome::Passed;
-            let passed_proposal = {
-                let proposal = state
-                    .proposals
-                    .get_mut(proposal_id)
-                    .expect("proposal exists");
-                proposal.status = ProposalStatus::Resolved {
-                    outcome: outcome.clone(),
-                    resolved_at: ctx.event.timestamp,
-                    resolved_seq: ctx.event.seq,
-                };
-                proposal.clone()
+            let mut proposal = state
+                .pending_proposals
+                .remove(proposal_id)
+                .expect("pending proposal exists");
+            proposal.status = ProposalStatus::Resolved {
+                outcome: outcome.clone(),
+                resolved_at: ctx.event.timestamp,
+                resolved_seq: ctx.event.seq,
             };
+            let passed_proposal = state.archive_resolved_proposal(proposal)?;
             notify_guards_resolved(state, ctx, spec, &passed_proposal, &outcome)?;
             let module = ctx.engine.require_action_module(&spec.module.kind)?;
             let exec_ctx = ExecutionContext {
@@ -1630,18 +1616,16 @@ fn finalize_failed_proposal(
     failure: FailureOutcome,
 ) -> Result<(), GovernorError> {
     let outcome = ResolvedOutcome::Failed(failure);
-    let failed_proposal = {
-        let proposal = state
-            .proposals
-            .get_mut(proposal_id)
-            .expect("proposal exists");
-        proposal.status = ProposalStatus::Resolved {
-            outcome: outcome.clone(),
-            resolved_at: ctx.event.timestamp,
-            resolved_seq: ctx.event.seq,
-        };
-        proposal.clone()
+    let mut proposal = state
+        .pending_proposals
+        .remove(proposal_id)
+        .expect("pending proposal exists");
+    proposal.status = ProposalStatus::Resolved {
+        outcome: outcome.clone(),
+        resolved_at: ctx.event.timestamp,
+        resolved_seq: ctx.event.seq,
     };
+    let failed_proposal = state.archive_resolved_proposal(proposal)?;
     notify_guards_resolved(state, ctx, spec, &failed_proposal, &outcome)
 }
 
@@ -1673,13 +1657,7 @@ fn apply_juror_replaced(
     ctx: &ApplyCtx<'_>,
     payload: JurorReplacedPayload,
 ) -> Result<(), GovernorError> {
-    let proposal = state
-        .proposals
-        .get(&payload.proposal_id)
-        .ok_or_else(|| GovernorError::UnknownProposal(payload.proposal_id.clone()))?;
-    if !proposal.status.is_pending() {
-        return Err(GovernorError::ProposalNotPending(payload.proposal_id));
-    }
+    let proposal = state.require_pending_proposal(&payload.proposal_id)?;
 
     let spec = ctx
         .constitution
@@ -1781,7 +1759,7 @@ fn apply_juror_replaced(
 
     // Perform 1-for-1 uncast seat swap preserving Weight::ONE and total eligible weight.
     let leaf_mut = state
-        .proposals
+        .pending_proposals
         .get_mut(&payload.proposal_id)
         .expect("checked above")
         .leaves

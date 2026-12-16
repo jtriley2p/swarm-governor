@@ -158,7 +158,7 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
         };
 
         if let Some(prev_id) = ctx.supersedes {
-            let prev = state.proposals.get(prev_id).ok_or_else(|| {
+            let prev = state.proposal(prev_id).ok_or_else(|| {
                 reject(
                     format!("supersedes target proposal `{prev_id}` does not exist"),
                     None,

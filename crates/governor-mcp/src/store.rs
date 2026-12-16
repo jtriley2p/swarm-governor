@@ -276,7 +276,7 @@ impl EventStore {
             state_root_hash_hex: hex::encode(state_root),
             last_checkpoint_id: state.last_checkpoint_id,
             agent_count: state.org_graph.agents.len(),
-            proposal_count: state.proposals.len(),
+            proposal_count: state.proposal_count(),
             pending_effects_count: state.pending_effects.len(),
         })
     }

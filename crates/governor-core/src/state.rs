@@ -1,8 +1,11 @@
 //! Pure deterministic governance `State`, `ProposalState`, `LeafState`, and `state_root_hash`.
 
+use std::collections::btree_map::Iter as BTreeMapIter;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::iter::Peekable;
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::canonical::canonical_hash;
 use crate::constitution::Constitution;
@@ -19,6 +22,12 @@ use crate::voting::{FailureOutcome, PolicyOutcome};
 
 /// Fixed capacity of `State.recent_checkpoints` rolling FIFO ring buffer.
 pub const RECENT_CHECKPOINTS_CAPACITY: usize = 64;
+
+/// Domain separator for [`State::state_root_hash`].
+pub const STATE_ROOT_DOMAIN: &str = "governor.state_root.v2";
+
+/// Domain separator for incremental folding of [`State::resolved_proposals_digest`].
+pub const RESOLVED_PROPOSALS_DIGEST_DOMAIN: &[u8] = b"governor.resolved_proposals.v1";
 
 /// Global governance operating mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,20 +138,124 @@ impl ProposalState {
     }
 }
 
+mod opt_arc_constitution {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        val: &Option<Arc<Constitution>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(c) => serializer.serialize_some(c.as_ref()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<Constitution>>, D::Error> {
+        Option::<Constitution>::deserialize(deserializer).map(|opt| opt.map(Arc::new))
+    }
+}
+
+mod arc_resolved_proposals {
+    use super::*;
+    use serde::ser::SerializeMap;
+
+    pub fn serialize<S: Serializer>(
+        val: &Arc<BTreeMap<ProposalId, Arc<ProposalState>>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(val.len()))?;
+        for (k, v) in val.iter() {
+            map.serialize_entry(k, v.as_ref())?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<BTreeMap<ProposalId, Arc<ProposalState>>>, D::Error> {
+        let raw = BTreeMap::<ProposalId, ProposalState>::deserialize(deserializer)?;
+        Ok(Arc::new(
+            raw.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
+        ))
+    }
+}
+
+/// Zero-allocation sorted merge iterator yielding all proposals (pending + resolved)
+/// in strict ascending `ProposalId` order.
+pub struct AllProposalsIter<'a> {
+    pending: Peekable<BTreeMapIter<'a, ProposalId, ProposalState>>,
+    resolved: Peekable<BTreeMapIter<'a, ProposalId, Arc<ProposalState>>>,
+}
+
+impl<'a> Iterator for AllProposalsIter<'a> {
+    type Item = (&'a ProposalId, &'a ProposalState);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.pending.peek(), self.resolved.peek()) {
+            (Some((pk, _)), Some((rk, _))) => {
+                if pk <= rk {
+                    self.pending.next()
+                } else {
+                    self.resolved.next().map(|(k, v)| (k, v.as_ref()))
+                }
+            }
+            (Some(_), None) => self.pending.next(),
+            (None, Some(_)) => self.resolved.next().map(|(k, v)| (k, v.as_ref())),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StateRootPreimage<'a> {
+    domain: &'static str,
+    last_seq: u64,
+    head_hash: HashBytes,
+    last_timestamp: i64,
+    mode: GovernanceMode,
+    constitution_hash: Option<HashBytes>,
+    org_graph: &'a OrgGraph,
+    revoked_pubkeys: &'a BTreeSet<PublicKey>,
+    author_nonces: &'a BTreeMap<EventAuthor, u64>,
+    recent_checkpoints: &'a VecDeque<HashBytes>,
+    last_checkpoint_id: u64,
+    pending_proposals: &'a BTreeMap<ProposalId, ProposalState>,
+    resolved_proposals_count: u64,
+    resolved_proposals_digest: HashBytes,
+    escalation_history: &'a BTreeMap<AgentId, Vec<i64>>,
+    pending_effects: &'a BTreeMap<CommandId, PendingEffect>,
+    module_state: &'a BTreeMap<String, CanonicalBytes>,
+}
+
 /// Complete, event-sourced governance state folded purely by [`crate::engine::GovernorEngine::apply_event`].
+///
+/// Resolved proposals are archived immutably behind an `Arc`-backed map and folded once into
+/// `resolved_proposals_digest`, keeping [`State::state_root_hash`], [`State::clone`], and active
+/// pending-proposal scans bounded by active state rather than total lifetime proposal history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub last_seq: u64,
     pub head_hash: HashBytes,
     pub last_timestamp: i64,
     pub mode: GovernanceMode,
-    pub constitution: Option<Constitution>,
+    #[serde(with = "opt_arc_constitution")]
+    constitution: Option<Arc<Constitution>>,
+    constitution_hash: Option<HashBytes>,
     pub org_graph: OrgGraph,
     pub revoked_pubkeys: BTreeSet<PublicKey>,
     pub author_nonces: BTreeMap<EventAuthor, u64>,
     pub recent_checkpoints: VecDeque<HashBytes>,
     pub last_checkpoint_id: u64,
-    pub proposals: BTreeMap<ProposalId, ProposalState>,
+    /// Active `PENDING` proposals (mutable until resolved).
+    pub pending_proposals: BTreeMap<ProposalId, ProposalState>,
+    /// Structurally immutable archive of `Resolved` proposals, folded into `resolved_proposals_digest`.
+    #[serde(with = "arc_resolved_proposals")]
+    resolved_proposals: Arc<BTreeMap<ProposalId, Arc<ProposalState>>>,
+    /// Running BLAKE3 digest over every proposal archived into `resolved_proposals` in resolution order.
+    resolved_proposals_digest: HashBytes,
     /// Rolling escalation timestamps per agent for the kernel escalation safety valve.
     pub escalation_history: BTreeMap<AgentId, Vec<i64>>,
     pub pending_effects: BTreeMap<CommandId, PendingEffect>,
@@ -175,8 +288,136 @@ impl State {
     /// Returns the immutable Genesis `Constitution` if initialized.
     pub fn constitution(&self) -> Result<&Constitution, GovernorError> {
         self.constitution
-            .as_ref()
+            .as_deref()
             .ok_or(GovernorError::Uninitialized)
+    }
+
+    /// Cached canonical hash of the Genesis `Constitution` (`None` before Genesis #0).
+    #[inline]
+    pub fn constitution_hash(&self) -> Option<Hash> {
+        self.constitution_hash.map(|h| h.0)
+    }
+
+    /// Install the immutable Genesis `Constitution` and cache its canonical hash once.
+    pub(crate) fn set_constitution(&mut self, constitution: Constitution) -> Result<(), GovernorError> {
+        let hash = HashBytes(canonical_hash(&constitution)?);
+        self.constitution = Some(Arc::new(constitution));
+        self.constitution_hash = Some(hash);
+        Ok(())
+    }
+
+    /// Look up any proposal (pending or resolved) by ID.
+    pub fn proposal(&self, id: &ProposalId) -> Option<&ProposalState> {
+        self.pending_proposals
+            .get(id)
+            .or_else(|| self.resolved_proposals.get(id).map(Arc::as_ref))
+    }
+
+    /// Look up a currently `PENDING` proposal by ID.
+    pub fn pending_proposal(&self, id: &ProposalId) -> Option<&ProposalState> {
+        self.pending_proposals.get(id)
+    }
+
+    /// Look up a currently `PENDING` proposal mutably by ID.
+    pub fn pending_proposal_mut(&mut self, id: &ProposalId) -> Option<&mut ProposalState> {
+        self.pending_proposals.get_mut(id)
+    }
+
+    /// Require that `id` exists and is currently `PENDING`, returning `ProposalNotPending`
+    /// if already resolved or `UnknownProposal` if never created.
+    pub(crate) fn require_pending_proposal(
+        &self,
+        id: &ProposalId,
+    ) -> Result<&ProposalState, GovernorError> {
+        if let Some(p) = self.pending_proposals.get(id) {
+            Ok(p)
+        } else if self.resolved_proposals.contains_key(id) {
+            Err(GovernorError::ProposalNotPending(id.clone()))
+        } else {
+            Err(GovernorError::UnknownProposal(id.clone()))
+        }
+    }
+
+    /// Mutable counterpart to [`Self::require_pending_proposal`].
+    pub(crate) fn require_pending_proposal_mut(
+        &mut self,
+        id: &ProposalId,
+    ) -> Result<&mut ProposalState, GovernorError> {
+        if self.pending_proposals.contains_key(id) {
+            Ok(self.pending_proposals.get_mut(id).expect("checked above"))
+        } else if self.resolved_proposals.contains_key(id) {
+            Err(GovernorError::ProposalNotPending(id.clone()))
+        } else {
+            Err(GovernorError::UnknownProposal(id.clone()))
+        }
+    }
+
+    /// Look up an archived `Resolved` proposal by ID.
+    pub fn resolved_proposal(&self, id: &ProposalId) -> Option<&ProposalState> {
+        self.resolved_proposals.get(id).map(Arc::as_ref)
+    }
+
+    /// Iterate over all archived `Resolved` proposals in ascending `ProposalId` order.
+    pub fn resolved_proposals(&self) -> impl Iterator<Item = (&ProposalId, &ProposalState)> {
+        self.resolved_proposals
+            .iter()
+            .map(|(k, v)| (k, v.as_ref()))
+    }
+
+    /// Iterate over all proposals (pending + resolved) in ascending `ProposalId` order.
+    pub fn all_proposals(&self) -> AllProposalsIter<'_> {
+        AllProposalsIter {
+            pending: self.pending_proposals.iter().peekable(),
+            resolved: self.resolved_proposals.iter().peekable(),
+        }
+    }
+
+    /// Total number of proposals (pending + resolved).
+    #[inline]
+    pub fn proposal_count(&self) -> usize {
+        self.pending_proposals.len() + self.resolved_proposals.len()
+    }
+
+    /// Number of archived `Resolved` proposals.
+    #[inline]
+    pub fn resolved_proposals_len(&self) -> usize {
+        self.resolved_proposals.len()
+    }
+
+    /// Running BLAKE3 digest over all archived `Resolved` proposals.
+    #[inline]
+    pub fn resolved_proposals_digest(&self) -> Hash {
+        self.resolved_proposals_digest.0
+    }
+
+    /// Atomically archive a newly `Resolved` proposal into `resolved_proposals` and fold its
+    /// canonical hash into `resolved_proposals_digest`.
+    ///
+    /// This is the sole mutation path into `resolved_proposals`, guaranteeing structural
+    /// immutability so `resolved_proposals_digest` can never drift from archived proposals.
+    pub(crate) fn archive_resolved_proposal(
+        &mut self,
+        proposal: ProposalState,
+    ) -> Result<Arc<ProposalState>, GovernorError> {
+        if proposal.status.is_pending() {
+            return Err(GovernorError::InvalidPolicy(format!(
+                "cannot archive pending proposal `{}`",
+                proposal.id
+            )));
+        }
+        let proposal_hash = canonical_hash(&proposal)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(RESOLVED_PROPOSALS_DIGEST_DOMAIN);
+        hasher.update(&self.resolved_proposals_digest.0);
+        hasher.update(&(proposal.id.as_str().len() as u64).to_be_bytes());
+        hasher.update(proposal.id.as_str().as_bytes());
+        hasher.update(&proposal_hash);
+        self.resolved_proposals_digest = HashBytes(*hasher.finalize().as_bytes());
+
+        let id = proposal.id.clone();
+        let arc = Arc::new(proposal);
+        Arc::make_mut(&mut self.resolved_proposals).insert(id, Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// Last committed nonce for `author` (`0` if none yet, so first post-Genesis nonce is `1`).
@@ -213,9 +454,9 @@ impl State {
 
     /// Count currently `PENDING` proposals authored by `agent_id`.
     pub fn active_proposal_count(&self, agent_id: &AgentId) -> u32 {
-        self.proposals
+        self.pending_proposals
             .values()
-            .filter(|p| p.status.is_pending() && &p.proposer == agent_id)
+            .filter(|p| &p.proposer == agent_id)
             .count() as u32
     }
 
@@ -314,8 +555,28 @@ impl State {
         Ok(())
     }
 
-    /// Deterministic canonical state-root hash (`BLAKE3(CanonicalCBOR(State))`).
+    /// Deterministic canonical state-root hash committing to active state, cached `constitution_hash`,
+    /// and the running `resolved_proposals_digest` + count.
     pub fn state_root_hash(&self) -> Result<Hash, GovernorError> {
-        canonical_hash(self)
+        let preimage = StateRootPreimage {
+            domain: STATE_ROOT_DOMAIN,
+            last_seq: self.last_seq,
+            head_hash: self.head_hash,
+            last_timestamp: self.last_timestamp,
+            mode: self.mode,
+            constitution_hash: self.constitution_hash,
+            org_graph: &self.org_graph,
+            revoked_pubkeys: &self.revoked_pubkeys,
+            author_nonces: &self.author_nonces,
+            recent_checkpoints: &self.recent_checkpoints,
+            last_checkpoint_id: self.last_checkpoint_id,
+            pending_proposals: &self.pending_proposals,
+            resolved_proposals_count: self.resolved_proposals.len() as u64,
+            resolved_proposals_digest: self.resolved_proposals_digest,
+            escalation_history: &self.escalation_history,
+            pending_effects: &self.pending_effects,
+            module_state: &self.module_state,
+        };
+        canonical_hash(&preimage)
     }
 }

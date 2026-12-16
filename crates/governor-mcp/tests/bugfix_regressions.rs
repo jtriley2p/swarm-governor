@@ -539,7 +539,7 @@ async fn b6_evidence_scheme_and_confinement_over_http() {
                 label: None,
             }]),
         );
-        bad_state.proposals.get_mut(&pid).unwrap().params = params;
+        bad_state.pending_proposals.get_mut(&pid).unwrap().params = params;
         let err = runtime
             .evidence_source()
             .fetch_for_voter(&bad_state, &AgentId::new("juror_1"), &pid, &digest_hex)
