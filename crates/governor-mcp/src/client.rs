@@ -197,8 +197,13 @@ impl SigningClient {
             )
             .await?;
 
-        // 4. Verify server's compact agent checkpoint header locally against pinned `server_pubkey`.
+        // 4. Verify server's compact agent checkpoint header locally against pinned `server_pubkey`
+        //    and enforce monotonicity against any previously verified checkpoint.
         verified.agent_checkpoint.verify(&self.pinned_server_pubkey)?;
+        validate_checkpoint_monotonicity(
+            inner.verified_checkpoint.as_ref(),
+            &verified.agent_checkpoint,
+        )?;
 
         inner.action_schemas = verified.actions;
         inner.session_token = Some(verified.session_token);
@@ -379,7 +384,8 @@ impl SigningClient {
             .await
             .map_err(|e| McpError::Protocol(format!("MCP HTTP call failed: {e}")))?;
 
-        // Locally verify any updated signed `AgentCheckpointHeader` piggybacked on the response.
+        // Locally verify any updated signed `AgentCheckpointHeader` piggybacked on the response,
+        // enforcing strict checkpoint monotonicity against rollback/replay.
         let mut checkpoint_updated = false;
         if let Some(raw_hdr) = http_resp.headers().get(HEADER_CHECKPOINT) {
             let encoded = raw_hdr.to_str().map_err(|e| {
@@ -387,6 +393,7 @@ impl SigningClient {
             })?;
             let cp = AgentCheckpointHeader::decode_header_value(encoded)?;
             cp.verify(&self.pinned_server_pubkey)?;
+            validate_checkpoint_monotonicity(inner.verified_checkpoint.as_ref(), &cp)?;
             inner.verified_checkpoint = Some(cp);
             checkpoint_updated = true;
         }
@@ -503,6 +510,30 @@ impl SigningClient {
             })
             .collect())
     }
+}
+
+fn validate_checkpoint_monotonicity(
+    prev: Option<&AgentCheckpointHeader>,
+    next: &AgentCheckpointHeader,
+) -> McpResult<()> {
+    if let Some(prev) = prev {
+        if next.checkpoint_id < prev.checkpoint_id || next.timestamp < prev.timestamp {
+            return Err(McpError::Auth(format!(
+                "non-monotonic server checkpoint rollback rejected (prev id={} ts={}, got id={} ts={})",
+                prev.checkpoint_id, prev.timestamp, next.checkpoint_id, next.timestamp
+            )));
+        }
+        if next.checkpoint_id == prev.checkpoint_id
+            && (next.checkpoint_hash_hex != prev.checkpoint_hash_hex
+                || next.timestamp != prev.timestamp)
+        {
+            return Err(McpError::Auth(format!(
+                "conflicting server checkpoint header for checkpoint_id {}",
+                next.checkpoint_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_stale_checkpoint_error(resp: &JsonRpcResponse) -> bool {

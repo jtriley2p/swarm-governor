@@ -43,9 +43,9 @@ modules:
     suspend_duration_bounds: [60, 86400]
   std.typed_kv:
     keys:
-      default_proposal_ttl_secs:
-        type: { u64: { min: 60, max: 3600 } }
-        initial: 300
+      max_concurrent_jobs:
+        type: { u64: { min: 1, max: 100 } }
+        initial: 10
       banned_keywords:
         type: { string_list: { max_items: 64, max_item_bytes: 256 } }
         initial: []
@@ -86,7 +86,7 @@ actions:
   update_operational_param:
     module: std.typed_kv
     module_config:
-      allowed_keys: ["banned_keywords", "default_proposal_ttl_secs", "operational_rules"]
+      allowed_keys: ["banned_keywords", "max_concurrent_jobs", "operational_rules"]
     proposers: all_active
     policy:
       type: leaf
@@ -96,7 +96,7 @@ actions:
         threshold: "2/3"
     ballot_visibility_after_close: public
     params_schema:
-      key: "enum(default_proposal_ttl_secs, banned_keywords, operational_rules)"
+      key: "enum(max_concurrent_jobs, banned_keywords, operational_rules)"
       u64_value: "optional<u64>"
       op: "optional<enum(add, remove, clear)>"
       item: "optional<string>"

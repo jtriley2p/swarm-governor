@@ -37,6 +37,7 @@ struct ManagedAgent {
     bearer_token: Option<String>,
     socket_path: Option<PathBuf>,
     socket_task: Option<JoinHandle<()>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 /// Host-side multiplexed signer managing dedicated per-agent upstream MCP sessions and RAM keypool.
@@ -97,11 +98,13 @@ impl MultiplexedSigner {
             })),
         );
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let socket_task = if let Some(ref sp) = socket_path {
             Some(Self::spawn_unix_socket_listener(
                 agent_id.clone(),
                 Arc::clone(&client),
                 sp,
+                shutdown_rx,
             )?)
         } else {
             None
@@ -121,12 +124,14 @@ impl MultiplexedSigner {
                 bearer_token,
                 socket_path,
                 socket_task,
+                shutdown_tx,
             },
         );
         Ok(())
     }
 
     fn cleanup_managed(&self, managed: ManagedAgent) {
+        let _ = managed.shutdown_tx.send(true);
         if let Some(handle) = managed.socket_task {
             handle.abort();
         }
@@ -143,6 +148,7 @@ impl MultiplexedSigner {
         agent_id: AgentId,
         client: Arc<SigningClient>,
         socket_path: &Path,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> McpResult<JoinHandle<()>> {
         if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -167,20 +173,33 @@ impl MultiplexedSigner {
 
         Ok(tokio::spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let c = Arc::clone(&client);
-                        tokio::spawn(async move {
-                            let (read_half, write_half) = stream.into_split();
-                            let reader = BufReader::new(read_half);
-                            if let Err(e) = run_stdio_bridge(c, reader, write_half).await {
-                                warn!(error = %e, "Unix socket agent bridge terminated");
-                            }
-                        });
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                     }
-                    Err(e) => {
-                        warn!(agent_id = %agent_id, error = %e, "Unix socket accept error");
-                        break;
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => {
+                            let c = Arc::clone(&client);
+                            let mut conn_shutdown = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                let (read_half, write_half) = stream.into_split();
+                                let reader = BufReader::new(read_half);
+                                tokio::select! {
+                                    _ = conn_shutdown.changed() => {}
+                                    res = run_stdio_bridge(c, reader, write_half) => {
+                                        if let Err(e) = res {
+                                            warn!(error = %e, "Unix socket agent bridge terminated");
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            warn!(agent_id = %agent_id, error = %e, "Unix socket accept error");
+                            break;
+                        }
                     }
                 }
             }
@@ -192,6 +211,7 @@ impl MultiplexedSigner {
         _agent_id: AgentId,
         _client: Arc<SigningClient>,
         _socket_path: &Path,
+        _shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> McpResult<JoinHandle<()>> {
         Err(McpError::Config(
             "Unix domain sockets are only supported on Unix platforms; use localhost HTTP token mode"

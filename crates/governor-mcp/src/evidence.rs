@@ -198,12 +198,13 @@ impl EvidenceSource {
                 base64::engine::general_purpose::STANDARD.encode(&raw_bytes),
             ),
         };
+        let safe_delimited_content = content.replace("<<<", "<\\<\\<");
         let delimited = format!(
             "<<<UNTRUSTED_EVIDENCE_DATA digest_alg={:?} digest={} encoding={}>>>\n{}\n<<<END_UNTRUSTED_EVIDENCE_DATA>>>",
             ev_ref.digest_alg,
             hex::encode(ev_ref.digest),
             encoding,
-            content
+            safe_delimited_content
         );
 
         Ok(EvidenceFetchResponse {
@@ -306,8 +307,27 @@ async fn fetch_confined_http(
     max_bytes: usize,
 ) -> McpResult<Vec<u8>> {
     let target = if uri.starts_with("http://") || uri.starts_with("https://") {
-        Url::parse(uri)
-            .map_err(|e| McpError::Evidence(format!("invalid evidence URL `{uri}`: {e}")))?
+        // Reject percent-encoded traversal/separator escapes (%2e, %2f, %5c, %00) and backslashes
+        // before parsing so upstream proxies/servers cannot decode escapes outside `base.path()`.
+        let lower = uri.to_ascii_lowercase();
+        if lower.contains("%2e")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+            || lower.contains("%00")
+            || uri.contains('\\')
+        {
+            return Err(McpError::Evidence(format!(
+                "rejected encoded path traversal or unsafe escape in evidence URL `{uri}`"
+            )));
+        }
+        let parsed = Url::parse(uri)
+            .map_err(|e| McpError::Evidence(format!("invalid evidence URL `{uri}`: {e}")))?;
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(McpError::Evidence(format!(
+                "query strings and fragments are forbidden in evidence URL `{uri}`"
+            )));
+        }
+        parsed
     } else {
         let rel = uri.strip_prefix("evidence://").unwrap_or(uri);
         let rel = validate_relative_evidence_path(rel, uri)?;
@@ -326,6 +346,8 @@ async fn fetch_confined_http(
             "evidence URL `{uri}` escapes configured --evidence-base-url prefix"
         )));
     }
+    let rel_after_base = &target.path()[base.path().len()..];
+    validate_relative_evidence_path(rel_after_base, uri)?;
 
     let mut resp = client
         .get(target.clone())

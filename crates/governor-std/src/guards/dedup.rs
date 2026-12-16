@@ -89,6 +89,12 @@ impl ProposalGuard for DedupKeyGuard {
                     plugin: self.id().to_owned(),
                     message: e.to_string(),
                 })?;
+        if cfg.fields.is_empty() {
+            return Err(GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: "std.dedup_key `fields` must be non-empty".into(),
+            });
+        }
         Ok(CanonicalBytes(to_canonical_cbor(&cfg)?))
     }
 
@@ -103,6 +109,12 @@ impl ProposalGuard for DedupKeyGuard {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
             })?;
+        if cfg.fields.is_empty() {
+            return Err(GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: "std.dedup_key `fields` must be non-empty".into(),
+            });
+        }
         if let Some((action_type, spec)) = action_ctx {
             for field in &cfg.fields {
                 if !spec.params_schema.contains_key(field) {

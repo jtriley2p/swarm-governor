@@ -163,7 +163,7 @@ impl OrgGraph {
 
     /// Validate all hard structural invariants on `OrgGraph`:
     /// 1. Reserved `all_active` never appears as a node or edge endpoint.
-    /// 2. All edge endpoints refer to existing nodes; agent pubkeys are ML-DSA-65 and unique.
+    /// 2. All edge endpoints refer to existing nodes; agent pubkeys are non-empty and unique.
     /// 3. `SubGroupOf` is an acyclic DAG.
     /// 4. `IsolatedFrom` has no self-loops and is canonically ordered; no `Agent` belongs
     ///    (directly via `MemberOf` or transitively via `SubGroupOf`) to two isolated groups.
@@ -371,6 +371,14 @@ impl OrgGraph {
                 next.groups.insert(id.clone(), group.clone());
             }
             HumanGraphMutation::AddMemberOf { agent_id, group_id } => {
+                let agent = next
+                    .agents
+                    .get(agent_id)
+                    .ok_or_else(|| GovernorError::UnknownAgent(agent_id.clone()))?;
+                if agent.status.is_expelled() {
+                    return Err(GovernorError::AgentExpelled(agent_id.clone()));
+                }
+                next.ensure_concrete_group(group_id)?;
                 next.member_of
                     .entry(agent_id.clone())
                     .or_default()
@@ -380,6 +388,7 @@ impl OrgGraph {
                 if !next.agents.contains_key(agent_id) {
                     return Err(GovernorError::UnknownAgent(agent_id.clone()));
                 }
+                next.ensure_concrete_group(group_id)?;
                 if let Some(set) = next.member_of.get_mut(agent_id) {
                     set.remove(group_id);
                     if set.is_empty() {
@@ -388,12 +397,16 @@ impl OrgGraph {
                 }
             }
             HumanGraphMutation::AddSubGroupOf { child, parent } => {
+                next.ensure_concrete_group(child)?;
+                next.ensure_concrete_group(parent)?;
                 next.sub_group_of
                     .entry(child.clone())
                     .or_default()
                     .insert(parent.clone());
             }
             HumanGraphMutation::RemoveSubGroupOf { child, parent } => {
+                next.ensure_concrete_group(child)?;
+                next.ensure_concrete_group(parent)?;
                 if let Some(set) = next.sub_group_of.get_mut(child) {
                     set.remove(parent);
                     if set.is_empty() {
@@ -405,6 +418,14 @@ impl OrgGraph {
                 next.authority_over.insert(edge.clone());
             }
             HumanGraphMutation::RemoveAuthorityOver(edge) => {
+                match &edge.source {
+                    AuthoritySource::Agent(aid) if !next.agents.contains_key(aid) => {
+                        return Err(GovernorError::UnknownAgent(aid.clone()));
+                    }
+                    AuthoritySource::Group(gid) => next.ensure_concrete_group(gid)?,
+                    _ => {}
+                }
+                next.ensure_concrete_group(&edge.target)?;
                 next.authority_over.remove(edge);
             }
             HumanGraphMutation::AddIsolatedFrom { group_a, group_b } => {
@@ -412,6 +433,8 @@ impl OrgGraph {
                 next.isolated_from.insert(pair);
             }
             HumanGraphMutation::RemoveIsolatedFrom { group_a, group_b } => {
+                next.ensure_concrete_group(group_a)?;
+                next.ensure_concrete_group(group_b)?;
                 let pair = Self::canonical_pair(group_a.clone(), group_b.clone())?;
                 next.isolated_from.remove(&pair);
             }

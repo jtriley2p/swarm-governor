@@ -151,7 +151,7 @@ pub async fn dispatch_with_retry(
                     "transient action dispatch failure"
                 );
                 if attempt < max_attempts {
-                    let mult = 1u32.checked_shl(attempt - 1).unwrap_or(16);
+                    let mult = 1u32 << (attempt - 1).min(16);
                     let delay = cfg.initial_backoff.saturating_mul(mult);
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
@@ -178,6 +178,7 @@ struct WebhookActionHandler {
     webhook_url: Option<String>,
     default_detail: &'static str,
     client: reqwest::Client,
+    in_flight: Mutex<BTreeSet<CommandId>>,
     processed: Mutex<BTreeSet<CommandId>>,
 }
 
@@ -196,8 +197,20 @@ impl WebhookActionHandler {
                 .timeout(timeout)
                 .build()
                 .expect("reqwest client"),
+            in_flight: Mutex::new(BTreeSet::new()),
             processed: Mutex::new(BTreeSet::new()),
         }
+    }
+}
+
+struct HandlerFlightGuard<'a> {
+    set: &'a Mutex<BTreeSet<CommandId>>,
+    cmd_id: CommandId,
+}
+
+impl Drop for HandlerFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.cmd_id);
     }
 }
 
@@ -205,9 +218,22 @@ impl WebhookActionHandler {
 impl ActionHandler for WebhookActionHandler {
     async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
         let cmd_id = dispatch.command.command_id;
-        if self.processed.lock().unwrap().contains(&cmd_id) {
-            return Ok(Some("idempotent_replay_noop".into()));
+        {
+            let processed = self.processed.lock().unwrap();
+            if processed.contains(&cmd_id) {
+                return Ok(Some("idempotent_replay_noop".into()));
+            }
+            let mut in_flight = self.in_flight.lock().unwrap();
+            if !in_flight.insert(cmd_id) {
+                return Err(DispatchError::Transient(
+                    "dispatch already in flight for command_id".into(),
+                ));
+            }
         }
+        let _flight_guard = HandlerFlightGuard {
+            set: &self.in_flight,
+            cmd_id,
+        };
 
         if let Some(label) = self.log_label {
             info!(

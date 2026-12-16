@@ -770,7 +770,8 @@ async fn o2_reduced_http_round_trips_and_checkpoint_header_piggyback() {
         assert!(c.saw_client_cp_id_header);
     }
 
-    // 3. Mutation (`gov_propose`) takes 1 HTTP call (/mcp), 0 `/agent/checkpoint` calls.
+    // 3. Mutation (`gov_propose` on `Policy::Immediate`) takes 1 HTTP call (/mcp), 0 `/agent/checkpoint` calls,
+    //    and piggybacks the post-resolution Checkpoint #1 header on the response.
     let prop = w1
         .call_tool(
             "gov_propose",
@@ -783,13 +784,14 @@ async fn o2_reduced_http_round_trips_and_checkpoint_header_piggyback() {
         let c = counters.lock().unwrap();
         assert_eq!(c.paths.get("/mcp"), Some(&2));
         assert_eq!(c.paths.get("/agent/checkpoint"), None);
+        assert_eq!(c.cp_headers_seen, 1);
     }
 
-    // 4. Emit a new checkpoint on the server; next `gov_status` receives and verifies the
+    // 4. Emit a new checkpoint (#2) on the server; next `gov_status` receives and verifies the
     //    piggybacked `x-governor-checkpoint` header in 1 RTT (compact < 5 KB ASCII).
     runtime.emit_checkpoint(unix_now_secs() + 5).await.unwrap();
     let st1 = w1.call_tool("gov_status", json!({})).await.unwrap();
-    assert_eq!(st1["governor_health"]["checkpoint_id"].as_u64(), Some(1));
+    assert_eq!(st1["governor_health"]["checkpoint_id"].as_u64(), Some(2));
     assert_eq!(
         st1["governor_health"]["checkpoint_verified"].as_bool(),
         Some(true)
@@ -798,7 +800,7 @@ async fn o2_reduced_http_round_trips_and_checkpoint_header_piggyback() {
         let c = counters.lock().unwrap();
         assert_eq!(c.paths.get("/mcp"), Some(&3));
         assert_eq!(c.paths.get("/agent/checkpoint"), None);
-        assert_eq!(c.cp_headers_seen, 1);
+        assert_eq!(c.cp_headers_seen, 2);
         assert!(
             c.last_cp_header_len > 100 && c.last_cp_header_len < 5000,
             "unexpected compact checkpoint header size: {}",
@@ -806,10 +808,10 @@ async fn o2_reduced_http_round_trips_and_checkpoint_header_piggyback() {
         );
     }
 
-    // 5. Subsequent `gov_status` omits `x-governor-checkpoint` again since checkpoint_id=1 matches.
+    // 5. Subsequent `gov_status` omits `x-governor-checkpoint` again since checkpoint_id=2 matches.
     let st2 = w1.call_tool("gov_status", json!({})).await.unwrap();
-    assert_eq!(st2["governor_health"]["checkpoint_id"].as_u64(), Some(1));
-    assert_eq!(counters.lock().unwrap().cp_headers_seen, 1);
+    assert_eq!(st2["governor_health"]["checkpoint_id"].as_u64(), Some(2));
+    assert_eq!(counters.lock().unwrap().cp_headers_seen, 2);
 
     // 6. Direct compact header round-trip & tamper rejection sanity check.
     let hdr = runtime.agent_checkpoint_header();
@@ -967,4 +969,635 @@ async fn ecdsa_p384_signature_suite_end_to_end_mcp_and_audit() {
     runtime.emit_checkpoint(unix_now_secs() + 2).await.unwrap();
     let report = store.verify_ledger(&engine).unwrap();
     assert!(report.event_count >= 4);
+}
+
+#[tokio::test]
+async fn neon_c1_c2_c4_m6_m7_admin_state_pause_sociocracy_idle_checkpoints_dispatch_proof_and_revocation() {
+    use governor_core::payloads::{EmergencyPausePayload, EmergencyResumePayload};
+    use governor_mcp::{ActionHandler, DispatchError, SignedActionDispatch};
+
+    let yaml = r#"constitution_version: 2
+signature_suite: ecdsa-p384
+
+swarm_graph_genesis:
+  groups:
+    - id: workers
+      kind: pod
+  agents:
+    - id: w1
+      groups: [workers]
+    - id: w2
+      groups: [workers]
+
+defaults:
+  ttl: 60
+  quorum: "1/2"
+  ballot_visibility_after_close: public
+  early_finalize: true
+
+invariants:
+  mutable_constitution: false
+  always_allow_human_escalation: true
+
+actions:
+  lazy_change:
+    module: std.external_handler
+    module_config:
+      handler_id: "test.hook"
+    proposers: workers
+    policy:
+      type: leaf
+      group: workers
+      rule:
+        kind: std.sociocracy
+    params_schema:
+      title: string
+  immediate_hook:
+    module: std.external_handler
+    module_config:
+      handler_id: "test.hook"
+    proposers: workers
+    policy:
+      type: immediate
+    params_schema:
+      tag: string
+"#;
+
+    let engine = default_engine();
+    let dir = TempDir::new().unwrap();
+    let const_path = dir.path().join("constitution.yaml");
+    std::fs::write(&const_path, yaml).unwrap();
+    let data_dir = dir.path().join("data");
+    let t0 = 10_000i64;
+    let summary = init_workspace(
+        &const_path,
+        &data_dir,
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:0",
+        t0,
+        &engine,
+    )
+    .unwrap();
+
+    // M12: research_manifest.json must be 0600 on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&summary.research_manifest_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "research_manifest.json must be 0600");
+    }
+
+    struct CaptureHandler(Arc<Mutex<Vec<SignedActionDispatch>>>);
+    #[async_trait::async_trait]
+    impl ActionHandler for CaptureHandler {
+        async fn execute(
+            &self,
+            dispatch: &SignedActionDispatch,
+        ) -> Result<Option<String>, DispatchError> {
+            // Brief sleep ensures the post-resolution checkpoint commits BEFORE dispatch finishes.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            self.0.lock().unwrap().push(dispatch.clone());
+            Ok(Some("ok".into()))
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = HandlerRegistry::with_builtins(None, None);
+    reg.register("test.hook", Arc::new(CaptureHandler(Arc::clone(&captured))));
+
+    let keys = FileKeyBackend::new(&summary.keys_dir).unwrap();
+    let store = Arc::new(EventStore::open(&summary.ledger_path).unwrap());
+    let runtime = GovernorRuntime::open(
+        Arc::clone(&engine),
+        Arc::clone(&store),
+        keys.get_server_operational_key().unwrap(),
+        keys.get_server_checkpoint_key().unwrap(),
+        Arc::new(reg),
+        DispatcherConfig {
+            max_attempts: 2,
+            initial_backoff: Duration::from_millis(5),
+        },
+        SchedulerConfig {
+            checkpoint_every_n_events: 50,
+            checkpoint_interval_secs: 60,
+            tick_interval: Duration::from_secs(60),
+        },
+        EvidenceSource::None,
+    )
+    .unwrap();
+
+    let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_addr = agent_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let agent_router = build_agent_router(Arc::clone(&runtime));
+    // Also test L3 whitespace-padded admin token normalization.
+    let admin_router = build_admin_router(Arc::clone(&runtime), Some("  adm-tok \n".into()));
+    tokio::spawn(async move { axum::serve(agent_listener, agent_router).await.unwrap() });
+    tokio::spawn(async move { axum::serve(admin_listener, admin_router).await.unwrap() });
+
+    // C1: GET /admin/state must return HTTP 200 (never 500 "key must be a string")!
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!("http://{admin_addr}/admin/state"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["author_nonces"]["human_root:root_1"].as_u64().is_some());
+
+    // C4: Emit a checkpoint and verify subsequent idle scheduler ticks emit ZERO extra checkpoints!
+    runtime.emit_checkpoint(t0 + 10).await.unwrap();
+    let cp_count_before = runtime.state_snapshot().last_checkpoint_id;
+    let tick_idle_1 = runtime.scheduler_tick(t0 + 200).await.unwrap();
+    let tick_idle_2 = runtime.scheduler_tick(t0 + 400).await.unwrap();
+    assert_eq!(tick_idle_1.checkpoints_emitted, 0);
+    assert_eq!(tick_idle_2.checkpoints_emitted, 0);
+    assert_eq!(runtime.state_snapshot().last_checkpoint_id, cp_count_before);
+
+    // M6: Submit immediate_hook -> triggers post-resolution checkpoint immediately; verify captured
+    // DispatchProof.state_root_hash_hex matches exact ledger state root at `resolving_seq`!
+    let server_pk =
+        parse_server_pubkey(&std::fs::read_to_string(&summary.server_pubkey_path).unwrap())
+            .unwrap();
+    let w1 = SigningClient::new(
+        AgentId::new("w1"),
+        format!("http://{agent_addr}"),
+        server_pk.clone(),
+        Arc::new(keys.clone()),
+    )
+    .unwrap();
+    w1.connect_and_authenticate().await.unwrap();
+    w1.call_tool(
+        "gov_propose",
+        json!({ "action_type": "immediate_hook", "params": { "tag": "root-check" } }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let dispatches = captured.lock().unwrap().clone();
+    assert_eq!(dispatches.len(), 1);
+    let d = &dispatches[0];
+    d.dispatch_proof.verify(&d.command, &server_pk).unwrap();
+    let all_events = store.load_all_events().unwrap();
+    let state_at_resolving = engine
+        .verify_event_chain(&all_events[..=(d.command.resolving_seq as usize)])
+        .unwrap();
+    assert_eq!(
+        d.dispatch_proof.state_root_hash_hex,
+        hex::encode(state_at_resolving.state_root_hash().unwrap()),
+        "DispatchProof must commit to the exact state_root_hash at resolving_seq"
+    );
+
+    // C2: Submit a std.sociocracy proposal, pause before expiry, advance time way past original TTL,
+    // verify scheduler_tick does NOT expire/pass it while paused, then resume and verify deadline shifted!
+    let p_res = w1
+        .call_tool(
+            "gov_propose",
+            json!({ "action_type": "lazy_change", "params": { "title": "sneaky" } }),
+        )
+        .await
+        .unwrap();
+    let pid = ProposalId::new(p_res["proposal_id"].as_str().unwrap());
+    let orig_exp = runtime
+        .state_snapshot()
+        .proposal(&pid)
+        .unwrap()
+        .stage_expires_at;
+    let pause_ts = orig_exp - 10;
+
+    let root_seed = keys.get_human_root_key(&KeyId::new("root_1")).unwrap();
+    let mut pause_cmd = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root_1")),
+        author_nonce: 1,
+        recent_checkpoint: runtime.state_snapshot().latest_checkpoint_hash().unwrap(),
+        kind: EventKind::EmergencyPause,
+        payload: CanonicalBytes(to_canonical_cbor(&EmergencyPausePayload { reason: None }).unwrap()),
+        author_sig: root_seed.empty_signature(),
+    };
+    root_seed.sign_command(&mut pause_cmd).unwrap();
+    runtime.submit_signed_command(pause_cmd, pause_ts).await.unwrap();
+
+    // Tick far past original expiry while paused -> proposal MUST stay Pending!
+    let paused_tick = runtime.scheduler_tick(orig_exp + 500).await.unwrap();
+    assert_eq!(paused_tick.proposals_expired, 0);
+    assert!(runtime.state_snapshot().pending_proposal(&pid).is_some());
+
+    // Resume at orig_exp + 500 -> deadline must shift forward by (orig_exp + 500 - pause_ts) = 510s!
+    let resume_ts = orig_exp + 500;
+    let mut resume_cmd = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root_1")),
+        author_nonce: 2,
+        recent_checkpoint: runtime.state_snapshot().latest_checkpoint_hash().unwrap(),
+        kind: EventKind::EmergencyResume,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&EmergencyResumePayload { reason: None }).unwrap(),
+        ),
+        author_sig: root_seed.empty_signature(),
+    };
+    root_seed.sign_command(&mut resume_cmd).unwrap();
+    runtime.submit_signed_command(resume_cmd, resume_ts).await.unwrap();
+    let shifted_exp = runtime
+        .state_snapshot()
+        .proposal(&pid)
+        .unwrap()
+        .stage_expires_at;
+    assert_eq!(shifted_exp, orig_exp + (resume_ts - pause_ts));
+
+    // M7: Expel w2 and verify persisted RevocationReceipt includes pubkey_alg and verifies cleanly!
+    let mut expel_cmd = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root_1")),
+        author_nonce: 3,
+        recent_checkpoint: runtime.state_snapshot().latest_checkpoint_hash().unwrap(),
+        kind: EventKind::Expel,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&ExpelPayload {
+                agent_id: AgentId::new("w2"),
+                reason: Some("revocation receipt check".into()),
+            })
+            .unwrap(),
+        ),
+        author_sig: root_seed.empty_signature(),
+    };
+    root_seed.sign_command(&mut expel_cmd).unwrap();
+    runtime
+        .submit_signed_command(expel_cmd, resume_ts + 1)
+        .await
+        .unwrap();
+    let receipts = store.list_revocation_receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].pubkey_alg, ALG_ECDSA_P384);
+    receipts[0].verify(&server_pk).unwrap();
+}
+
+#[tokio::test]
+async fn neon_c3_c5_m4_m5_m10_l2_yaml_weights_caps_isolation_http_evidence_and_no_zombie_proposals() {
+    // C5 + M10: Bare integer weights scale as whole weights AND std.typed_kv honors custom payload_caps!
+    let long_init = "x".repeat(3000);
+    let yaml = format!(
+        r#"constitution_version: 2
+signature_suite: ecdsa-p384
+
+swarm_graph_genesis:
+  groups:
+    - id: div_a
+      kind: council
+    - id: pod_a
+      kind: pod
+    - id: div_b
+      kind: council
+    - id: workers
+      kind: pod
+  agents:
+    - id: a1
+      groups: [pod_a]
+    - id: b1
+      groups: [div_b]
+    - id: w1
+      groups: [workers]
+    - id: w2
+      groups: [workers]
+  sub_group_of:
+    - child: pod_a
+      parent: div_a
+  authority_over:
+    - source: {{ agent: a1 }}
+      target: pod_a
+      weight: 3
+  isolated_from:
+    - [div_a, div_b]
+
+defaults:
+  ttl: 300
+  quorum: "1/2"
+  max_weight: 10
+  escalation_rate_limit:
+    max_count: 1
+    window_secs: 600
+  payload_caps:
+    max_summary_bytes: 4096
+
+modules:
+  std.sanction:
+    max_strikes: 3
+    suspend_duration_bounds: [60, 3600]
+  std.typed_kv:
+    keys:
+      big_note:
+        type: {{ string: {{}} }}
+        initial: "{long_init}"
+
+actions:
+  reg_agent:
+    module: std.register_agent
+    module_config:
+      allowed_groups: [workers]
+    proposers: workers
+    policy:
+      type: leaf
+      group: workers
+      rule:
+        kind: std.relative_majority
+        threshold: "1/2"
+    params_schema:
+      agent_id: AgentId
+      pubkey: bytes
+      pubkey_alg: "optional<string>"
+      groups: "optional<list<string>>"
+  voted_escalate:
+    module: std.escalate
+    proposers: workers
+    policy:
+      type: leaf
+      group: workers
+      rule:
+        kind: std.relative_majority
+        threshold: "1/2"
+    params_schema:
+      summary: string
+  sanction_div_a:
+    module: std.sanction
+    proposers: pod_a
+    policy:
+      type: leaf
+      group: pod_a
+      rule:
+        kind: std.sociocracy
+    params_schema:
+      target_agent: AgentId
+      mode: "enum(admonish, suspend, expel)"
+      duration_secs: "optional<u64>"
+"#
+    );
+
+    let engine = default_engine();
+    let keys = InMemoryKeyBackend::new();
+    let (constitution, _) = parse_constitution_yaml(&yaml, &keys, &engine).unwrap();
+    // C5: max_weight: 10 == 10.0 (10_000_000), authority_over weight: 3 == 3.0 (3_000_000).
+    assert_eq!(constitution.max_weight(), governor_core::Weight::from_int(10).unwrap());
+    let edge = constitution.swarm_graph_genesis.authority_over.iter().next().unwrap();
+    assert_eq!(edge.weight, governor_core::Weight::from_int(3).unwrap());
+
+    // L2 + M12: Reject duplicate agents, duplicate groups, and path-traversal agent_id.
+    let dup_yaml = r#"constitution_version: 2
+signature_suite: ecdsa-p384
+swarm_graph_genesis:
+  groups:
+    - id: g1
+      kind: pod
+    - id: g1
+      kind: pod
+  agents:
+    - id: a1
+      groups: [g1]
+actions:
+  noop:
+    module: std.external_handler
+    module_config: { handler_id: "h" }
+    proposers: g1
+    policy: { type: immediate }
+"#;
+    assert!(parse_constitution_yaml(dup_yaml, &InMemoryKeyBackend::new(), &engine).is_err());
+
+    let bad_id_yaml = r#"constitution_version: 2
+signature_suite: ecdsa-p384
+swarm_graph_genesis:
+  groups:
+    - id: g1
+      kind: pod
+  agents:
+    - id: "../escape"
+      groups: [g1]
+actions:
+  noop:
+    module: std.external_handler
+    module_config: { handler_id: "h" }
+    proposers: g1
+    policy: { type: immediate }
+"#;
+    assert!(parse_constitution_yaml(bad_id_yaml, &InMemoryKeyBackend::new(), &engine).is_err());
+
+    // Boot runtime from this constitution to test C3a, C3b, M5, and M4!
+    let dir = TempDir::new().unwrap();
+    let const_path = dir.path().join("constitution.yaml");
+    std::fs::write(&const_path, &yaml).unwrap();
+    let data_dir = dir.path().join("data");
+    let t0 = 20_000i64;
+    let summary = init_workspace(
+        &const_path,
+        &data_dir,
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:0",
+        t0,
+        &engine,
+    )
+    .unwrap();
+    let fkeys = FileKeyBackend::new(&summary.keys_dir).unwrap();
+    let store = Arc::new(EventStore::open(&summary.ledger_path).unwrap());
+
+    // Spin up a tiny HTTP evidence server to test M4 (%2e%2e / query rejection).
+    let ev_router = Router::new().route("/ev/ok.txt", get(|| async { "valid-evidence" }));
+    let ev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ev_addr = ev_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(ev_listener, ev_router).await.unwrap() });
+    let ev_source = EvidenceSource::from_options(None, Some(format!("http://{ev_addr}/ev/"))).unwrap();
+
+    let runtime = GovernorRuntime::open(
+        Arc::clone(&engine),
+        Arc::clone(&store),
+        fkeys.get_server_operational_key().unwrap(),
+        fkeys.get_server_checkpoint_key().unwrap(),
+        Arc::new(HandlerRegistry::with_builtins(None, None)),
+        DispatcherConfig::default(),
+        SchedulerConfig::default(),
+        ev_source,
+    )
+    .unwrap();
+
+    let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_addr = agent_listener.local_addr().unwrap();
+    let agent_router = build_agent_router(Arc::clone(&runtime));
+    tokio::spawn(async move { axum::serve(agent_listener, agent_router).await.unwrap() });
+
+    let server_pk =
+        parse_server_pubkey(&std::fs::read_to_string(&summary.server_pubkey_path).unwrap())
+            .unwrap();
+    let make_client = |aid: &str| {
+        SigningClient::new(
+            AgentId::new(aid),
+            format!("http://{agent_addr}"),
+            server_pk.clone(),
+            Arc::new(fkeys.clone()),
+        )
+        .unwrap()
+    };
+    let w1 = make_client("w1");
+    let w2 = make_client("w2");
+    let a1 = make_client("a1");
+    let b1 = make_client("b1");
+    w1.connect_and_authenticate().await.unwrap();
+    w2.connect_and_authenticate().await.unwrap();
+    a1.connect_and_authenticate().await.unwrap();
+    b1.connect_and_authenticate().await.unwrap();
+
+    // C3a: std.register_agent rejects malformed pubkey bytes AND unknown alg at Proposal time!
+    assert!(
+        w1.call_tool(
+            "gov_propose",
+            json!({
+                "action_type": "reg_agent",
+                "params": {
+                    "agent_id": "new_bad_1",
+                    "pubkey": "deadbeef",
+                    "pubkey_alg": "ecdsa-p384",
+                    "groups": ["workers"]
+                }
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        w1.call_tool(
+            "gov_propose",
+            json!({
+                "action_type": "reg_agent",
+                "params": {
+                    "agent_id": "new_bad_2",
+                    "pubkey": "deadbeef",
+                    "pubkey_alg": "unknown-alg",
+                    "groups": ["workers"]
+                }
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // C3b: Voted std.escalate proposal must resolve even after proposer exhausts direct rate limit!
+    let esc_prop = w1
+        .call_tool(
+            "gov_propose",
+            json!({ "action_type": "voted_escalate", "params": { "summary": "collective alert" } }),
+        )
+        .await
+        .unwrap();
+    let esc_pid = esc_prop["proposal_id"].as_str().unwrap().to_owned();
+    // Exhaust w1's max_count=1 direct escalation limit.
+    w1.call_tool("gov_escalate", json!({ "summary": "direct alert" }))
+        .await
+        .unwrap();
+    assert!(
+        w1.call_tool("gov_escalate", json!({ "summary": "rate limited" }))
+            .await
+            .is_err()
+    );
+    // Both workers approve voted_escalate -> MUST pass cleanly without wedging!
+    w1.call_tool("gov_vote", json!({ "proposal_id": esc_pid, "choice": "approve" }))
+        .await
+        .unwrap();
+    w2.call_tool("gov_vote", json!({ "proposal_id": esc_pid, "choice": "approve" }))
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .state_snapshot()
+            .resolved_proposal(&ProposalId::new(&esc_pid))
+            .is_some()
+    );
+
+    // M5: Proposal targeting pod_a (SubGroupOf div_a, where div_a IsolatedFrom div_b) must be hidden
+    // from b1 in BOTH `proposals` AND `module_views["std.sanction"]`!
+    let sanc_res = a1
+        .call_tool(
+            "gov_propose",
+            json!({
+                "action_type": "sanction_div_a",
+                "params": { "target_agent": "w2", "mode": "admonish" }
+            }),
+        )
+        .await
+        .unwrap();
+    let sanc_pid = sanc_res["proposal_id"].as_str().unwrap().to_owned();
+    let b1_status_pending = b1.call_tool("gov_status", json!({})).await.unwrap();
+    assert!(
+        !b1_status_pending["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["proposal_id"].as_str() == Some(sanc_pid.as_str())),
+        "transitive SubGroupOf isolation must hide pending pod_a proposal from div_b"
+    );
+    // Let sociocracy sanction pass via consent + expiry (a1 consents -> uncast==0 -> passes immediately).
+    a1.call_tool("gov_vote", json!({ "proposal_id": sanc_pid, "choice": "consent" }))
+        .await
+        .unwrap();
+    let b1_status_resolved = b1.call_tool("gov_status", json!({})).await.unwrap();
+    assert!(
+        !b1_status_resolved["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["proposal_id"].as_str() == Some(sanc_pid.as_str())),
+        "transitive SubGroupOf isolation must hide resolved pod_a proposal from div_b"
+    );
+    let b1_sanc_records = b1_status_resolved["module_views"]["std.sanction"]["records"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !b1_sanc_records
+            .iter()
+            .any(|r| r["proposal_id"].as_str() == Some(sanc_pid.as_str())),
+        "module_views[std.sanction] must not leak isolated sanction records to div_b"
+    );
+
+    // M4: HTTP evidence source rejects %2e%2e, %2f, and query strings on absolute URLs.
+    let digest = blake3_hash(b"valid-evidence");
+    let digest_hex = hex::encode(digest);
+    let pending_for_ev = w1
+        .call_tool(
+            "gov_propose",
+            json!({ "action_type": "voted_escalate", "params": { "summary": "ev test" } }),
+        )
+        .await
+        .unwrap();
+    let ev_pid = ProposalId::new(pending_for_ev["proposal_id"].as_str().unwrap());
+    for bad_uri in [
+        format!("http://{ev_addr}/ev/%2e%2e/secret.txt"),
+        format!("http://{ev_addr}/ev/sub%2f..%2fsecret.txt"),
+        format!("http://{ev_addr}/ev/ok.txt?leak=1"),
+        format!("http://{ev_addr}/ev/ok.txt#frag"),
+    ] {
+        let mut st_clone = (*runtime.state_snapshot()).clone();
+        st_clone
+            .pending_proposals
+            .get_mut(&ev_pid)
+            .unwrap()
+            .params
+            .insert(
+                "evidence_refs".into(),
+                TypedValue::EvidenceRefList(vec![EvidenceRef {
+                    uri: bad_uri.clone(),
+                    digest_alg: DigestAlg::Blake3,
+                    digest,
+                    media_type: Some("text/plain".into()),
+                    label: None,
+                }]),
+            );
+        let err = runtime
+            .evidence_source()
+            .fetch_for_voter(&st_clone, &AgentId::new("w1"), &ev_pid, &digest_hex)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, governor_mcp::McpError::Evidence(_)),
+            "expected Evidence rejection for `{bad_uri}`, got: {err}"
+        );
+    }
 }

@@ -107,7 +107,9 @@ impl TypedKvGenesisConfig {
         Ok(CanonicalBytes(to_canonical_cbor(self)?))
     }
 
-    pub fn validate(&self, caps: &PayloadCaps) -> Result<(), GovernorError> {
+    /// Validate key names and explicit schema bounds without enforcing default `PayloadCaps`
+    /// (constitution-specific `PayloadCaps` are enforced during `validate_genesis_config` / `init_state`).
+    pub fn validate_structure(&self) -> Result<(), GovernorError> {
         for (name, spec) in &self.keys {
             if name.trim().is_empty() {
                 return Err(GovernorError::InvalidPluginConfig {
@@ -126,6 +128,23 @@ impl TypedKvGenesisConfig {
                     message: format!("key `{name}` has invalid u64 bounds [{lo}, {hi}]"),
                 });
             }
+            // Validate initial value against explicit per-key bounds only.
+            let unbounded_caps = PayloadCaps {
+                max_reason_bytes: usize::MAX,
+                max_summary_bytes: usize::MAX,
+                max_evidence_refs: usize::MAX,
+                max_evidence_bytes: usize::MAX,
+                max_list_items: usize::MAX,
+                max_list_item_bytes: usize::MAX,
+            };
+            validate_kv_value(name, &spec.initial, &spec.ty, &unbounded_caps)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, caps: &PayloadCaps) -> Result<(), GovernorError> {
+        self.validate_structure()?;
+        for (name, spec) in &self.keys {
             validate_kv_value(name, &spec.initial, &spec.ty, caps)?;
         }
         Ok(())
@@ -226,7 +245,7 @@ impl ActionModule for TypedKvActionModule {
             );
         }
         let cfg = TypedKvGenesisConfig { keys };
-        cfg.validate(&PayloadCaps::default())?;
+        cfg.validate_structure()?;
         cfg.to_bytes()
     }
 
@@ -304,6 +323,21 @@ impl ActionModule for TypedKvActionModule {
                 )));
             }
         }
+        let has_key_param = spec
+            .params_schema
+            .get("key")
+            .or_else(|| spec.params_schema.get("param"))
+            .is_some_and(|f| {
+                matches!(
+                    f.ty,
+                    governor_core::ParamType::Enum { .. } | governor_core::ParamType::String { .. }
+                )
+            });
+        if !has_key_param {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "std.typed_kv action `{action_type}` must declare string/enum `key` (or `param`) in params_schema"
+            )));
+        }
         Ok(())
     }
 
@@ -317,12 +351,7 @@ impl ActionModule for TypedKvActionModule {
         let cfg: TypedKvActionConfig = from_cbor(spec.module.config.as_slice())?;
         let kv_state = Self::read_state(state)?;
         let caps = state.constitution()?.payload_caps();
-        let (key, _mutation) = parse_and_validate_mutation(params, &cfg, &kv_state, &caps)?;
-        if !cfg.allowed_keys.contains(key) {
-            return Err(GovernorError::InvalidParams(format!(
-                "typed_kv key `{key}` is not in action allowed_keys"
-            )));
-        }
+        let (_key, _mutation) = parse_and_validate_mutation(params, &cfg, &kv_state, &caps)?;
         Ok(())
     }
 
@@ -332,7 +361,7 @@ impl ActionModule for TypedKvActionModule {
         ctx: &ExecutionContext<'_>,
         spec: &ActionSpec,
         proposal: &ProposalState,
-        _effects: &mut Vec<Effect>,
+        effects: &mut Vec<Effect>,
     ) -> Result<(), GovernorError> {
         let cfg: TypedKvActionConfig = from_cbor(spec.module.config.as_slice())?;
         let mut kv_state = Self::read_state(state)?;
@@ -359,9 +388,20 @@ impl ActionModule for TypedKvActionModule {
                 };
                 if let Some(TypedKvValue::StringList(list)) = kv_state.values.get_mut(&key_owned)
                     && !list.contains(&item)
-                    && list.len() < max_items
                 {
-                    list.push(item);
+                    if list.len() < max_items {
+                        list.push(item);
+                    } else {
+                        effects.push(Effect::HumanAlert {
+                            code: "typed_kv_list_full".into(),
+                            message: format!(
+                                "passed typed_kv proposal `{}` could not append to `{key_owned}` (already at max_items {max_items})",
+                                proposal.id
+                            ),
+                            proposal_id: Some(proposal.id.clone()),
+                            seq: ctx.resolving_seq,
+                        });
+                    }
                 }
             }
             KvMutation::ListRemove(item) => {

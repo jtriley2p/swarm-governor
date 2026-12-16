@@ -44,10 +44,17 @@ impl CanonicalValue {
         Ok(CanonicalBytes(out))
     }
 
-    /// Decode a `CanonicalValue` from CBOR bytes, rejecting floating-point values and non-string map keys.
+    /// Decode a `CanonicalValue` from CBOR bytes, rejecting floating-point values, CBOR tags,
+    /// non-string map keys, and trailing bytes.
     pub fn from_cbor_bytes(bytes: &[u8]) -> Result<Self, GovernorError> {
-        let val: Value = ciborium::from_reader(bytes)
+        let mut cursor = bytes;
+        let val: Value = ciborium::from_reader(&mut cursor)
             .map_err(|e| GovernorError::CanonicalDecoding(e.to_string()))?;
+        if !cursor.is_empty() {
+            return Err(GovernorError::CanonicalDecoding(
+                "unexpected trailing bytes after CBOR value".into(),
+            ));
+        }
         Self::from_ciborium_value(val)
     }
 
@@ -184,7 +191,9 @@ impl CanonicalValue {
                 }
                 Ok(Self::Map(map))
             }
-            Value::Tag(_, inner) => Self::from_ciborium_value(*inner),
+            Value::Tag(tag, _) => Err(GovernorError::CanonicalDecoding(format!(
+                "CBOR tag {tag} is not permitted in CanonicalValue"
+            ))),
             _ => Err(GovernorError::CanonicalDecoding(
                 "unsupported CBOR value variant".into(),
             )),
@@ -370,12 +379,19 @@ pub fn to_canonical_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, GovernorErr
     Ok(out)
 }
 
-/// Decode a value from CBOR bytes and verify that the bytes are already in canonical form.
+/// Decode a value from CBOR bytes and verify that the bytes are already in canonical form
+/// with no trailing bytes.
 pub fn from_canonical_cbor<T: DeserializeOwned + Serialize>(
     bytes: &[u8],
 ) -> Result<T, GovernorError> {
-    let val: Value = ciborium::from_reader(bytes)
+    let mut cursor = bytes;
+    let val: Value = ciborium::from_reader(&mut cursor)
         .map_err(|e| GovernorError::CanonicalDecoding(e.to_string()))?;
+    if !cursor.is_empty() {
+        return Err(GovernorError::CanonicalDecoding(
+            "unexpected trailing bytes after CBOR value".into(),
+        ));
+    }
     reject_floats(&val)?;
     let value: T = val
         .deserialized()
@@ -391,10 +407,17 @@ pub fn from_canonical_cbor<T: DeserializeOwned + Serialize>(
 }
 
 /// Decode a CBOR payload without requiring re-encoding roundtrip (for internal deserialization
-/// of `CanonicalBytes` already bound by hash/signature, while still forbidding floats).
+/// of `CanonicalBytes` already bound by hash/signature, while still forbidding floats and
+/// trailing bytes).
 pub fn from_cbor<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GovernorError> {
-    let val: Value = ciborium::from_reader(bytes)
+    let mut cursor = bytes;
+    let val: Value = ciborium::from_reader(&mut cursor)
         .map_err(|e| GovernorError::CanonicalDecoding(e.to_string()))?;
+    if !cursor.is_empty() {
+        return Err(GovernorError::CanonicalDecoding(
+            "unexpected trailing bytes after CBOR value".into(),
+        ));
+    }
     reject_floats(&val)?;
     val.deserialized()
         .map_err(|e| GovernorError::CanonicalDecoding(e.to_string()))

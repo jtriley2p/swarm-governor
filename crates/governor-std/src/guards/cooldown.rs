@@ -69,6 +69,22 @@ impl CooldownAndRevisionsConfig {
             },
         )
     }
+
+    pub fn validate(&self) -> Result<(), GovernorError> {
+        if self.cooldown_secs > i64::MAX as u64 {
+            return Err(GovernorError::InvalidPluginConfig {
+                plugin: GUARD_COOLDOWN_AND_REVISIONS.to_owned(),
+                message: "cooldown_secs must be <= i64::MAX".into(),
+            });
+        }
+        if self.revision_window_secs > i64::MAX as u64 {
+            return Err(GovernorError::InvalidPluginConfig {
+                plugin: GUARD_COOLDOWN_AND_REVISIONS.to_owned(),
+                message: "revision_window_secs must be <= i64::MAX".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Key for tracking per-proposer post-failure cooldowns.
@@ -123,6 +139,7 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
                     message: e.to_string(),
                 })?
         };
+        cfg.validate()?;
         Ok(CanonicalBytes(to_canonical_cbor(&cfg)?))
     }
 
@@ -132,12 +149,12 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
         _action_ctx: Option<(&ActionType, &ActionSpec)>,
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let _: CooldownAndRevisionsConfig =
+        let parsed: CooldownAndRevisionsConfig =
             from_cbor(cfg_bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
             })?;
-        Ok(())
+        parsed.validate()
     }
 
     fn on_propose(
@@ -276,9 +293,6 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
         let cfg: CooldownAndRevisionsConfig = from_cbor(cfg_bytes.as_slice())?;
-        if !matches!(ctx.outcome, ResolvedOutcome::Failed(_)) || cfg.cooldown_secs == 0 {
-            return Ok(());
-        }
         let dedup_key = compute_effective_dedup_key(
             ctx.effective_guards,
             &ctx.proposal.action_type,
@@ -289,10 +303,27 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
             action_type: ctx.proposal.action_type.clone(),
             dedup_key: dedup_key.map(HashBytes),
         };
-        let mut guard_state = Self::read_state(state)?;
-        guard_state
-            .failure_cooldowns
-            .insert(ck, ctx.now.saturating_add(cfg.cooldown_secs as i64));
-        Self::write_state(state, &guard_state)
+        match ctx.outcome {
+            ResolvedOutcome::Passed => {
+                // If a superseding revision succeeded, clear any lingering cooldown for that key.
+                if ctx.proposal.supersedes.is_some() {
+                    let mut guard_state = Self::read_state(state)?;
+                    if guard_state.failure_cooldowns.remove(&ck).is_some() {
+                        Self::write_state(state, &guard_state)?;
+                    }
+                }
+                Ok(())
+            }
+            ResolvedOutcome::Failed(_) => {
+                if cfg.cooldown_secs == 0 {
+                    return Ok(());
+                }
+                let mut guard_state = Self::read_state(state)?;
+                guard_state
+                    .failure_cooldowns
+                    .insert(ck, ctx.now.saturating_add(cfg.cooldown_secs as i64));
+                Self::write_state(state, &guard_state)
+            }
+        }
     }
 }

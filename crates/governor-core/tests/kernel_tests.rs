@@ -553,3 +553,417 @@ fn resolved_proposals_running_digest_ordering_and_serde_roundtrip() {
         state.state_root_hash().unwrap()
     );
 }
+
+#[test]
+fn manifest_weight_resolver_pinning_cross_role_keys_trailing_cbor_durations_and_vote_guards() {
+    use std::sync::Arc;
+    use governor_core::crypto::MockSignatureScheme;
+    use governor_core::payloads::{
+        EmergencyPausePayload, EmergencyResumePayload, GenesisPayload, ProposalExpiredPayload,
+        ProposalPayload, RotateAgentKeyPayload, VotePayload,
+    };
+
+    #[derive(Debug, Default)]
+    struct SimpleRule;
+    impl VotingRulePlugin for SimpleRule {
+        fn id(&self) -> &'static str {
+            "test.simple_rule"
+        }
+        fn compile_config(&self, _raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+            Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))
+        }
+        fn validate_config(&self, _cfg: &CanonicalBytes) -> Result<(), GovernorError> {
+            Ok(())
+        }
+        fn ballot_schema(&self, _cfg: &CanonicalBytes) -> Result<BallotSchema, GovernorError> {
+            Ok(BallotSchema::discrete(vec![
+                BallotChoiceSpec::simple("approve"),
+                BallotChoiceSpec::simple("reject"),
+            ]))
+        }
+        fn init_tally(
+            &self,
+            _cfg: &CanonicalBytes,
+            _weights: &BTreeMap<AgentId, Weight>,
+        ) -> Result<CanonicalBytes, GovernorError> {
+            Ok(CanonicalBytes(to_canonical_cbor(&0u64)?))
+        }
+        fn record_ballot(
+            &self,
+            _cfg: &CanonicalBytes,
+            tally: &CanonicalBytes,
+            _ballot: &BallotInput<'_>,
+        ) -> Result<CanonicalBytes, GovernorError> {
+            let mut votes: u64 = from_cbor(tally.as_slice())?;
+            votes += 1;
+            Ok(CanonicalBytes(to_canonical_cbor(&votes)?))
+        }
+        fn evaluate(
+            &self,
+            _cfg: &CanonicalBytes,
+            tally: &CanonicalBytes,
+            ctx: &EvalContext,
+        ) -> Result<PolicyOutcome, GovernorError> {
+            let votes: u64 = from_cbor(tally.as_slice())?;
+            if votes >= 2 {
+                Ok(PolicyOutcome::Passed)
+            } else if ctx.is_expired {
+                Ok(PolicyOutcome::Failed(FailureOutcome::non_blocking("expired")))
+            } else {
+                Ok(PolicyOutcome::Pending)
+            }
+        }
+        fn can_still_pass(
+            &self,
+            _cfg: &CanonicalBytes,
+            _tally: &CanonicalBytes,
+            _remaining: u128,
+            _ctx: &EvalContext,
+        ) -> Result<bool, GovernorError> {
+            Ok(true)
+        }
+        fn summarize_tally(
+            &self,
+            _cfg: &CanonicalBytes,
+            tally: &CanonicalBytes,
+        ) -> Result<CanonicalValue, GovernorError> {
+            let votes: u64 = from_cbor(tally.as_slice())?;
+            Ok(CanonicalValue::Int(votes as i128))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct SimpleAction;
+    impl ActionModule for SimpleAction {
+        fn id(&self) -> &'static str {
+            "test.simple_action"
+        }
+        fn compile_action_config(
+            &self,
+            _raw: &CanonicalValue,
+        ) -> Result<CanonicalBytes, GovernorError> {
+            Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))
+        }
+        fn validate_action_spec(
+            &self,
+            _constitution: &Constitution,
+            _action_type: &ActionType,
+            _spec: &ActionSpec,
+        ) -> Result<(), GovernorError> {
+            Ok(())
+        }
+        fn validate_proposal(
+            &self,
+            _state: &State,
+            _spec: &ActionSpec,
+            _proposer: &AgentId,
+            _params: &TypedParams,
+        ) -> Result<(), GovernorError> {
+            Ok(())
+        }
+        fn execute(
+            &self,
+            _state: &mut State,
+            _ctx: &ExecutionContext<'_>,
+            _spec: &ActionSpec,
+            _proposal: &ProposalState,
+            _effects: &mut Vec<Effect>,
+        ) -> Result<(), GovernorError> {
+            Ok(())
+        }
+    }
+
+    // M2: Trailing bytes rejected by from_cbor, from_canonical_cbor, and CanonicalValue::from_cbor_bytes.
+    let mut with_trailing = to_canonical_cbor(&42u64).unwrap();
+    with_trailing.push(0x00);
+    assert!(matches!(
+        from_cbor::<u64>(&with_trailing),
+        Err(GovernorError::CanonicalDecoding(_))
+    ));
+    assert!(matches!(
+        from_canonical_cbor::<u64>(&with_trailing),
+        Err(GovernorError::CanonicalDecoding(_))
+    ));
+    assert!(matches!(
+        CanonicalValue::from_cbor_bytes(&with_trailing),
+        Err(GovernorError::CanonicalDecoding(_))
+    ));
+    // CBOR Tag(0, "2026-01-01") must be rejected by CanonicalValue::from_cbor_bytes.
+    let tagged_cbor = vec![0xc0, 0x61, b'a'];
+    assert!(matches!(
+        CanonicalValue::from_cbor_bytes(&tagged_cbor),
+        Err(GovernorError::CanonicalDecoding(_))
+    ));
+
+    let engine = MockSignatureScheme::register_all(GovernorEngine::builder())
+        .with_voting_rule(Arc::new(SimpleRule))
+        .with_action_module(Arc::new(SimpleAction))
+        .build();
+
+    let root_pk = MockSignatureScheme::ecdsa_p384_pubkey("root");
+    let srv_pk = MockSignatureScheme::ecdsa_p384_pubkey("srv");
+    let cp_pk = MockSignatureScheme::ecdsa_p384_pubkey("cp");
+    let a1_pk = MockSignatureScheme::ecdsa_p384_pubkey("a1");
+
+    let mut graph = OrgGraph::new();
+    graph.groups.insert(
+        GroupId::new("pod"),
+        GroupNode {
+            kind: GroupKind::Pod,
+            metadata: BTreeMap::new(),
+        },
+    );
+    graph.agents.insert(
+        AgentId::new("a1"),
+        AgentNode {
+            pubkey: a1_pk.clone(),
+            status: AgentStatus::Active,
+            strikes: 0,
+            metadata: BTreeMap::new(),
+        },
+    );
+    graph.member_of.insert(
+        AgentId::new("a1"),
+        [GroupId::new("pod")].into_iter().collect(),
+    );
+
+    let make_constitution = || {
+        let mut c = Constitution {
+            constitution_version: CONSTITUTION_VERSION,
+            plugin_manifest: PluginManifest::new(),
+            human_root_pubkeys: BTreeMap::from([(KeyId::new("root"), root_pk.clone())]),
+            server_pubkey: srv_pk.clone(),
+            server_checkpoint_pubkey: cp_pk.clone(),
+            swarm_graph_genesis: graph.clone(),
+            defaults: ConstitutionDefaults {
+                overrides: ActionOverrides {
+                    ttl: Some(60),
+                    ..Default::default()
+                },
+                payload_caps: Some(PayloadCaps {
+                    max_reason_bytes: 16,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            invariants: ConstitutionInvariants::default(),
+            module_genesis: BTreeMap::new(),
+            default_guards: vec![],
+            actions: BTreeMap::from([(
+                ActionType::new("op"),
+                ActionSpec {
+                    module: PluginSpec::empty("test.simple_action"),
+                    scope: None,
+                    proposers: GroupId::new("pod"),
+                    policy: Policy::Leaf(LeafPolicy::group(
+                        "pod",
+                        PluginSpec::empty("test.simple_rule"),
+                    )),
+                    exclude_voters: vec![],
+                    guards: vec![],
+                    params_schema: BTreeMap::new(),
+                    overrides: ActionOverrides::default(),
+                },
+            )]),
+        };
+        engine.populate_manifest(&mut c).unwrap();
+        c
+    };
+
+    // C6: Removing weight_resolver from plugin_manifest MUST fail validate_manifest!
+    let mut missing_wr = make_constitution();
+    missing_wr.plugin_manifest.remove("core.uniform");
+    assert!(matches!(
+        engine.validate_manifest(&missing_wr),
+        Err(GovernorError::InvalidConstitution(_))
+    ));
+
+    // M1: Cross-role pubkey collision (agent key == human_root key under ecdsa-p384) MUST fail!
+    let mut colliding = make_constitution();
+    colliding.server_checkpoint_pubkey = root_pk.clone();
+    assert!(matches!(
+        colliding.validate_structure(),
+        Err(GovernorError::DuplicateOrRevokedPublicKey)
+    ));
+
+    // M3: Durations > i64::MAX must fail validate_structure!
+    let mut bad_dur = make_constitution();
+    bad_dur.defaults.overrides.ttl = Some(u64::MAX);
+    assert!(matches!(
+        bad_dur.validate_structure(),
+        Err(GovernorError::InvalidConstitution(_))
+    ));
+    let mut bad_window = make_constitution();
+    bad_window.defaults.escalation_rate_limit = Some(EscalationRateLimit {
+        max_count: 3,
+        window_secs: u64::MAX,
+    });
+    assert!(matches!(
+        bad_window.validate_structure(),
+        Err(GovernorError::InvalidConstitution(_))
+    ));
+
+    // Initialize valid Genesis #0.
+    let constitution = make_constitution();
+    let mut state = State::uninitialized();
+    let mut gen_cmd = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root")),
+        author_nonce: 0,
+        recent_checkpoint: ZERO_HASH,
+        kind: EventKind::Genesis,
+        payload: CanonicalBytes(to_canonical_cbor(&GenesisPayload { constitution }).unwrap()),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut gen_cmd, &root_pk).unwrap();
+    let ev0 = engine.ingest(&state, gen_cmd, 100, [0u8; 32]).unwrap();
+    state = engine.apply_event(&state, &ev0).unwrap().0;
+
+    // M1: RotateAgentKey must revoke the replaced key so it cannot be reused.
+    let a1_new_pk = MockSignatureScheme::ecdsa_p384_pubkey("a1-v2");
+    let mut rot = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root")),
+        author_nonce: 1,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::RotateAgentKey,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&RotateAgentKeyPayload {
+                agent_id: AgentId::new("a1"),
+                new_pubkey: a1_new_pk.clone(),
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut rot, &root_pk).unwrap();
+    let ev_rot = engine.ingest(&state, rot, 101, [0u8; 32]).unwrap();
+    state = engine.apply_event(&state, &ev_rot).unwrap().0;
+    assert!(state.revoked_pubkeys.contains(&a1_pk));
+    assert!(matches!(
+        state.validate_new_agent_pubkey(&a1_pk),
+        Err(GovernorError::DuplicateOrRevokedPublicKey)
+    ));
+    // Also reject reusing human_root or server_checkpoint pubkey for an agent.
+    assert!(matches!(
+        state.validate_new_agent_pubkey(&root_pk),
+        Err(GovernorError::DuplicateOrRevokedPublicKey)
+    ));
+    assert!(matches!(
+        state.validate_new_agent_pubkey(&cp_pk),
+        Err(GovernorError::DuplicateOrRevokedPublicKey)
+    ));
+
+    // Create proposal at t=102 (ttl=60 -> stage_expires_at = 162).
+    let mut prop = SignedCommand {
+        author: EventAuthor::Agent(AgentId::new("a1")),
+        author_nonce: 1,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::Proposal,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&ProposalPayload {
+                action_type: ActionType::new("op"),
+                params: TypedParams::new(),
+                supersedes: None,
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut prop, &a1_new_pk).unwrap();
+    let ev_p = engine.ingest(&state, prop, 102, [0u8; 32]).unwrap();
+    let pid = ProposalId::from_seq(ev_p.seq);
+    state = engine.apply_event(&state, &ev_p).unwrap().0;
+    assert_eq!(state.proposal(&pid).unwrap().stage_expires_at, 162);
+
+    // M9b: Oversized whitespace-padded reason must be rejected BEFORE trimming!
+    let mut ws_vote = SignedCommand {
+        author: EventAuthor::Agent(AgentId::new("a1")),
+        author_nonce: 2,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::Vote,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&VotePayload {
+                proposal_id: pid.clone(),
+                sub_policy_id: None,
+                value: BallotValue::choice("approve"),
+                reason: Some(" ".repeat(100)),
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut ws_vote, &a1_new_pk).unwrap();
+    assert!(matches!(
+        engine.ingest(&state, ws_vote, 110, [0u8; 32]),
+        Err(GovernorError::ReasonTooLong { len: 100, max: 16 })
+    ));
+
+    // C2: Pause at t=120 -> ProposalExpired rejected while paused; Resume at t=220 shifts deadline by +100s -> 262!
+    let mut pause = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root")),
+        author_nonce: 2,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::EmergencyPause,
+        payload: CanonicalBytes(to_canonical_cbor(&EmergencyPausePayload { reason: None }).unwrap()),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut pause, &root_pk).unwrap();
+    let ev_pause = engine.ingest(&state, pause, 120, [0u8; 32]).unwrap();
+    state = engine.apply_event(&state, &ev_pause).unwrap().0;
+
+    let mut exp_while_paused = SignedCommand {
+        author: EventAuthor::Server,
+        author_nonce: 1,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::ProposalExpired,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&ProposalExpiredPayload {
+                proposal_id: pid.clone(),
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut exp_while_paused, &srv_pk).unwrap();
+    assert!(matches!(
+        engine.ingest(&state, exp_while_paused, 200, [0u8; 32]),
+        Err(GovernorError::SystemPaused)
+    ));
+
+    let mut resume = SignedCommand {
+        author: EventAuthor::HumanRoot(KeyId::new("root")),
+        author_nonce: 3,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::EmergencyResume,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&EmergencyResumePayload { reason: None }).unwrap(),
+        ),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut resume, &root_pk).unwrap();
+    let ev_res = engine.ingest(&state, resume, 220, [0u8; 32]).unwrap();
+    state = engine.apply_event(&state, &ev_res).unwrap().0;
+    assert_eq!(state.proposal(&pid).unwrap().stage_expires_at, 262);
+
+    // M9a: Late vote at timestamp >= stage_expires_at (262) must be rejected!
+    let mut late_vote = SignedCommand {
+        author: EventAuthor::Agent(AgentId::new("a1")),
+        author_nonce: 2,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::Vote,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&VotePayload {
+                proposal_id: pid.clone(),
+                sub_policy_id: None,
+                value: BallotValue::choice("approve"),
+                reason: None,
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ecdsa-p384"),
+    };
+    MockSignatureScheme::sign_command(&mut late_vote, &a1_new_pk).unwrap();
+    assert!(matches!(
+        engine.ingest(&state, late_vote, 262, [0u8; 32]),
+        Err(GovernorError::InvalidBallot(_))
+    ));
+}

@@ -6,7 +6,7 @@
 
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
-    Effect, ExecutionContext, GovernorError, PluginSpec, ProposalState, State, TypedParams,
+    Effect, ExecutionContext, GovernorError, PluginSpec, Policy, ProposalState, State, TypedParams,
     to_canonical_cbor,
 };
 
@@ -63,11 +63,18 @@ impl ActionModule for EscalateActionModule {
         &self,
         state: &mut State,
         ctx: &ExecutionContext<'_>,
-        _spec: &ActionSpec,
+        spec: &ActionSpec,
         proposal: &ProposalState,
         effects: &mut Vec<Effect>,
     ) -> Result<(), GovernorError> {
-        state.record_escalation(&proposal.proposer, ctx.timestamp)?;
+        if matches!(spec.policy, Policy::Immediate) {
+            // Immediate proposal-routed escalations enforce the proposer's individual rate limit.
+            state.record_escalation(&proposal.proposer, ctx.timestamp)?;
+        } else {
+            // Collectively voted escalations should never wedge proposal resolution if the
+            // proposer subsequently hit their individual direct-escalation rate limit.
+            let _ = state.record_escalation(&proposal.proposer, ctx.timestamp);
+        }
         ctx.emit_proposal_action(state, proposal, "builtin.escalate", 0, effects)?;
         Ok(())
     }

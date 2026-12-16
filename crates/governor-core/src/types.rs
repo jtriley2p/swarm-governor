@@ -62,7 +62,7 @@ macro_rules! string_id {
 
 string_id!(AgentId, "Unique identifier for an operational AI agent.");
 string_id!(GroupId, "Unique identifier for an organizational group.");
-string_id!(KeyId, "Unique identifier for a HumanRoot SLH-DSA key.");
+string_id!(KeyId, "Unique identifier for a HumanRoot key.");
 string_id!(
     ProposalId,
     "Deterministic identifier for a governance proposal."

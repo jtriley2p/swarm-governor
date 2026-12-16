@@ -2,7 +2,7 @@
 
 `governor` (`crates/governor-mcp`) is an authenticated MCP governance server, local signing proxy/daemon, persistent SQLite ledger, and offline auditor supporting post-quantum signatures (`ML-DSA-65` / `SLH-DSA`) and lightweight `ECDSA P-384` (`secp384r1` + SHA-384).
 
-**Security model:** Agents never see private keys, nonces, or raw ledger sequences. Every agent connects through a host-side signer (`governor proxy` or `governor signer`) that binds the agent's identity at the transport boundary, authenticates via cryptographic challenge-response, signs mutations (`gov_propose`, `gov_vote`, `gov_escalate`), and verifies server checkpoints locally.
+**Security model:** Agents never see private keys, nonces, or raw ledger sequence/checkpoint metadata (`seq`, `covers_seq`, `resolved_seq`; note `proposal_id` is derived as `prop-<seq>`). Every agent connects through a host-side signer (`governor proxy` or `governor signer`) that binds the agent's identity at the transport boundary, authenticates via cryptographic challenge-response, signs mutations (`gov_propose`, `gov_vote`, `gov_escalate`), and verifies server checkpoints locally.
 
 ## Quickstart
 
@@ -21,12 +21,12 @@ governor init --write-template constitution.yaml
 governor up --constitution constitution.yaml
 ```
 
-On first run, `governor` compiles `constitution.yaml`, auto-mints any missing PQC keys, signs Genesis `#0`, and writes `.governor/`:
+On first run, `governor` compiles `constitution.yaml`, auto-mints any missing keypairs for the configured `signature_suite`, signs Genesis `#0`, and writes `.governor/`:
 - `ledger.db` — append-only SQLite WAL event log
-- `keys/` — host-side ML-DSA-65 and SLH-DSA key material
-- `server_pubkey.hex` — pinned server ML-DSA-65 public key
+- `keys/` — host-side signing key material (`ML-DSA-65`/`SLH-DSA` by default, or `ECDSA P-384` with `signature_suite: ecdsa-p384`)
+- `server_pubkey.hex` — pinned server operational public key (`<hex>` for `ML-DSA-65`, or `<alg>:<hex>` for other schemes)
 - `mcp.json` — ready-to-paste `stdio` MCP client config (one entry per agent)
-- `research_manifest.json` — per-agent Unix socket paths and bearer tokens for `governor signer`
+- `research_manifest.json` — `0600`-restricted per-agent Unix socket paths and bearer tokens for `governor signer`
 
 To initialize without starting the server, use `governor init --constitution constitution.yaml` and later run `governor serve --data-dir .governor`.
 
@@ -67,7 +67,7 @@ Agents authenticate to the signer in one of two ways (defined in `.governor/rese
 - **Per-agent Unix socket (Linux/macOS default):** send newline-delimited JSON-RPC 2.0 to `.governor/sockets/<agent_id>.sock`.
 - **Localhost HTTP (`POST http://127.0.0.1:8789/mcp`):** send standard MCP JSON-RPC 2.0 with `Authorization: Bearer <agent_bearer_token>` (pass `--no-sockets` to disable Unix sockets).
 
-Running `--with-signer` inside `governor up` wires live lifecycle events so an expelled agent's listeners and tokens are revoked and its key is zeroized in RAM immediately.
+Running `--with-signer` inside `governor up` wires live lifecycle events so an expelled agent's listeners, active socket connections, and tokens are revoked and its key is zeroized in RAM immediately (and rotated keys are reloaded and re-handshaked automatically).
 
 ## MCP Tools
 
@@ -104,7 +104,7 @@ See the starter template at [`crates/governor-mcp/templates/constitution.yaml`](
 - **Read-only evidence** (pick at most one):
   - `--evidence-dir <dir>` — confined local directory (symlink/traversal protected)
   - `--evidence-base-url <http(s)://...>` — SSRF-safe prefix confinement (redirects disabled)
-- **Effect webhooks** (signed with ML-DSA-65 `DispatchProof`, idempotent via `X-Governor-Command-Id`, retried with exponential backoff):
+- **Effect webhooks** (signed with the server operational key via `DispatchProof`, idempotent via `X-Governor-Command-Id`, retried with exponential backoff):
   - `--escalation-webhook <url>` — for `builtin.escalate`
   - `--sanction-webhook <url>` — for `builtin.sanction`
   - `--handler <handler_id>=<url>` (repeatable) — for `std.external_handler` actions (e.g. `--handler knowledge_library.retract=https://...`)
@@ -114,7 +114,7 @@ Set `--admin-token <token>` or `GOVERNOR_ADMIN_TOKEN` (required if binding non-l
 - `GET /admin/health` — mode, head hash, state root, counts
 - `GET /admin/events` — full ledger event stream (with canonical CBOR hex)
 - `GET /admin/state` — full unredacted state snapshot
-- `GET /admin/checkpoints` — raw SLH-DSA checkpoint records
+- `GET /admin/checkpoints` — raw checkpoint records (`SLH-DSA` or `ECDSA P-384` signed)
 - `GET /admin/verify` — run full ledger verification
 - `GET /admin/alerts` — recent human escalation alerts
 - `GET /admin/revocations` — expulsion revocation receipts

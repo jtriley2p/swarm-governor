@@ -216,6 +216,7 @@ struct StateRootPreimage<'a> {
     head_hash: HashBytes,
     last_timestamp: i64,
     mode: GovernanceMode,
+    paused_at: Option<i64>,
     constitution_hash: Option<HashBytes>,
     org_graph: &'a OrgGraph,
     revoked_pubkeys: &'a BTreeSet<PublicKey>,
@@ -241,6 +242,9 @@ pub struct State {
     pub head_hash: HashBytes,
     pub last_timestamp: i64,
     pub mode: GovernanceMode,
+    /// Timestamp when the current `EmergencyPause` began (used on `EmergencyResume` to shift
+    /// pending proposal/juror deadlines forward by the pause duration).
+    pub paused_at: Option<i64>,
     #[serde(with = "opt_arc_constitution")]
     constitution: Option<Arc<Constitution>>,
     constitution_hash: Option<HashBytes>,
@@ -482,6 +486,8 @@ impl State {
         if self.revoked_pubkeys.contains(pubkey)
             || self.org_graph.contains_pubkey(pubkey)
             || pubkey == &constitution.server_pubkey
+            || pubkey == &constitution.server_checkpoint_pubkey
+            || constitution.human_root_pubkeys.values().any(|rk| rk == pubkey)
         {
             return Err(GovernorError::DuplicateOrRevokedPublicKey);
         }
@@ -564,6 +570,7 @@ impl State {
             head_hash: self.head_hash,
             last_timestamp: self.last_timestamp,
             mode: self.mode,
+            paused_at: self.paused_at,
             constitution_hash: self.constitution_hash,
             org_graph: &self.org_graph,
             revoked_pubkeys: &self.revoked_pubkeys,

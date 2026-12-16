@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use governor_core::payloads::RegisterAgentPayload;
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
-    Effect, ExecutionContext, GovernorError, GroupId, KeyRole, PluginSpec, ProposalState,
-    PublicKey, State, TypedParams, TypedValue, from_cbor, to_canonical_cbor,
+    Effect, ExecutionContext, GovernorError, GroupId, PluginSpec, ProposalState, PublicKey, State,
+    TypedParams, TypedValue, from_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -129,12 +129,6 @@ impl ActionModule for RegisterAgentActionModule {
         let default_alg = state.constitution()?.server_pubkey.alg.as_str();
         let parsed = ParsedRegisterAgentParams::parse(params, default_alg)?;
 
-        if let Some(scheme) = crate::signatures::std_signature_scheme(&parsed.pubkey.alg)
-            && !scheme.supports_role(KeyRole::Agent)
-        {
-            return Err(GovernorError::SignatureAlgorithmMismatch);
-        }
-
         for gid in &parsed.groups {
             if !cfg.allowed_groups.contains(gid) {
                 return Err(GovernorError::ImmutableGraphGuardrail(format!(
@@ -147,6 +141,17 @@ impl ActionModule for RegisterAgentActionModule {
         }
         state.validate_new_agent_pubkey(&parsed.pubkey)?;
         Ok(())
+    }
+
+    fn proposed_agent_pubkeys(
+        &self,
+        state: &State,
+        _spec: &ActionSpec,
+        params: &TypedParams,
+    ) -> Result<Vec<PublicKey>, GovernorError> {
+        let default_alg = state.constitution()?.server_pubkey.alg.as_str();
+        let parsed = ParsedRegisterAgentParams::parse(params, default_alg)?;
+        Ok(vec![parsed.pubkey])
     }
 
     fn execute(

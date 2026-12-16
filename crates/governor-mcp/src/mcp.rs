@@ -600,7 +600,7 @@ async fn handle_tool_call(
 
             match runtime.submit_signed_command(cmd, unix_now_secs()).await {
                 Ok(commit) => {
-                    // Return clean, seq-free acknowledgement to the agent (§6.2).
+                    // Return clean acknowledgement without raw ledger sequence/hash metadata (§6.2).
                     let body = match tool_name {
                         "gov_propose" => json!({
                             "accepted": true,
@@ -895,6 +895,10 @@ async fn admin_auth_middleware(
 
 /// Build the separate human operator / auditor HTTP router (`governor serve --admin-bind ...`).
 pub fn build_admin_router(runtime: Arc<GovernorRuntime>, admin_token: Option<String>) -> Router {
+    let normalized_token = admin_token.and_then(|t| {
+        let trimmed = t.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
     Router::new()
         .route("/admin/health", get(admin_health))
         .route("/admin/events", get(admin_events))
@@ -905,7 +909,7 @@ pub fn build_admin_router(runtime: Arc<GovernorRuntime>, admin_token: Option<Str
         .route("/admin/revocations", get(admin_revocations))
         .route("/admin/command", post(admin_submit_command))
         .layer(middleware::from_fn_with_state(
-            admin_token,
+            normalized_token,
             admin_auth_middleware,
         ))
         .with_state(runtime)
@@ -951,7 +955,56 @@ async fn admin_events(
 async fn admin_state(
     AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
 ) -> McpResult<Json<JsonValue>> {
-    Ok(Json(serde_json::to_value(runtime.state_snapshot().as_ref())?))
+    let snap = runtime.state_snapshot();
+    // Project `State` into JSON-safe maps (converting non-string map keys `EventAuthor` and
+    // `CommandId` into canonical string keys so `serde_json` succeeds on every initialized state).
+    let author_nonces: BTreeMap<String, u64> = snap
+        .author_nonces
+        .iter()
+        .map(|(author, &nonce)| (author.to_string(), nonce))
+        .collect();
+    let pending_effects: BTreeMap<String, &governor_core::PendingEffect> = snap
+        .pending_effects
+        .iter()
+        .map(|(cmd_id, eff)| (cmd_id.to_string(), eff))
+        .collect();
+    let resolved_proposals: BTreeMap<String, &governor_core::ProposalState> = snap
+        .resolved_proposals()
+        .map(|(pid, prop)| (pid.as_str().to_owned(), prop))
+        .collect();
+    let recent_checkpoints: Vec<String> = snap
+        .recent_checkpoints
+        .iter()
+        .map(|h| hex::encode(h.0))
+        .collect();
+    let module_state: BTreeMap<String, String> = snap
+        .module_state
+        .iter()
+        .map(|(k, v)| (k.clone(), hex::encode(v.as_slice())))
+        .collect();
+    let state_root_hash_hex = snap.state_root_hash().map(hex::encode).unwrap_or_default();
+
+    Ok(Json(json!({
+        "last_seq": snap.last_seq,
+        "head_hash_hex": hex::encode(snap.head_hash.0),
+        "state_root_hash_hex": state_root_hash_hex,
+        "last_timestamp": snap.last_timestamp,
+        "mode": snap.mode,
+        "paused_at": snap.paused_at,
+        "constitution": snap.constitution().ok(),
+        "constitution_hash_hex": snap.constitution_hash().map(hex::encode),
+        "org_graph": snap.org_graph,
+        "revoked_pubkeys": snap.revoked_pubkeys,
+        "author_nonces": author_nonces,
+        "recent_checkpoints": recent_checkpoints,
+        "last_checkpoint_id": snap.last_checkpoint_id,
+        "pending_proposals": snap.pending_proposals,
+        "resolved_proposals": resolved_proposals,
+        "resolved_proposals_digest_hex": hex::encode(snap.resolved_proposals_digest()),
+        "escalation_history": snap.escalation_history,
+        "pending_effects": pending_effects,
+        "module_state_cbor_hex": module_state,
+    })))
 }
 
 async fn admin_checkpoints(

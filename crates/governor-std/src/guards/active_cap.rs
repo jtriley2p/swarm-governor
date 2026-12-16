@@ -34,6 +34,16 @@ impl ActiveProposalCapConfig {
     pub fn spec(max_active: u32) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(GUARD_ACTIVE_PROPOSAL_CAP, &Self { max_active })
     }
+
+    pub fn validate(&self) -> Result<(), GovernorError> {
+        if self.max_active == 0 {
+            return Err(GovernorError::InvalidPluginConfig {
+                plugin: GUARD_ACTIVE_PROPOSAL_CAP.to_owned(),
+                message: "max_active must be >= 1".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Standard active-proposal-cap [`ProposalGuard`].
@@ -55,6 +65,7 @@ impl ProposalGuard for ActiveProposalCapGuard {
                     message: e.to_string(),
                 })?
         };
+        cfg.validate()?;
         Ok(CanonicalBytes(to_canonical_cbor(&cfg)?))
     }
 
@@ -64,12 +75,12 @@ impl ProposalGuard for ActiveProposalCapGuard {
         _action_ctx: Option<(&ActionType, &ActionSpec)>,
         cfg: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let _: ActiveProposalCapConfig =
+        let parsed: ActiveProposalCapConfig =
             from_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
             })?;
-        Ok(())
+        parsed.validate()
     }
 
     fn on_propose(

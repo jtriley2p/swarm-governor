@@ -16,7 +16,7 @@ use crate::math::{Ratio, Weight};
 use crate::state::{ProposalState, ResolvedOutcome, State};
 use crate::types::{
     ActionCommand, ActionType, AgentId, CanonicalBytes, Effect, Hash, PendingEffect, ProposalId,
-    TypedParams,
+    PublicKey, TypedParams,
 };
 use crate::voting::PolicyOutcome;
 
@@ -325,6 +325,19 @@ pub trait ActionModule: Send + Sync {
         proposer: &AgentId,
         params: &TypedParams,
     ) -> Result<(), GovernorError>;
+
+    /// Return any candidate agent public keys introduced by this proposal so `GovernorEngine`
+    /// can validate them against registered [`crate::SignatureScheme`]s (`KeyRole::Agent`) at
+    /// proposal admission time rather than failing at execution time.
+    fn proposed_agent_pubkeys(
+        &self,
+        state: &State,
+        spec: &ActionSpec,
+        params: &TypedParams,
+    ) -> Result<Vec<PublicKey>, GovernorError> {
+        let _ = (state, spec, params);
+        Ok(Vec::new())
+    }
 
     /// Return any unconditional voter exclusions enforced by this module
     /// (e.g., `std.sanction` always excludes `params.target_agent`).

@@ -597,12 +597,15 @@ impl FileKeyBackend {
     }
 
     fn read_seed_file(path: &Path) -> McpResult<SigningKeySeed> {
-        let data = fs::read(path).map_err(|e| {
+        let mut data = fs::read(path).map_err(|e| {
             McpError::Key(format!("failed to read key file `{}`: {e}", path.display()))
         })?;
-        let rec: KeyFileRecord = serde_json::from_slice(&data)?;
+        let parsed_rec: Result<KeyFileRecord, _> = serde_json::from_slice(&data);
+        data.zeroize();
+        let mut rec = parsed_rec?;
         let mut raw = hex::decode(&rec.seed_hex)
             .map_err(|e| McpError::Key(format!("invalid seed_hex: {e}")))?;
+        rec.seed_hex.zeroize();
 
         let parsed = match rec.alg.as_str() {
             ALG_ML_DSA_65 => {
@@ -625,7 +628,15 @@ impl FileKeyBackend {
             ))),
         };
         raw.zeroize();
-        parsed
+        let seed = parsed?;
+        let expected_pk_hex = hex::encode(seed.public_key().as_bytes());
+        if !rec.pubkey_hex.eq_ignore_ascii_case(&expected_pk_hex) {
+            return Err(McpError::Key(format!(
+                "corrupted key file `{}`: pubkey_hex does not match derived seed public key",
+                path.display()
+            )));
+        }
+        Ok(seed)
     }
 
     fn read_operational_seed(path: &Path, label: &str) -> McpResult<SigningKeySeed> {
@@ -1042,6 +1053,7 @@ impl DispatchProof {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationReceipt {
     pub agent_id: AgentId,
+    pub pubkey_alg: String,
     pub pubkey_hex: String,
     pub revoked_seq: u64,
     pub timestamp: i64,
@@ -1077,11 +1089,54 @@ impl RevocationReceipt {
         )?;
         Ok(Self {
             agent_id,
+            pubkey_alg: pubkey.alg().to_owned(),
             pubkey_hex: hex::encode(pubkey.as_bytes()),
             revoked_seq,
             timestamp,
             signature_hex,
         })
+    }
+
+    pub fn verify(&self, server_pubkey: &PublicKey) -> McpResult<()> {
+        let pk_bytes = hex::decode(&self.pubkey_hex)
+            .map_err(|e| McpError::Auth(format!("invalid revocation pubkey_hex: {e}")))?;
+        let pubkey = PublicKey::new(self.pubkey_alg.clone(), pk_bytes);
+        verify_cbor_operational(
+            &RevocationReceiptInput {
+                domain: REVOCATION_RECEIPT_DOMAIN,
+                agent_id: &self.agent_id,
+                pubkey: &pubkey,
+                revoked_seq: self.revoked_seq,
+                timestamp: self.timestamp,
+            },
+            &self.signature_hex,
+            server_pubkey,
+            "revocation receipt verification failed",
+            None,
+        )
+    }
+
+    pub fn verify_with(
+        &self,
+        server_pubkey: &PublicKey,
+        engine: &GovernorEngine,
+    ) -> McpResult<()> {
+        let pk_bytes = hex::decode(&self.pubkey_hex)
+            .map_err(|e| McpError::Auth(format!("invalid revocation pubkey_hex: {e}")))?;
+        let pubkey = PublicKey::new(self.pubkey_alg.clone(), pk_bytes);
+        verify_cbor_operational(
+            &RevocationReceiptInput {
+                domain: REVOCATION_RECEIPT_DOMAIN,
+                agent_id: &self.agent_id,
+                pubkey: &pubkey,
+                revoked_seq: self.revoked_seq,
+                timestamp: self.timestamp,
+            },
+            &self.signature_hex,
+            server_pubkey,
+            "revocation receipt verification failed",
+            Some(engine),
+        )
     }
 }
 

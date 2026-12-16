@@ -299,15 +299,25 @@ impl Constitution {
         if let Some(q) = self.defaults.quorum {
             q.validate()?;
         }
-        if let Some(0) = self.defaults.overrides.ttl {
+        if let Some(ttl) = self.defaults.overrides.ttl
+            && (ttl == 0 || ttl > i64::MAX as u64)
+        {
             return Err(GovernorError::InvalidConstitution(
-                "defaults.ttl must be > 0".into(),
+                "defaults.ttl must satisfy 0 < ttl <= i64::MAX".into(),
+            ));
+        }
+        if let Some(tr) = self.defaults.overrides.t_replace
+            && tr > i64::MAX as u64
+        {
+            return Err(GovernorError::InvalidConstitution(
+                "defaults.t_replace must be <= i64::MAX".into(),
             ));
         }
         let rate = self.escalation_rate_limit();
-        if rate.max_count == 0 || rate.window_secs == 0 {
+        if rate.max_count == 0 || rate.window_secs == 0 || rate.window_secs > i64::MAX as u64 {
             return Err(GovernorError::InvalidConstitution(
-                "escalation_rate_limit max_count and window_secs must be > 0".into(),
+                "escalation_rate_limit max_count must be > 0 and 0 < window_secs <= i64::MAX"
+                    .into(),
             ));
         }
 
@@ -330,12 +340,19 @@ impl Constitution {
         // Validate Genesis OrgGraph invariants.
         self.swarm_graph_genesis.validate(max_weight)?;
 
-        // Ensure server_pubkey does not collide with any agent pubkey.
-        if self
-            .swarm_graph_genesis
-            .contains_pubkey(&self.server_pubkey)
-        {
+        // Enforce pairwise public key uniqueness across ALL roles (HumanRoot, ServerOperational,
+        // ServerCheckpoint, and Genesis Agents) to prevent cross-role key reuse (e.g. under ecdsa-p384).
+        let mut all_pks: BTreeSet<&PublicKey> = seen_root_pks;
+        if !all_pks.insert(&self.server_pubkey) {
             return Err(GovernorError::DuplicateOrRevokedPublicKey);
+        }
+        if !all_pks.insert(&self.server_checkpoint_pubkey) {
+            return Err(GovernorError::DuplicateOrRevokedPublicKey);
+        }
+        for node in self.swarm_graph_genesis.agents.values() {
+            if !all_pks.insert(&node.pubkey) {
+                return Err(GovernorError::DuplicateOrRevokedPublicKey);
+            }
         }
 
         // Validate every registered action structurally.
@@ -405,9 +422,18 @@ impl Constitution {
             }
         }
 
-        if let Some(0) = spec.overrides.ttl {
+        if let Some(ttl) = spec.overrides.ttl
+            && (ttl == 0 || ttl > i64::MAX as u64)
+        {
             return Err(GovernorError::InvalidConstitution(format!(
-                "action `{action_type}` ttl must be > 0"
+                "action `{action_type}` ttl must satisfy 0 < ttl <= i64::MAX"
+            )));
+        }
+        if let Some(tr) = spec.overrides.t_replace
+            && tr > i64::MAX as u64
+        {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "action `{action_type}` t_replace must be <= i64::MAX"
             )));
         }
 

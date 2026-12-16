@@ -239,22 +239,66 @@ async fn run() -> McpResult<()> {
                     agents = summary.agent_ids.len(),
                     "initialized new governance workspace"
                 );
+            } else {
+                warn!(
+                    constitution = %constitution.display(),
+                    data_dir = %serve.data_dir.display(),
+                    "existing ledger.db found; booting from persisted Genesis #0 and ignoring --constitution"
+                );
             }
             let runtime = build_runtime(engine, &serve, SchedulerConfig::default())?;
 
             if with_signer {
                 let manifest_path = serve.data_dir.join("research_manifest.json");
                 let keys_dir = serve.data_dir.join("keys");
-                let signer = build_signer_from_manifest(&manifest_path, &keys_dir, !no_sockets)?;
-                // Wire in-process lifecycle broadcast for immediate Expel zeroization.
+                let initial_state = runtime.state_snapshot();
+                let signer = build_signer_from_manifest(
+                    &manifest_path,
+                    &keys_dir,
+                    !no_sockets,
+                    Some(&initial_state),
+                )?;
+                // Wire in-process lifecycle broadcast for immediate Expel zeroization and KeyRotated reload.
                 let mut rx = runtime.subscribe_lifecycle();
                 let signer_watch = Arc::clone(&signer);
+                let runtime_watch = Arc::clone(&runtime);
+                let keys_dir_watch = keys_dir.clone();
                 tokio::spawn(async move {
-                    while let Ok(notice) = rx.recv().await {
-                        if let governor_mcp::AgentLifecycleNotice::Expelled { agent_id, .. } =
-                            notice
-                        {
-                            let _ = signer_watch.revoke_and_zeroize_agent(&agent_id);
+                    loop {
+                        match rx.recv().await {
+                            Ok(governor_mcp::AgentLifecycleNotice::Expelled {
+                                agent_id, ..
+                            }) => {
+                                let _ = signer_watch.revoke_and_zeroize_agent(&agent_id);
+                            }
+                            Ok(governor_mcp::AgentLifecycleNotice::KeyRotated {
+                                agent_id, ..
+                            }) => {
+                                match FileKeyBackend::new(&keys_dir_watch)
+                                    .and_then(|fk| fk.get_agent_key(&agent_id))
+                                {
+                                    Ok(new_seed) => {
+                                        if let Err(e) =
+                                            signer_watch.rotate_agent_key(&agent_id, new_seed).await
+                                        {
+                                            warn!(agent_id = %agent_id, error = %e, "signer key rotation re-handshake failed");
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(agent_id = %agent_id, error = %e, "failed reloading rotated agent key from disk");
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!(skipped, "lifecycle watcher lagged; reconciling expelled agents against live state");
+                                let snap = runtime_watch.state_snapshot();
+                                for (aid, node) in &snap.org_graph.agents {
+                                    if node.status.is_expelled() {
+                                        let _ = signer_watch.revoke_and_zeroize_agent(aid);
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 });
@@ -273,6 +317,7 @@ async fn run() -> McpResult<()> {
             checkpoint_every,
             checkpoint_interval_secs,
         } => {
+            validate_admin_bind(serve.admin_bind, serve.admin_token.as_deref())?;
             let scheduler_cfg = SchedulerConfig {
                 checkpoint_every_n_events: checkpoint_every,
                 checkpoint_interval_secs,
@@ -314,7 +359,7 @@ async fn run() -> McpResult<()> {
             http_bind,
             no_sockets,
         } => {
-            let signer = build_signer_from_manifest(&manifest, &keys_dir, !no_sockets)?;
+            let signer = build_signer_from_manifest(&manifest, &keys_dir, !no_sockets, None)?;
             let router = signer.build_http_router();
             let listener = tokio::net::TcpListener::bind(http_bind).await?;
             info!(addr = %http_bind, "governor signer listening");
@@ -424,6 +469,7 @@ fn build_signer_from_manifest(
     manifest_path: &Path,
     keys_dir: &Path,
     enable_sockets: bool,
+    live_state: Option<&governor_core::State>,
 ) -> McpResult<Arc<MultiplexedSigner>> {
     let raw = fs::read_to_string(manifest_path)?;
     let manifest: ResearchManifest = serde_json::from_str(&raw)?;
@@ -432,11 +478,21 @@ fn build_signer_from_manifest(
     let server_pubkey = public_key_from_alg_and_bytes(&manifest.server_pubkey_alg, pk_bytes)?;
 
     let file_keys = FileKeyBackend::new(keys_dir)?;
-    let pool = Arc::new(file_keys.load_agents_into_memory()?);
+    let pool = Arc::new(governor_mcp::InMemoryKeyBackend::new());
     let signer = MultiplexedSigner::new(manifest.server_url, server_pubkey, Arc::clone(&pool));
 
     for entry in manifest.agents {
-        let seed = pool.get_agent_key(&entry.agent_id)?;
+        if let Some(st) = live_state
+            && st
+                .org_graph
+                .agents
+                .get(&entry.agent_id)
+                .is_some_and(|n| n.status.is_expelled())
+        {
+            info!(agent_id = %entry.agent_id, "skipping already-expelled agent in signer startup");
+            continue;
+        }
+        let seed = file_keys.get_agent_key(&entry.agent_id)?;
         let sock = enable_sockets.then_some(entry.socket_path);
         signer.register_agent(entry.agent_id, seed, Some(entry.bearer_token), sock)?;
     }

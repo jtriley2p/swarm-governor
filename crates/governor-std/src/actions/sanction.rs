@@ -82,10 +82,10 @@ impl SanctionGenesisConfig {
             });
         }
         let (min_s, max_s) = self.suspend_duration_bounds;
-        if min_s == 0 || min_s > max_s {
+        if min_s == 0 || min_s > max_s || max_s > i64::MAX as u64 {
             return Err(GovernorError::InvalidPluginConfig {
                 plugin: ACTION_SANCTION.to_owned(),
-                message: "suspend_duration_bounds must satisfy 0 < min <= max".into(),
+                message: "suspend_duration_bounds must satisfy 0 < min <= max <= i64::MAX".into(),
             });
         }
         Ok(())
@@ -258,14 +258,34 @@ impl ActionModule for SanctionActionModule {
         }
         match spec.params_schema.get("mode") {
             Some(ParamFieldSpec {
-                ty: ParamType::Enum { .. },
+                ty: ParamType::Enum { variants },
                 required: true,
-            }) => {}
+            }) => {
+                if variants.is_empty() {
+                    return Err(GovernorError::InvalidConstitution(format!(
+                        "std.sanction action `{action_type}` `mode` enum must declare at least one variant"
+                    )));
+                }
+                for v in variants {
+                    SanctionMode::from_str_variant(v).map_err(|_| {
+                        GovernorError::InvalidConstitution(format!(
+                            "std.sanction action `{action_type}` `mode` enum has invalid variant `{v}`"
+                        ))
+                    })?;
+                }
+            }
             _ => {
                 return Err(GovernorError::InvalidConstitution(format!(
                     "std.sanction action `{action_type}` must declare required `mode: Enum`"
                 )));
             }
+        }
+        if let Some(dur) = spec.params_schema.get("duration_secs")
+            && !matches!(dur.ty, ParamType::U64 { .. })
+        {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "std.sanction action `{action_type}` `duration_secs` must have type U64"
+            )));
         }
         Ok(())
     }
@@ -413,10 +433,9 @@ impl ActionModule for SanctionActionModule {
                 ACTION_SANCTION,
                 CanonicalBytes(to_canonical_cbor(&mod_state)?),
             );
+            // Emit an ActionCommand outbox entry for external enforcement hooks only when applied.
+            ctx.emit_proposal_action(state, proposal, "builtin.sanction", 0, effects)?;
         }
-
-        // Also emit an ActionCommand outbox entry for external enforcement hooks.
-        ctx.emit_proposal_action(state, proposal, "builtin.sanction", 0, effects)?;
         Ok(())
     }
 

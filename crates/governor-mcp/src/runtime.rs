@@ -21,8 +21,9 @@ use governor_core::payloads::{
 use governor_core::{
     ActionCommand, ActionSpec, AgentId, AgentStatus, CanonicalBytes, CheckpointBody, CommandId,
     Effect, EvalContext, Event, EventAuthor, EventKind, GovernanceMode, GovernorEngine, Hash,
-    JurorReplacementReason, LeafState, ProposalId, PublicKey, SignedCommand, State, SubPolicyId,
-    canonical_hash, event_hash, from_cbor, rank_sortition_candidates, to_canonical_cbor,
+    JurorReplacementReason, LeafState, PolicyOutcome, ProposalId, PublicKey, SignedCommand, State,
+    SubPolicyId, canonical_hash, event_hash, from_cbor, rank_sortition_candidates,
+    to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -94,9 +95,18 @@ struct CommitOutcome {
 #[derive(Debug, Clone)]
 struct CheckpointState {
     header: AgentCheckpointHeader,
-    covers_seq: u64,
+    /// Sequence number of the `Checkpoint` event itself (`0` for Genesis #0).
+    /// Used to detect whether any new events occurred since the last checkpoint.
+    checkpoint_event_seq: u64,
     timestamp: i64,
 }
+
+/// Maximum pending auth challenges held in memory to prevent unauthenticated memory DoS.
+const MAX_PENDING_CHALLENGES: usize = 1024;
+/// Maximum concurrent sessions kept per agent (oldest evicted first).
+const MAX_SESSIONS_PER_AGENT: usize = 8;
+/// Default authenticated MCP session lifetime in seconds (24 hours).
+const SESSION_TTL_SECS: i64 = 86_400;
 
 /// Outstanding ML-DSA-65 session handshake challenge.
 #[derive(Debug, Clone)]
@@ -125,6 +135,17 @@ struct SessionManager {
 impl SessionManager {
     fn issue_challenge(&mut self, agent_id: AgentId, now: i64) -> McpResult<(String, Hash, i64)> {
         self.challenges.retain(|_, c| c.expires_at > now);
+        // Keep at most one active challenge per agent and cap total table size against DoS.
+        self.challenges.retain(|_, c| c.agent_id != agent_id);
+        if self.challenges.len() >= MAX_PENDING_CHALLENGES
+            && let Some(oldest_key) = self
+                .challenges
+                .iter()
+                .min_by_key(|(_, c)| c.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.challenges.remove(&oldest_key);
+        }
         let challenge_id = hex::encode(random_bytes::<16>()?);
         let challenge = random_bytes::<32>()?;
         let expires_at = now.saturating_add(120);
@@ -176,9 +197,30 @@ impl SessionManager {
             &agent.pubkey,
         )?;
 
-        // Prune stale pre-rotation sessions for this agent now that re-handshake succeeded.
-        self.sessions
-            .retain(|_, s| !(&s.agent_id == agent_id && s.needs_rehandshake));
+        // Prune expired sessions and stale pre-rotation sessions for this agent.
+        self.sessions.retain(|_, s| {
+            now.saturating_sub(s.created_at) <= SESSION_TTL_SECS
+                && !(&s.agent_id == agent_id && s.needs_rehandshake)
+        });
+        // Enforce bounded concurrent sessions per agent.
+        while self
+            .sessions
+            .values()
+            .filter(|s| &s.agent_id == agent_id)
+            .count()
+            >= MAX_SESSIONS_PER_AGENT
+        {
+            let Some(oldest_tok) = self
+                .sessions
+                .iter()
+                .filter(|(_, s)| &s.agent_id == agent_id)
+                .min_by_key(|(_, s)| s.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.sessions.remove(&oldest_tok);
+        }
 
         let session_token = hex::encode(random_bytes::<32>()?);
         let session = AgentSession {
@@ -192,11 +234,14 @@ impl SessionManager {
         Ok(session)
     }
 
-    fn validate_session(&self, state: &State, token: &str) -> McpResult<AgentId> {
+    fn validate_session(&self, state: &State, token: &str, now: i64) -> McpResult<AgentId> {
         let session = self
             .sessions
             .get(token)
             .ok_or_else(|| McpError::Auth("invalid or terminated MCP session token".into()))?;
+        if now.saturating_sub(session.created_at) > SESSION_TTL_SECS {
+            return Err(McpError::Auth("MCP session expired; re-authenticate".into()));
+        }
         let agent = state
             .org_graph
             .agents
@@ -269,6 +314,7 @@ pub struct GovernorRuntime {
     scheduler_cfg: SchedulerConfig,
     exhausted_alerts_sent: Mutex<BTreeSet<(ProposalId, SubPolicyId)>>,
     in_flight_dispatches: Mutex<BTreeSet<CommandId>>,
+    pending_effect_state_roots: Mutex<BTreeMap<CommandId, Hash>>,
     lifecycle_tx: broadcast::Sender<AgentLifecycleNotice>,
 }
 
@@ -308,8 +354,11 @@ impl GovernorRuntime {
 
         // Reconstruct initial compact agent checkpoint header from the latest Checkpoint event
         // (or Genesis #0 event_hash with checkpoint_id = 0 if no Checkpoint event has run yet).
-        let mut last_cp_covers_seq = 0u64;
-        let mut last_cp_ts = state.last_timestamp;
+        let mut last_cp_event_seq = 0u64;
+        let mut last_cp_ts = events
+            .first()
+            .map(|e| e.timestamp)
+            .unwrap_or(state.last_timestamp);
         let mut last_cp_id = 0u64;
         let mut last_cp_hash = state
             .latest_checkpoint_hash()
@@ -318,11 +367,40 @@ impl GovernorRuntime {
         for ev in events.iter().rev() {
             if ev.command.kind == EventKind::Checkpoint {
                 let body: CheckpointBody = from_cbor(ev.command.payload.as_slice())?;
-                last_cp_covers_seq = body.covers_seq;
+                last_cp_event_seq = ev.seq;
                 last_cp_ts = ev.timestamp;
                 last_cp_id = body.checkpoint_id;
                 last_cp_hash = canonical_hash(&body)?;
                 break;
+            }
+        }
+
+        // Reconstruct exact resolving_seq state_root_hash for any unacknowledged pending effects
+        // so crash-recovered DispatchProofs bind to the exact resolving state root.
+        let mut recovered_roots = BTreeMap::new();
+        if !state.pending_effects.is_empty() {
+            let needed_seqs: BTreeSet<u64> = state
+                .pending_effects
+                .values()
+                .map(|p| p.command.resolving_seq)
+                .collect();
+            let max_needed = needed_seqs.iter().copied().max().unwrap_or(0);
+            let mut replay = State::uninitialized();
+            let mut seq_to_root = BTreeMap::new();
+            for ev in &events {
+                if ev.seq > max_needed {
+                    break;
+                }
+                let (next, _) = engine.apply_event(&replay, ev)?;
+                replay = next;
+                if needed_seqs.contains(&ev.seq) {
+                    seq_to_root.insert(ev.seq, replay.state_root_hash()?);
+                }
+            }
+            for (cmd_id, pending) in &state.pending_effects {
+                if let Some(&root) = seq_to_root.get(&pending.command.resolving_seq) {
+                    recovered_roots.insert(*cmd_id, root);
+                }
             }
         }
 
@@ -342,12 +420,13 @@ impl GovernorRuntime {
             sessions: RwLock::new(SessionManager::default()),
             checkpoint: RwLock::new(CheckpointState {
                 header,
-                covers_seq: last_cp_covers_seq,
+                checkpoint_event_seq: last_cp_event_seq,
                 timestamp: last_cp_ts,
             }),
             scheduler_cfg,
             exhausted_alerts_sent: Mutex::new(BTreeSet::new()),
             in_flight_dispatches: Mutex::new(BTreeSet::new()),
+            pending_effect_state_roots: Mutex::new(recovered_roots),
             lifecycle_tx,
         }))
     }
@@ -426,7 +505,10 @@ impl GovernorRuntime {
 
     pub fn authenticate_session(&self, token: &str) -> McpResult<AgentId> {
         let st = self.state_snapshot();
-        self.sessions.read().unwrap().validate_session(&st, token)
+        self.sessions
+            .read()
+            .unwrap()
+            .validate_session(&st, token, unix_now_secs())
     }
 
     // -----------------------------------------------------------------------
@@ -468,12 +550,21 @@ impl GovernorRuntime {
             cmd_id,
         };
 
-        let state_root = match self.state_snapshot().state_root_hash() {
-            Ok(h) => h,
-            Err(e) => {
-                error!(command_id = %cmd_id, error = %e, "failed computing state_root_hash for DispatchProof");
-                return;
-            }
+        let cached_root = self
+            .pending_effect_state_roots
+            .lock()
+            .unwrap()
+            .get(&cmd_id)
+            .copied();
+        let state_root = match cached_root {
+            Some(h) => h,
+            None => match self.state_snapshot().state_root_hash() {
+                Ok(h) => h,
+                Err(e) => {
+                    error!(command_id = %cmd_id, error = %e, "failed computing state_root_hash for DispatchProof");
+                    return;
+                }
+            },
         };
         let proof = match DispatchProof::sign(&cmd, state_root, &self.server_op_key) {
             Ok(p) => p,
@@ -505,6 +596,11 @@ impl GovernorRuntime {
                 error = %e,
                 "failed recording ActionOutcome event (may already be cleared)"
             );
+        } else {
+            self.pending_effect_state_roots
+                .lock()
+                .unwrap()
+                .remove(&cmd_id);
         }
     }
 
@@ -542,9 +638,20 @@ impl GovernorRuntime {
             )?;
             Some(CheckpointState {
                 header,
-                covers_seq: body.covers_seq,
+                checkpoint_event_seq: event.seq,
                 timestamp: event.timestamp,
             })
+        } else {
+            None
+        };
+
+        // Precompute exact state_root_hash at `resolving_seq` for any newly emitted ActionCommands
+        // before committing so DispatchProof binds strictly to the resolving state root.
+        let dispatch_state_root = if effects
+            .iter()
+            .any(|e| matches!(e, Effect::DispatchAction(_)))
+        {
+            Some(next_state.state_root_hash()?)
         } else {
             None
         };
@@ -552,10 +659,8 @@ impl GovernorRuntime {
         // Durable WAL append BEFORE updating in-memory state.
         let ev_hash = self.store.append_event(&event)?;
 
-        let proposal_resolved = current
-            .pending_proposals
-            .keys()
-            .any(|pid| next_state.resolved_proposal(pid).is_some());
+        let proposal_resolved =
+            next_state.resolved_proposals_len() > current.resolved_proposals_len();
         let resumed_from_pause = current.mode == GovernanceMode::Paused
             && next_state.mode == GovernanceMode::Active;
         let sanctioned_agents_changed = next_state.org_graph.agents.iter().any(|(aid, na)| {
@@ -629,6 +734,12 @@ impl GovernorRuntime {
                     );
                 }
                 Effect::DispatchAction(action_cmd) => {
+                    if let Some(root) = dispatch_state_root {
+                        self.pending_effect_state_roots
+                            .lock()
+                            .unwrap()
+                            .insert(action_cmd.command_id, root);
+                    }
                     if !paused_now {
                         to_dispatch.push(action_cmd.clone());
                     }
@@ -684,6 +795,9 @@ impl GovernorRuntime {
 
         if outcome.resumed_from_pause {
             self.spawn_pending_effect_recovery();
+            let _ = self
+                .replace_eligible_jurors(outcome.result.event.timestamp, true)
+                .await;
         }
 
         // Immediate VoterSanctioned replacement for any unvoted sortition juror (§4.3).
@@ -696,8 +810,8 @@ impl GovernorRuntime {
         // Post-resolution or event-count-threshold SLH-DSA Checkpoint (§6.2).
         if outcome.result.event.command.kind != EventKind::Checkpoint {
             let last_seq = self.state_snapshot().last_seq;
-            let last_covers = self.checkpoint.read().unwrap().covers_seq;
-            let delta = last_seq.saturating_sub(last_covers);
+            let last_cp_seq = self.checkpoint.read().unwrap().checkpoint_event_seq;
+            let delta = last_seq.saturating_sub(last_cp_seq);
             if outcome.proposal_resolved
                 || (self.scheduler_cfg.checkpoint_every_n_events > 0
                     && delta >= self.scheduler_cfg.checkpoint_every_n_events)
@@ -725,7 +839,13 @@ impl GovernorRuntime {
                 .replace_eligible_jurors(outcome.result.event.timestamp, true)
                 .await;
         }
-        if outcome.proposal_resolved {
+        let last_seq = self.state_snapshot().last_seq;
+        let last_cp_seq = self.checkpoint.read().unwrap().checkpoint_event_seq;
+        let delta = last_seq.saturating_sub(last_cp_seq);
+        if outcome.proposal_resolved
+            || (self.scheduler_cfg.checkpoint_every_n_events > 0
+                && delta >= self.scheduler_cfg.checkpoint_every_n_events)
+        {
             let _ = self.emit_checkpoint(outcome.result.event.timestamp).await;
         }
         Ok(outcome.result)
@@ -809,39 +929,42 @@ impl GovernorRuntime {
             }
         }
 
-        // 2. Replace silent or sanctioned unvoted sortition jurors (`JurorReplaced`).
-        summary.jurors_replaced += self.replace_eligible_jurors(now, false).await?;
+        // 2 & 3. Skip juror replacement and proposal expiry while governance is Paused.
+        if self.state_snapshot().mode == GovernanceMode::Active {
+            // 2. Replace silent or sanctioned unvoted sortition jurors (`JurorReplaced`).
+            summary.jurors_replaced += self.replace_eligible_jurors(now, false).await?;
 
-        // 3. Expire proposals past `stage_expires_at` (`ProposalExpired`).
-        let expired_proposals: Vec<ProposalId> = {
-            let st = self.state_snapshot();
-            st.pending_proposals
-                .values()
-                .filter(|p| now >= p.stage_expires_at)
-                .map(|p| p.id.clone())
-                .collect()
-        };
-        for proposal_id in expired_proposals {
-            if self
-                .submit_server_operational(
-                    EventKind::ProposalExpired,
-                    &ProposalExpiredPayload { proposal_id },
-                    now,
-                )
-                .await
-                .is_ok()
-            {
-                summary.proposals_expired += 1;
+            // 3. Expire proposals past `stage_expires_at` (`ProposalExpired`).
+            let expired_proposals: Vec<ProposalId> = {
+                let st = self.state_snapshot();
+                st.pending_proposals
+                    .values()
+                    .filter(|p| now >= p.stage_expires_at)
+                    .map(|p| p.id.clone())
+                    .collect()
+            };
+            for proposal_id in expired_proposals {
+                if self
+                    .submit_server_operational(
+                        EventKind::ProposalExpired,
+                        &ProposalExpiredPayload { proposal_id },
+                        now,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    summary.proposals_expired += 1;
+                }
             }
         }
 
-        // 4. Periodic SLH-DSA checkpoint if interval elapsed and new events exist.
+        // 4. Periodic checkpoint ONLY if at least one non-checkpoint event occurred since the last checkpoint.
         let last_seq = self.state_snapshot().last_seq;
-        let (last_covers, last_cp_at) = {
+        let (last_cp_seq, last_cp_at) = {
             let cp = self.checkpoint.read().unwrap();
-            (cp.covers_seq, cp.timestamp)
+            (cp.checkpoint_event_seq, cp.timestamp)
         };
-        if last_seq > last_covers
+        if last_seq > last_cp_seq
             && self.scheduler_cfg.checkpoint_interval_secs > 0
             && now.saturating_sub(last_cp_at) >= self.scheduler_cfg.checkpoint_interval_secs
             && self.emit_checkpoint(now).await.is_ok()
@@ -863,6 +986,9 @@ impl GovernorRuntime {
         loop {
             let next_action = {
                 let st = self.state_snapshot();
+                if st.mode == GovernanceMode::Paused {
+                    return Ok(replaced_count);
+                }
                 let constitution = st.constitution()?;
                 let mut alerted = self.exhausted_alerts_sent.lock().unwrap();
                 // Prune alert deduplication keys for resolved proposals.
@@ -964,6 +1090,9 @@ fn find_next_juror_replacement(
         let t_replace = constitution.resolved_t_replace(spec) as i64;
 
         for (sub_id, leaf_state) in proposal.active_leaves() {
+            if leaf_state.outcome != PolicyOutcome::Pending {
+                continue;
+            }
             let Some(ref sort) = leaf_state.sortition else {
                 continue;
             };

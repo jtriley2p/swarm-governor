@@ -62,12 +62,15 @@ impl VotingRulePlugin for ConsensusRule {
     }
 
     fn compile_config(&self, raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
-        let cfg: ConsensusConfig =
+        let cfg: ConsensusConfig = if raw.is_null() {
+            ConsensusConfig::new(None, Ratio::ZERO)
+        } else {
             raw.deserialize_into()
                 .map_err(|e| GovernorError::InvalidPluginConfig {
                     plugin: self.id().to_owned(),
                     message: e.to_string(),
-                })?;
+                })?
+        };
         cfg.validate()?;
         Ok(CanonicalBytes(to_canonical_cbor(&cfg)?))
     }

@@ -3,7 +3,8 @@
 //! workspace bootstrapper (`governor init` / `governor up`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use governor_core::payloads::GenesisPayload;
@@ -178,6 +179,86 @@ struct RawConstitution {
     actions: BTreeMap<ActionType, RawAction>,
 }
 
+/// YAML-facing weight deserialization wrapper: treats bare whole integers (`3`) as
+/// whole weights (`Weight::from_int(3)` == `3.0`), quoted decimal strings (`"1.5"`, `"10.0"`)
+/// via `Weight::parse_decimal`, and strictly rejects floats.
+#[derive(Debug, Clone, Copy)]
+struct YamlWeight(Weight);
+
+impl<'de> Deserialize<'de> for YamlWeight {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, Visitor};
+        struct YamlWeightVisitor;
+
+        impl<'de> Visitor<'de> for YamlWeightVisitor {
+            type Value = YamlWeight;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-negative whole integer weight (e.g. 3) or exact decimal string (e.g. \"1.5\")")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Weight::from_int(v)
+                    .map(YamlWeight)
+                    .ok_or_else(|| E::custom(format!("weight integer `{v}` overflows fixed-point scale")))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                let u = u64::try_from(v)
+                    .map_err(|_| E::custom(format!("weight must be non-negative, got {v}")))?;
+                self.visit_u64(u)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Weight::parse_decimal(v).map(YamlWeight).map_err(E::custom)
+            }
+
+            fn visit_f32<E: de::Error>(self, _v: f32) -> Result<Self::Value, E> {
+                Err(E::custom("floating-point values are forbidden in Weight"))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Err(E::custom("floating-point values are forbidden in Weight"))
+            }
+        }
+
+        deserializer.deserialize_any(YamlWeightVisitor)
+    }
+}
+
+fn validate_safe_id(kind: &str, id: &str) -> McpResult<()> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || id.contains("..")
+        || id == "."
+    {
+        return Err(McpError::Config(format!(
+            "invalid {kind} `{id}` (must contain only ASCII alphanumerics, '-', '_', '.' without '..')"
+        )));
+    }
+    Ok(())
+}
+
+fn write_restricted_file(path: &Path, bytes: &[u8]) -> McpResult<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
@@ -192,7 +273,7 @@ struct RawDefaults {
     #[serde(default)]
     quorum: Option<Ratio>,
     #[serde(default)]
-    max_weight: Option<Weight>,
+    max_weight: Option<YamlWeight>,
     #[serde(default)]
     escalation_rate_limit: Option<EscalationRateLimit>,
     #[serde(default)]
@@ -247,7 +328,7 @@ struct RawSubGroup {
 struct RawAuthorityEdge {
     source: AuthoritySource,
     target: GroupId,
-    weight: Weight,
+    weight: YamlWeight,
     #[serde(default)]
     scope: Option<String>,
 }
@@ -309,7 +390,7 @@ enum RawPolicy {
 #[serde(deny_unknown_fields)]
 struct RawWeightedChild {
     policy: RawPolicy,
-    weight: Weight,
+    weight: YamlWeight,
 }
 
 #[derive(Deserialize)]
@@ -393,7 +474,7 @@ fn compile_policy(raw: RawPolicy, engine: &GovernorEngine) -> McpResult<Policy> 
         RawPolicy::WeightedCombine { children } => Ok(Policy::WeightedCombine(
             children
                 .into_iter()
-                .map(|c| Ok((compile_policy(c.policy, engine)?, c.weight)))
+                .map(|c| Ok((compile_policy(c.policy, engine)?, c.weight.0)))
                 .collect::<McpResult<Vec<_>>>()?,
         )),
         RawPolicy::Sequential { stages } => Ok(Policy::Sequential(
@@ -580,13 +661,22 @@ pub fn parse_constitution_yaml(
     let root_default_alg = suite.root_or_checkpoint_alg();
     let op_default_alg = suite.operational_alg();
 
+    // Stage freshly minted keys in memory and persist them ONLY after full validation succeeds,
+    // preventing orphan private keys on disk when constitution compilation fails.
+    let mut staged_roots: Vec<(KeyId, SigningKeySeed)> = Vec::new();
+    let mut staged_server_op: Option<SigningKeySeed> = None;
+    let mut staged_server_cp: Option<SigningKeySeed> = None;
+    let mut staged_agents: Vec<(AgentId, SigningKeySeed)> = Vec::new();
+
     // 1. Human root keys (1-of-N: SLH-DSA or ECDSA P-384).
     let mut human_root_pubkeys = BTreeMap::new();
     match raw.human_root_pubkeys {
         Some(map) => {
             for (kid, pk_opt) in map {
+                validate_safe_id("human root key_id", kid.as_str())?;
                 let pk = parse_or_mint_key(pk_opt.as_deref(), root_default_alg, |seed| {
-                    keys.set_human_root_key(&kid, seed)
+                    staged_roots.push((kid.clone(), seed));
+                    Ok(())
                 })?;
                 human_root_pubkeys.insert(kid, pk);
             }
@@ -595,30 +685,37 @@ pub fn parse_constitution_yaml(
             let kid = KeyId::new("root_1");
             let seed = mint_seed_for_alg(root_default_alg)?;
             let pk = seed.public_key();
-            keys.set_human_root_key(&kid, seed)?;
+            staged_roots.push((kid.clone(), seed));
             human_root_pubkeys.insert(kid, pk);
         }
     }
-    let primary_root = human_root_pubkeys
-        .keys()
-        .next()
-        .cloned()
-        .ok_or_else(|| McpError::Config("at least one human_root_pubkey is required".into()))?;
+    if human_root_pubkeys.is_empty() {
+        return Err(McpError::Config(
+            "at least one human_root_pubkey is required".into(),
+        ));
+    }
 
     // 2. Server operational (`ML-DSA-65` or `ECDSA P-384`) and checkpoint (`SLH-DSA` or `ECDSA P-384`) keys.
     let server_pubkey =
         parse_or_mint_key(raw.server_pubkey.as_deref(), op_default_alg, |seed| {
-            keys.set_server_operational_key(seed)
+            staged_server_op = Some(seed);
+            Ok(())
         })?;
     let server_checkpoint_pubkey = parse_or_mint_key(
         raw.server_checkpoint_pubkey.as_deref(),
         root_default_alg,
-        |seed| keys.set_server_checkpoint_key(seed),
+        |seed| {
+            staged_server_cp = Some(seed);
+            Ok(())
+        },
     )?;
 
     // 3. Swarm OrgGraph genesis.
     let mut graph = OrgGraph::new();
     for g in raw.swarm_graph_genesis.groups {
+        if graph.groups.contains_key(&g.id) {
+            return Err(GovernorError::DuplicateGroup(g.id).into());
+        }
         graph.groups.insert(
             g.id,
             GroupNode {
@@ -629,8 +726,13 @@ pub fn parse_constitution_yaml(
     }
     for a in raw.swarm_graph_genesis.agents {
         let id = a.id;
+        validate_safe_id("agent_id", id.as_str())?;
+        if graph.agents.contains_key(&id) {
+            return Err(GovernorError::DuplicateAgent(id).into());
+        }
         let pubkey = parse_or_mint_key(a.pubkey.as_deref(), op_default_alg, |seed| {
-            keys.set_agent_key(&id, seed)
+            staged_agents.push((id.clone(), seed));
+            Ok(())
         })?;
         graph.agents.insert(
             id.clone(),
@@ -656,7 +758,7 @@ pub fn parse_constitution_yaml(
         graph.authority_over.insert(AuthorityEdge {
             source: edge.source,
             target: edge.target,
-            weight: edge.weight,
+            weight: edge.weight.0,
             scope: edge.scope,
         });
     }
@@ -673,7 +775,7 @@ pub fn parse_constitution_yaml(
             t_replace: raw.defaults.t_replace,
         },
         quorum: raw.defaults.quorum,
-        max_weight: raw.defaults.max_weight,
+        max_weight: raw.defaults.max_weight.map(|w| w.0),
         escalation_rate_limit: raw.defaults.escalation_rate_limit,
         payload_caps: raw.defaults.payload_caps,
     };
@@ -762,6 +864,29 @@ pub fn parse_constitution_yaml(
     // Pin exact (plugin_id -> version) pairs from `engine` and run full validation.
     engine.populate_manifest(&mut constitution)?;
     engine.validate_constitution(&constitution)?;
+
+    // Commit staged keys only after full validation succeeds.
+    for (kid, seed) in staged_roots {
+        keys.set_human_root_key(&kid, seed)?;
+    }
+    if let Some(seed) = staged_server_op {
+        keys.set_server_operational_key(seed)?;
+    }
+    if let Some(seed) = staged_server_cp {
+        keys.set_server_checkpoint_key(seed)?;
+    }
+    for (aid, seed) in staged_agents {
+        keys.set_agent_key(&aid, seed)?;
+    }
+
+    // Prefer a HumanRoot key whose private key is locally available in `keys` for Genesis #0 signing.
+    let primary_root = constitution
+        .human_root_pubkeys
+        .keys()
+        .find(|kid| keys.get_human_root_key(kid).is_ok())
+        .or_else(|| constitution.human_root_pubkeys.keys().next())
+        .cloned()
+        .ok_or_else(|| McpError::Config("at least one human_root_pubkey is required".into()))?;
 
     Ok((constitution, primary_root))
 }
@@ -889,9 +1014,9 @@ pub fn init_workspace(
         agents: research_agents,
     };
     let research_manifest_path = data_dir.join("research_manifest.json");
-    fs::write(
+    write_restricted_file(
         &research_manifest_path,
-        serde_json::to_vec_pretty(&manifest)?,
+        &serde_json::to_vec_pretty(&manifest)?,
     )?;
 
     Ok(InitSummary {
