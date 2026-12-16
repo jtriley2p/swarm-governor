@@ -9,6 +9,14 @@ description = "MCP server, unified local PQC signer, persistent ledger, schedule
 name = "governor"
 path = "src/main.rs"
 
+[[bench]]
+name = "signatures"
+harness = false
+
+[[bench]]
+name = "runtime"
+harness = false
+
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
@@ -37,5 +45,6 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+criterion = { workspace = true, features = ["async_tokio"] }
 governor-core = { path = "../governor-core", features = ["test-utils"] }
 tempfile = "3.20"

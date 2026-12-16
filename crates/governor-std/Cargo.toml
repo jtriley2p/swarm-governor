@@ -18,5 +18,10 @@ serde.workspace = true
 slh-dsa = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion.workspace = true
 governor-core = { path = "../governor-core", features = ["test-utils"] }
 proptest.workspace = true
+
+[[bench]]
+name = "plugins"
+harness = false

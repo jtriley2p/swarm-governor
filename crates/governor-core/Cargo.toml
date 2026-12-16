@@ -17,6 +17,11 @@ serde_bytes.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 governor-core = { path = ".", features = ["test-utils"] }
 proptest.workspace = true
 serde_json.workspace = true
+
+[[bench]]
+name = "kernel"
+harness = false
