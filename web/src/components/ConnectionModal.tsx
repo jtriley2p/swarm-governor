@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { KeyRound, Link2, ShieldAlert, X } from "lucide-react";
 import { useGovernorStore } from "../store/useGovernorStore";
+import { FlintIcon } from "./FlintIcon";
 
 export function ConnectionModal() {
   const open = useGovernorStore((s) => s.connectionModalOpen);
@@ -45,66 +45,66 @@ export function ConnectionModal() {
       onClick={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
+      className="flint-scrim flint-scrim-enter fixed inset-0 z-50 flex items-center justify-center p-[var(--space-4)]"
     >
-      <div className="w-full max-w-lg rounded-xl border border-slate-800 bg-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <Link2 className="h-4 w-4 text-sky-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
-              Admin Connection &amp; Authentication
-            </h2>
-          </div>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="connection-dialog-title"
+        className="flint-overlay flint-modal-enter w-full max-w-lg"
+      >
+        <div className="flex items-center justify-between border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] py-[var(--component-card-header-padding-y)]">
+          <h2 id="connection-dialog-title" className="flint-heading text-[var(--color-text-default)]">
+            Admin connection
+          </h2>
           <button
             type="button"
             onClick={() => setOpen(false)}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-            aria-label="Close settings"
+            className="flint-icon-btn"
+            aria-label="Close"
           >
-            <X className="h-4 w-4" />
+            <FlintIcon role="close" size={20} />
           </button>
         </div>
 
-        <form onSubmit={handleSave} className="space-y-4 px-5 py-4">
+        <form
+          onSubmit={handleSave}
+          className="flex flex-col gap-[var(--component-card-gap)] p-[var(--component-card-padding)]"
+        >
           {streamError && (
-            <div className="flex items-start gap-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <div>
-                <div className="font-medium">Connection notice</div>
-                <div className="text-rose-200/80">{streamError}</div>
-              </div>
+            <div className="flex items-start gap-[var(--space-2)] border-2 border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)] px-[var(--space-3)] py-[var(--space-3)]">
+              <FlintIcon
+                role="error"
+                size={16}
+                className="mt-0.5 text-[var(--color-status-danger)]"
+              />
+              <div className="flint-small text-[var(--color-text-default)]">{streamError}</div>
             </div>
           )}
 
-          <div>
+          <div className="flex flex-col gap-[var(--component-field-gap)]">
             <label
               htmlFor="admin-url-input"
-              className="mb-1.5 block text-xs font-medium text-slate-300"
+              className="flint-eyebrow text-[var(--color-text-subtle)]"
             >
-              Admin API Base URL
+              Admin base URL
             </label>
             <input
               id="admin-url-input"
               type="text"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="(same origin / Vite proxy -> http://127.0.0.1:8788)"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              placeholder="Same origin (http://127.0.0.1:8788)"
+              className="flint-input flint-input-mono w-full"
             />
-            <p className="mt-1 text-[11px] text-slate-400">
-              Leave empty to use the Vite dev proxy or built-in <code className="text-slate-300">--ui-dir</code>{" "}
-              origin. Set an explicit URL (e.g. <code className="text-slate-300">http://127.0.0.1:8788</code>)
-              with <code className="text-slate-300">--admin-cors-origin</code> when connecting cross-origin.
-            </p>
           </div>
 
-          <div>
+          <div className="flex flex-col gap-[var(--component-field-gap)]">
             <label
               htmlFor="admin-token-input"
-              className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300"
+              className="flint-eyebrow text-[var(--color-text-subtle)]"
             >
-              <KeyRound className="h-3.5 w-3.5 text-slate-400" />
-              Admin Bearer Token (optional on loopback)
+              Bearer token
             </label>
             <input
               id="admin-token-input"
@@ -112,40 +112,33 @@ export function ConnectionModal() {
               autoComplete="off"
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="Paste --admin-token / GOVERNOR_ADMIN_TOKEN"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              placeholder="Optional on loopback"
+              className="flint-input flint-input-mono w-full"
             />
           </div>
 
-          <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+          <label className="flex cursor-pointer items-center gap-[var(--space-3)] pt-[var(--space-1)]">
             <input
               type="checkbox"
               checked={persistInput}
               onChange={(e) => setPersistInput(e.target.checked)}
-              className="mt-0.5 rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-sky-500"
+              className="flint-checkbox"
             />
-            <span className="text-xs text-slate-300">
-              Persist bearer token in <code className="text-slate-200">sessionStorage</code> for this browser tab
-              <span className="mt-0.5 block text-[11px] text-slate-500">
-                Unchecked keeps the token strictly in memory (cleared on page reload). Never stored in{" "}
-                <code>localStorage</code>.
-              </span>
+            <span className="flint-small text-[var(--color-text-muted)]">
+              Keep token in <span className="flint-code text-[var(--color-text-default)]">sessionStorage</span> for this tab
             </span>
           </label>
 
-          <div className="flex items-center justify-end gap-2 border-t border-slate-800 pt-3">
+          <div className="flex items-center justify-end gap-[var(--space-2)] border-t-2 border-[var(--color-border-default)] pt-[var(--space-4)]">
             <button
               type="button"
               onClick={() => setOpen(false)}
-              className="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+              className="flint-btn-secondary"
             >
               Cancel
             </button>
-            <button
-              type="submit"
-              className="rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
-            >
-              Save &amp; Reconnect
+            <button type="submit" className="flint-btn-primary">
+              Save and reconnect
             </button>
           </div>
         </form>

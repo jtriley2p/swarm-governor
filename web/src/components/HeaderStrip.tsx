@@ -1,23 +1,9 @@
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import {
-  Activity,
-  Bell,
-  CheckCircle2,
-  Loader2,
-  Network,
-  PauseCircle,
-  RefreshCw,
-  ScrollText,
-  Settings,
-  ShieldCheck,
-  ShieldX,
-  Wifi,
-  WifiOff,
-} from "lucide-react";
 import { fetchHealth, fetchVerify } from "../api/client";
 import { shortHash } from "../lib/format";
 import { useGovernorStore } from "../store/useGovernorStore";
+import { FlintIcon, FlintLoader } from "./FlintIcon";
 
 export function HeaderStrip() {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
@@ -66,172 +52,147 @@ export function HeaderStrip() {
     lastVerification.verified &&
     lastVerification.last_seq === health.last_seq;
 
-  const streamBadge = (() => {
+  const streamMeta = (() => {
     switch (streamStatus) {
       case "live":
         return {
-          label: "LIVE SSE",
-          cls: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
-          dot: "bg-emerald-400 animate-pulse",
-          icon: Wifi,
+          label: "Live",
+          badgeCls: "flint-badge-success",
+          squareCls: "bg-[var(--color-status-success)] flint-beacon",
         };
       case "auth_error":
         return {
-          label: "AUTH REQUIRED",
-          cls: "border-rose-500/40 bg-rose-500/15 text-rose-300",
-          dot: "bg-rose-400",
-          icon: WifiOff,
+          label: "Auth required",
+          badgeCls: "flint-badge-danger",
+          squareCls: "bg-[var(--color-status-danger)]",
         };
       case "reconnecting":
       case "connecting":
         return {
-          label: streamStatus === "connecting" ? "CONNECTING" : "RECONNECTING",
-          cls: "border-amber-500/30 bg-amber-500/10 text-amber-300",
-          dot: "bg-amber-400 animate-pulse",
-          icon: RefreshCw,
+          label: streamStatus === "connecting" ? "Connecting" : "Reconnecting",
+          badgeCls: "flint-badge-warning",
+          squareCls: "bg-[var(--color-status-warning)] flint-beacon",
         };
       default:
         return {
-          label: "OFFLINE",
-          cls: "border-rose-500/30 bg-rose-500/10 text-rose-300",
-          dot: "bg-rose-400",
-          icon: WifiOff,
+          label: "Offline",
+          badgeCls: "flint-badge-danger",
+          squareCls: "bg-[var(--color-status-danger)]",
         };
     }
   })();
 
-  const StreamIcon = streamBadge.icon;
-
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-slate-950/95 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
-        {/* Left: Brand & Nav */}
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-sky-500/30 bg-sky-500/10 text-sky-400">
-              <ShieldCheck className="h-4 w-4" />
+    <header className="sticky top-0 z-30 border-b-2 border-[var(--color-border-default)] bg-[var(--color-bg-canvas)]">
+      <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-[var(--space-4)] px-[var(--space-page)] pt-[var(--space-3)]">
+        {/* Left: Brand & Tab Navigation */}
+        <div className="flex flex-wrap items-end gap-[var(--space-6)]">
+          <div className="pb-[var(--space-3)]">
+            <div className="flex items-center gap-[var(--space-2)]">
+              <span
+                className="inline-block h-3 w-3 bg-[var(--color-accent-default)]"
+                aria-hidden="true"
+              />
+              <span className="flint-heading text-[var(--color-text-default)]">
+                Swarm Governor
+              </span>
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold tracking-tight text-slate-100">
-                  Swarm Governor
-                </span>
-                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                  PHASE 2
-                </span>
-              </div>
-              <div className="font-mono text-[10px] text-slate-500">
-                {adminBaseUrl || "proxy -> 127.0.0.1:8788"}
-                {headSeq !== null ? ` · seq #${headSeq}` : ""}
-              </div>
+            <div className="flint-code mt-0.5 text-[var(--color-text-subtle)]">
+              {adminBaseUrl || "127.0.0.1:8788"}
+              {headSeq !== null ? ` / #${headSeq}` : ""}
             </div>
           </div>
 
-          <nav className="ml-2 flex items-center rounded-lg border border-slate-800 bg-slate-900/80 p-0.5">
+          <nav className="flex items-center gap-[var(--space-1)]" aria-label="Primary">
             <button
               type="button"
+              data-active={activeTab === "overview"}
               onClick={() => setActiveTab("overview")}
-              className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
-                activeTab === "overview"
-                  ? "bg-slate-800 text-slate-100 shadow-xs"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
+              className="flint-tab"
             >
-              <Activity className="h-3.5 w-3.5" />
               Overview
             </button>
             <button
               type="button"
+              data-active={activeTab === "topology"}
               onClick={() => setActiveTab("topology")}
-              className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
-                activeTab === "topology"
-                  ? "bg-slate-800 text-slate-100 shadow-xs"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
+              className="flint-tab"
             >
-              <Network className="h-3.5 w-3.5" />
               Topology
             </button>
             <button
               type="button"
+              data-active={activeTab === "ledger"}
               onClick={() => setActiveTab("ledger")}
-              className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
-                activeTab === "ledger"
-                  ? "bg-slate-800 text-slate-100 shadow-xs"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
+              className="flint-tab"
             >
-              <ScrollText className="h-3.5 w-3.5" />
-              Audit Ledger
+              Audit ledger
             </button>
           </nav>
         </div>
 
-        {/* Right: Global Telemetry Strip */}
-        <div className="flex flex-wrap items-center gap-2">
-          {/* GovernanceMode Pill */}
+        {/* Right: Global Telemetry Controls */}
+        <div className="flex flex-wrap items-center gap-[var(--space-2)] pb-[var(--space-3)]">
+          {/* GovernanceMode */}
           <div
-            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold tracking-wide uppercase ${
-              mode === "paused"
-                ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+            className={`flint-badge h-9 px-[var(--space-3)] ${
+              mode === "paused" ? "flint-badge-warning" : "flint-badge-success"
             }`}
             title={
               mode === "paused" && health?.paused_at
                 ? `EmergencyPause active since unix ${health.paused_at}`
-                : "Governance mode Active"
+                : "Governance mode active"
             }
           >
-            {mode === "paused" ? (
-              <PauseCircle className="h-3.5 w-3.5" />
-            ) : (
-              <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            )}
-            {mode === "paused" ? "Paused" : "Active"}
+            <span
+              className={`inline-block h-2 w-2 ${
+                mode === "paused"
+                  ? "bg-[var(--color-status-warning)]"
+                  : "bg-[var(--color-status-success)]"
+              }`}
+              aria-hidden="true"
+            />
+            <span>{mode === "paused" ? "Paused" : "Active"}</span>
           </div>
 
-          {/* Checkpoint + Verify Badge */}
+          {/* Checkpoint + Verify */}
           <button
             type="button"
             onClick={() => verifyMutation.mutate()}
             disabled={verifyMutation.isPending}
-            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+            className={`flint-btn-secondary ${
               verifyError
-                ? "border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+                ? "!border-[var(--color-status-danger)] !bg-[var(--color-status-danger-tint)] !text-[var(--color-status-danger)]"
                 : verifyUpToDate
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
-                  : "border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-600 hover:bg-slate-800"
+                  ? "!border-[var(--color-status-success)] !bg-[var(--color-status-success-tint)] !text-[var(--color-status-success)]"
+                  : ""
             }`}
             title={
               verifyError
                 ? `Verify error: ${verifyError}`
                 : lastVerification
-                  ? `Verified ${lastVerification.event_count} events through seq #${lastVerification.last_seq} (root ${shortHash(lastVerification.state_root_hash_hex)}). Click to re-verify.`
-                  : "Click to run full linear hash-chain + PQC signature + state-root verification (/admin/verify)"
+                  ? `Verified ${lastVerification.event_count} events through seq #${lastVerification.last_seq} (root ${shortHash(lastVerification.state_root_hash_hex)}).`
+                  : "Verify hash chain, PQC signatures, and state root"
             }
           >
             {verifyMutation.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+              <FlintLoader />
             ) : verifyError ? (
-              <ShieldX className="h-3.5 w-3.5 text-rose-400" />
-            ) : verifyUpToDate ? (
-              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-            ) : (
-              <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
-            )}
-            <span className="font-mono tabular-nums">CP #{cpId}</span>
-            <span className="text-[10px] uppercase opacity-80">
+              <FlintIcon role="error" size={16} />
+            ) : null}
+            <span className="flint-code">CP #{cpId}</span>
+            <span className="flint-eyebrow">
               {verifyMutation.isPending
-                ? "verifying"
+                ? "Verifying"
                 : verifyError
-                  ? "failed"
+                  ? "Failed"
                   : verifyUpToDate
-                    ? "verified"
-                    : "verify"}
+                    ? "Verified"
+                    : "Verify"}
             </span>
           </button>
 
-          {/* Live SSE Connection Indicator */}
+          {/* Live SSE Connection */}
           <button
             type="button"
             onClick={() => {
@@ -241,15 +202,14 @@ export function HeaderStrip() {
                 triggerStreamReconnect();
               }
             }}
-            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${streamBadge.cls}`}
-            title="Click to reconnect SSE stream (or open auth settings)"
+            className={`flint-badge h-9 px-[var(--space-3)] ${streamMeta.badgeCls} hover:border-[var(--color-border-bright)]`}
+            title="Reconnect SSE stream"
           >
-            <span className={`h-1.5 w-1.5 rounded-full ${streamBadge.dot}`} />
-            <StreamIcon className="h-3 w-3" />
-            <span>{streamBadge.label}</span>
+            <span className={`inline-block h-2 w-2 ${streamMeta.squareCls}`} aria-hidden="true" />
+            <span>{streamMeta.label}</span>
           </button>
 
-          {/* Unread Human Escalations Counter */}
+          {/* Escalations Counter */}
           <button
             type="button"
             onClick={() => {
@@ -257,26 +217,25 @@ export function HeaderStrip() {
               const el = document.getElementById("escalation-inbox");
               el?.scrollIntoView({ behavior: "smooth", block: "start" });
             }}
-            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+            className={
               unreadAlertCount > 0
-                ? "border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
-                : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
-            }`}
-            title="Unread human escalation & operational alerts"
+                ? "flint-badge flint-badge-danger h-9 px-[var(--space-3)] hover:border-[var(--color-border-bright)]"
+                : "flint-btn-secondary"
+            }
+            title="Unread escalations"
           >
-            <Bell className={`h-3.5 w-3.5 ${unreadAlertCount > 0 ? "text-rose-400" : ""}`} />
-            <span className="font-mono tabular-nums">{unreadAlertCount}</span>
+            {unreadAlertCount > 0 && <FlintIcon role="warning" size={16} />}
+            <span className="flint-eyebrow">Alerts</span>
+            <span className="flint-code">{unreadAlertCount}</span>
           </button>
 
           {/* Connection Settings */}
           <button
             type="button"
             onClick={() => setConnectionModalOpen(true)}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100"
-            title="Admin URL & bearer token settings"
+            className="flint-btn-secondary"
           >
-            <Settings className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Connect</span>
+            Connect
           </button>
         </div>
       </div>

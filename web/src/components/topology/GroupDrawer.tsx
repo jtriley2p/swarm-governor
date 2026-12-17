@@ -1,27 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import {
-  ArrowDownLeft,
-  ArrowUpRight,
-  ChevronRight,
-  Flame,
-  GitBranch,
-  Globe,
-  Loader2,
-  Search,
-  ShieldBan,
-  Users,
-  X,
-  Zap,
-} from "lucide-react";
 import { fetchAgents } from "../../api/client";
 import type { AgentSummaryItem, OrgSummaryResponse } from "../../api/types";
-import {
-  ALL_ACTIVE_GROUP_ID,
-  computeIsolationAnalysis,
-} from "../../lib/orgTopology";
+import { ALL_ACTIVE_GROUP_ID, computeIsolationAnalysis } from "../../lib/orgTopology";
 import { useGovernorStore } from "../../store/useGovernorStore";
+import { FlintIcon, FlintLoader } from "../FlintIcon";
 
 interface GroupDrawerProps {
   org: OrgSummaryResponse;
@@ -58,12 +42,10 @@ export function GroupDrawer({
     [org.groups, groupId, isVirtual],
   );
 
-  // Reset per-group filters when switching groups.
   useEffect(() => {
     setMembershipFilter("");
   }, [groupId]);
 
-  // Dismiss on Escape or clicking outside the drawer (except graph nodes/controls/toolbar).
   useEffect(() => {
     if (hasChildDrawerOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -81,8 +63,6 @@ export function GroupDrawer({
       ) {
         return;
       }
-      // Note: pane clicks inside GraphViewport are handled on click (so panning doesn't close
-      // prematurely unless it's a true click); clicks anywhere outside the canvas close immediately.
       if (target.closest("[data-graph-viewport]")) return;
       onClose();
     };
@@ -141,11 +121,10 @@ export function GroupDrawer({
   const virtualizer = useVirtualizer({
     count: flatAgents.length,
     getScrollElement: () => listParentRef.current,
-    estimateSize: () => 56,
+    estimateSize: () => 72,
     overscan: 12,
   });
 
-  // Relations derived from orgSummary (zero extra requests).
   const relations = useMemo(() => {
     if (isVirtual) {
       return {
@@ -191,24 +170,17 @@ export function GroupDrawer({
   return (
     <div
       data-group-drawer="true"
-      className="fixed inset-y-0 right-0 z-30 flex w-full max-w-xl flex-col border-l border-slate-800 bg-slate-950/98 shadow-2xl backdrop-blur-md"
+      className="flint-overlay flint-drawer-enter fixed inset-y-0 right-0 z-30 flex w-full max-w-xl flex-col border-y-0 border-r-0"
     >
       {/* Header */}
-      <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-5 py-4">
+      <div className="flex items-start justify-between gap-[var(--space-3)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] py-[var(--component-card-header-padding-y)]">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            {isVirtual ? (
-              <span className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-cyan-300">
-                <Globe className="h-3 w-3" />
-                Virtual Group
-              </span>
-            ) : (
-              <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
-                {group?.kind ?? "group"}
-              </span>
-            )}
+          <div className="flex items-center gap-[var(--space-2)]">
+            <span className="flint-badge">
+              {isVirtual ? "Virtual group" : group?.kind ?? "Group"}
+            </span>
           </div>
-          <h2 className="mt-1 truncate font-mono text-base font-semibold text-slate-100">
+          <h2 className="flint-title mt-1 truncate font-mono text-[var(--color-text-default)]">
             {groupId}
           </h2>
         </div>
@@ -216,68 +188,68 @@ export function GroupDrawer({
         <button
           type="button"
           onClick={onClose}
-          className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+          className="flint-icon-btn"
           aria-label="Close group drawer"
         >
-          <X className="h-4 w-4" />
+          <FlintIcon role="close" size={20} />
         </button>
       </div>
 
       {/* Rollup Stats Strip */}
-      <div className="grid grid-cols-4 gap-2 border-b border-slate-800 bg-slate-900/50 px-5 py-3 text-center">
+      <div className="flint-sunken grid grid-cols-4 divide-x-2 divide-[var(--color-border-subtle)] border-b-2 border-[var(--color-border-default)] py-[var(--space-3)] text-center">
         <div>
-          <div className="font-mono text-sm font-semibold tabular-nums text-emerald-300">
+          <div className="flint-heading font-mono tabular-nums text-[var(--color-status-success)]">
             {isVirtual ? org.all_active?.active ?? org.totals.active : group?.counts.active ?? 0}
           </div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-500">Active</div>
+          <div className="flint-eyebrow text-[var(--color-text-subtle)]">Active</div>
         </div>
         <div>
-          <div className="font-mono text-sm font-semibold tabular-nums text-amber-300">
+          <div className="flint-heading font-mono tabular-nums text-[var(--color-status-warning)]">
             {isVirtual ? 0 : group?.counts.suspended ?? 0}
           </div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-500">Suspended</div>
+          <div className="flint-eyebrow text-[var(--color-text-subtle)]">Suspended</div>
         </div>
         <div>
-          <div className="font-mono text-sm font-semibold tabular-nums text-rose-300">
+          <div className="flint-heading font-mono tabular-nums text-[var(--color-status-danger)]">
             {isVirtual ? 0 : group?.counts.expelled ?? 0}
           </div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-500">Expelled</div>
+          <div className="flint-eyebrow text-[var(--color-text-subtle)]">Expelled</div>
         </div>
         <div>
-          <div className="font-mono text-sm font-semibold tabular-nums text-sky-300">
+          <div className="flint-heading font-mono tabular-nums text-[var(--color-text-default)]">
             {isVirtual
               ? org.all_active?.active_proposal_count ?? 0
               : group?.active_proposal_count ?? 0}
           </div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-500">Proposals</div>
+          <div className="flint-eyebrow text-[var(--color-text-subtle)]">Proposals</div>
         </div>
       </div>
 
-      {/* Lineage & Isolation Metadata (standard neutral KV rows, visible on concrete groups) */}
+      {/* Lineage & Isolation Metadata */}
       {!isVirtual && relations.isolation && (
-        <div className="border-b border-slate-800 bg-slate-950 px-5 py-2.5">
-          <dl className="grid grid-cols-3 gap-x-4 gap-y-1 text-xs">
-            <div className="flex items-baseline justify-between gap-2">
-              <dt className="text-[11px] text-slate-400">Ancestors</dt>
-              <dd className="font-mono text-xs font-medium tabular-nums text-slate-200">
+        <div className="border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] py-[var(--space-3)]">
+          <dl className="grid grid-cols-3 gap-[var(--space-4)]">
+            <div className="flex items-baseline justify-between gap-[var(--space-2)]">
+              <dt className="flint-eyebrow text-[var(--color-text-subtle)]">Ancestors</dt>
+              <dd className="flint-code text-[var(--color-text-default)]">
                 {relations.isolation.ancestors.size}
               </dd>
             </div>
-            <div className="flex items-baseline justify-between gap-2">
-              <dt className="text-[11px] text-slate-400">Descendants</dt>
-              <dd className="font-mono text-xs font-medium tabular-nums text-slate-200">
+            <div className="flex items-baseline justify-between gap-[var(--space-2)]">
+              <dt className="flint-eyebrow text-[var(--color-text-subtle)]">Descendants</dt>
+              <dd className="flint-code text-[var(--color-text-default)]">
                 {relations.isolation.descendants.size}
               </dd>
             </div>
-            <div className="flex items-baseline justify-between gap-2">
-              <dt className="text-[11px] text-slate-400">Isolated</dt>
+            <div className="flex items-baseline justify-between gap-[var(--space-2)]">
+              <dt className="flint-eyebrow text-[var(--color-text-subtle)]">Isolated</dt>
               <dd
-                className="font-mono text-xs font-medium tabular-nums text-slate-200"
-                title={`${relations.isolation.directlyIsolated.size} direct, ${relations.isolation.allIsolated.size} total including transitive`}
+                className="flint-code text-[var(--color-text-default)]"
+                title={`${relations.isolation.directlyIsolated.size} direct, ${relations.isolation.allIsolated.size} total`}
               >
                 {relations.isolation.allIsolated.size}
                 {relations.isolation.directlyIsolated.size > 0 && (
-                  <span className="ml-1 text-[10px] text-slate-400">
+                  <span className="ml-1 text-[var(--color-text-subtle)]">
                     ({relations.isolation.directlyIsolated.size} dir)
                   </span>
                 )}
@@ -288,35 +260,25 @@ export function GroupDrawer({
       )}
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 border-b border-slate-800 px-5 py-2">
+      <div className="flex items-center gap-[var(--space-1)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)]">
         <button
           type="button"
+          data-active={tab === "roster"}
           onClick={() => setTab("roster")}
-          className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-            tab === "roster"
-              ? "bg-slate-800 text-slate-100"
-              : "text-slate-400 hover:text-slate-200"
-          }`}
+          className="flint-tab"
         >
-          <Users className="h-3.5 w-3.5" />
-          Agent Roster
-          <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-            {totalMatched}
-          </span>
+          <span>Agent roster</span>
+          <span className="flint-code text-[var(--color-text-subtle)]">{totalMatched}</span>
         </button>
         {!isVirtual && (
           <button
             type="button"
+            data-active={tab === "relations"}
             onClick={() => setTab("relations")}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-              tab === "relations"
-                ? "bg-slate-800 text-slate-100"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
+            className="flint-tab"
           >
-            <Zap className="h-3.5 w-3.5 text-amber-400" />
-            Authority &amp; Relations
-            <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+            <span>Authority &amp; relations</span>
+            <span className="flint-code text-[var(--color-text-subtle)]">
               {relations.incomingAuthority.length + relations.outgoingAuthority.length}
             </span>
           </button>
@@ -325,28 +287,32 @@ export function GroupDrawer({
 
       {/* Tab Body */}
       {tab === "roster" ? (
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div key="roster" className="flint-view-enter flex min-h-0 flex-1 flex-col">
           {/* Roster Filter Controls */}
-          <div className="space-y-2 border-b border-slate-800/80 bg-slate-900/30 px-5 py-3">
+          <div className="flex flex-col gap-[var(--space-3)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] py-[var(--space-4)]">
             <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+              <FlintIcon
+                role="search"
+                size={16}
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--color-text-subtle)]"
+              />
               <input
                 type="text"
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Search agent ID or metadata KV..."
-                className="w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 pl-8 pr-3 font-mono text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-sky-500/60"
+                placeholder="Search agent ID or metadata"
+                className="flint-input flint-input-mono w-full !pl-9"
               />
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-[var(--space-2)]">
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
                 aria-label="Filter by agent status"
-                className="rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500/60"
+                className="flint-select"
               >
-                <option value="">Status: All</option>
+                <option value="">Status: all</option>
                 <option value="active">Active</option>
                 <option value="suspended">Suspended</option>
                 <option value="expelled">Expelled</option>
@@ -358,9 +324,9 @@ export function GroupDrawer({
                   setMinStrikes(e.target.value ? Number(e.target.value) : undefined)
                 }
                 aria-label="Filter by minimum strikes"
-                className="rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500/60"
+                className="flint-select"
               >
-                <option value="">Strikes: Any</option>
+                <option value="">Strikes: any</option>
                 <option value="1">Strikes ≥ 1</option>
                 <option value="2">Strikes ≥ 2</option>
                 <option value="3">Strikes ≥ 3</option>
@@ -370,38 +336,38 @@ export function GroupDrawer({
                 <select
                   value={membershipFilter}
                   onChange={(e) =>
-                    setMembershipFilter(
-                      e.target.value as "" | "direct" | "transitive",
-                    )
+                    setMembershipFilter(e.target.value as "" | "direct" | "transitive")
                   }
                   aria-label="Filter by membership type"
-                  className="rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500/60"
+                  className="flint-select"
                 >
-                  <option value="">Membership: Direct + Transitive</option>
-                  <option value="direct">Direct (MemberOf) only</option>
-                  <option value="transitive">Transitive (SubGroupOf) only</option>
+                  <option value="">Membership: all</option>
+                  <option value="direct">Direct only</option>
+                  <option value="transitive">Transitive only</option>
                 </select>
               )}
             </div>
           </div>
 
           {/* Virtualized Agent List */}
-          <div ref={listParentRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+          <div ref={listParentRef} className="min-h-0 flex-1 overflow-y-auto">
             {agentsQ.isLoading ? (
-              <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-                Loading roster...
+              <div className="p-[var(--component-card-padding)]">
+                <FlintLoader label="Loading roster" />
               </div>
             ) : agentsQ.isError ? (
-              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-                {agentsQ.error instanceof Error
-                  ? agentsQ.error.message
-                  : "Failed to load agents"}
+              <div className="m-[var(--component-card-padding)] flex items-center gap-[var(--space-2)] border-2 border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)] p-[var(--space-3)]">
+                <FlintIcon role="error" size={16} className="text-[var(--color-status-danger)]" />
+                <span className="flint-small text-[var(--color-text-default)]">
+                  {agentsQ.error instanceof Error
+                    ? agentsQ.error.message
+                    : "Failed to load agents."}
+                </span>
               </div>
             ) : flatAgents.length === 0 ? (
-              <div className="py-12 text-center text-xs text-slate-500">
-                No agents match the current filters in{" "}
-                <span className="font-mono text-slate-300">{groupId}</span>.
+              <div className="flint-small px-[var(--component-card-padding)] py-[var(--space-8)] text-[var(--color-text-subtle)]">
+                No agents match in{" "}
+                <span className="flint-code text-[var(--color-text-default)]">{groupId}</span>.
               </div>
             ) : (
               <>
@@ -427,37 +393,33 @@ export function GroupDrawer({
                           height: `${vRow.size}px`,
                           transform: `translateY(${vRow.start}px)`,
                         }}
-                        className="py-0.5"
                       >
                         <button
                           type="button"
                           onClick={() => onSelectAgent(agent.id)}
-                          className="group flex h-full w-full items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 px-3 text-left transition hover:border-sky-500/45 hover:bg-slate-900"
+                          className="group flint-row-interactive flex h-full w-full items-center justify-between gap-[var(--space-3)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] text-left focus-visible:outline-offset-[-4px]"
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              <StatusDot status={agent.status} />
-                              <span className="truncate font-mono text-xs font-medium text-slate-100 group-hover:text-sky-200">
+                            <div className="flex items-center gap-[var(--space-2)]">
+                              <StatusSquare status={agent.status} />
+                              <span className="flint-code truncate text-[var(--color-text-default)]">
                                 {agent.id}
                               </span>
                               {!isVirtual && (
                                 <span
-                                  className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase ${
-                                    isDirect
-                                      ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
-                                      : "bg-indigo-500/15 text-indigo-300 border border-indigo-500/30"
-                                  }`}
+                                  className={
+                                    isDirect ? "flint-badge flint-badge-bright" : "flint-badge"
+                                  }
                                 >
-                                  {isDirect ? "direct" : "transitive"}
+                                  {isDirect ? "Direct" : "Transitive"}
                                 </span>
                               )}
                             </div>
-                            <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-slate-500">
+                            <div className="flint-code mt-0.5 flex items-center gap-[var(--space-2)] text-[var(--color-text-subtle)]">
                               <span>{agent.pubkey_alg}</span>
                               <span>·</span>
                               <span>
-                                esc {agent.escalation_count_in_window}/
-                                {agent.escalation_max_count}
+                                esc {agent.escalation_count_in_window}/{agent.escalation_max_count}
                               </span>
                               {agent.effective_groups.length > 1 && (
                                 <>
@@ -468,14 +430,17 @@ export function GroupDrawer({
                             </div>
                           </div>
 
-                          <div className="flex shrink-0 items-center gap-2">
+                          <div className="flex shrink-0 items-center gap-[var(--space-2)]">
                             {agent.strikes > 0 && (
-                              <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                                <Flame className="h-2.5 w-2.5" />
-                                {agent.strikes}
+                              <span className="flint-badge flint-badge-warning">
+                                {agent.strikes} str
                               </span>
                             )}
-                            <ChevronRight className="h-3.5 w-3.5 text-slate-600 group-hover:text-sky-400" />
+                            <FlintIcon
+                              role="right"
+                              size={16}
+                              className="flint-chevron-shift text-[var(--color-text-subtle)]"
+                            />
                           </div>
                         </button>
                       </div>
@@ -484,16 +449,14 @@ export function GroupDrawer({
                 </div>
 
                 {agentsQ.hasNextPage && (
-                  <div className="py-3 text-center">
+                  <div className="p-[var(--space-4)] text-center">
                     <button
                       type="button"
                       onClick={() => void agentsQ.fetchNextPage()}
                       disabled={agentsQ.isFetchingNextPage}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                      className="flint-btn-secondary"
                     >
-                      {agentsQ.isFetchingNextPage && (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      )}
+                      {agentsQ.isFetchingNextPage && <FlintLoader />}
                       Load more ({flatAgents.length} / {totalMatched})
                     </button>
                   </div>
@@ -503,19 +466,26 @@ export function GroupDrawer({
           </div>
         </div>
       ) : (
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 text-xs">
+        <div
+          key="relations"
+          className="flint-view-enter min-h-0 flex-1 divide-y-2 divide-[var(--color-border-default)] overflow-y-auto"
+        >
           {/* Incoming AuthorityOver */}
-          <section>
-            <div className="mb-2 flex items-center gap-1.5 font-semibold text-slate-200">
-              <ArrowDownLeft className="h-3.5 w-3.5 text-amber-400" />
-              Incoming AuthorityOver ({relations.incomingAuthority.length})
+          <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+            <div className="flex items-center justify-between">
+              <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
+                Incoming authority
+              </h3>
+              <span className="flint-code text-[var(--color-text-subtle)]">
+                {relations.incomingAuthority.length}
+              </span>
             </div>
             {relations.incomingAuthority.length === 0 ? (
-              <div className="rounded-lg border border-slate-800/80 bg-slate-900/40 px-3 py-2 text-slate-500">
-                No direct AuthorityOver edges target this group.
+              <div className="flint-small text-[var(--color-text-subtle)]">
+                No incoming authority edges.
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <div className="flex flex-col gap-[var(--space-2)]">
                 {relations.incomingAuthority.map((edge, idx) => (
                   <button
                     key={`in-${edge.source.kind}-${edge.source.id}-${edge.scope ?? "any"}-${idx}`}
@@ -524,26 +494,26 @@ export function GroupDrawer({
                       if (edge.source.kind === "agent") onSelectAgent(edge.source.id);
                       else onSelectGroup(edge.source.id);
                     }}
-                    className="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-left hover:border-amber-500/45 hover:bg-slate-900"
+                    className="flint-sunken flint-row-interactive flex w-full items-center justify-between gap-[var(--space-3)] px-[var(--space-3)] py-[var(--space-2)] text-left"
                   >
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex min-w-0 items-center gap-[var(--space-2)]">
                       <span
-                        className={`rounded px-1.5 py-0.5 font-mono text-[9px] uppercase ${
+                        className={
                           edge.source.kind === "agent"
-                            ? "bg-amber-500/20 text-amber-200"
-                            : "bg-indigo-500/20 text-indigo-200"
-                        }`}
+                            ? "flint-badge flint-badge-warning"
+                            : "flint-badge"
+                        }
                       >
                         {edge.source.kind}
                       </span>
-                      <span className="truncate font-mono text-slate-200">
+                      <span className="flint-code truncate text-[var(--color-text-default)]">
                         {edge.source.id}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2 font-mono">
-                      <span className="text-amber-300 font-semibold">{edge.weight}×</span>
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                        {edge.scope ?? "any scope"}
+                    <div className="flint-code flex shrink-0 items-center gap-[var(--space-2)]">
+                      <span className="text-[var(--color-status-warning)]">{edge.weight}×</span>
+                      <span className="text-[var(--color-text-subtle)]">
+                        {edge.scope ?? "any"}
                       </span>
                     </div>
                   </button>
@@ -553,31 +523,35 @@ export function GroupDrawer({
           </section>
 
           {/* Outgoing AuthorityOver */}
-          <section>
-            <div className="mb-2 flex items-center gap-1.5 font-semibold text-slate-200">
-              <ArrowUpRight className="h-3.5 w-3.5 text-amber-400" />
-              Outgoing AuthorityOver ({relations.outgoingAuthority.length})
+          <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+            <div className="flex items-center justify-between">
+              <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
+                Outgoing authority
+              </h3>
+              <span className="flint-code text-[var(--color-text-subtle)]">
+                {relations.outgoingAuthority.length}
+              </span>
             </div>
             {relations.outgoingAuthority.length === 0 ? (
-              <div className="rounded-lg border border-slate-800/80 bg-slate-900/40 px-3 py-2 text-slate-500">
-                This group grants no outgoing AuthorityOver edges.
+              <div className="flint-small text-[var(--color-text-subtle)]">
+                No outgoing authority edges.
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <div className="flex flex-col gap-[var(--space-2)]">
                 {relations.outgoingAuthority.map((edge, idx) => (
                   <button
                     key={`out-${edge.target}-${edge.scope ?? "any"}-${idx}`}
                     type="button"
                     onClick={() => onSelectGroup(edge.target)}
-                    className="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-left hover:border-amber-500/45 hover:bg-slate-900"
+                    className="flint-sunken flint-row-interactive flex w-full items-center justify-between gap-[var(--space-3)] px-[var(--space-3)] py-[var(--space-2)] text-left"
                   >
-                    <span className="truncate font-mono text-slate-200">
+                    <span className="flint-code truncate text-[var(--color-text-default)]">
                       → {edge.target}
                     </span>
-                    <div className="flex shrink-0 items-center gap-2 font-mono">
-                      <span className="text-amber-300 font-semibold">{edge.weight}×</span>
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                        {edge.scope ?? "any scope"}
+                    <div className="flint-code flex shrink-0 items-center gap-[var(--space-2)]">
+                      <span className="text-[var(--color-status-warning)]">{edge.weight}×</span>
+                      <span className="text-[var(--color-text-subtle)]">
+                        {edge.scope ?? "any"}
                       </span>
                     </div>
                   </button>
@@ -586,21 +560,18 @@ export function GroupDrawer({
             )}
           </section>
 
-          {/* Hierarchy (SubGroupOf) */}
-          <section>
-            <div className="mb-2 flex items-center gap-1.5 font-semibold text-slate-200">
-              <GitBranch className="h-3.5 w-3.5 text-sky-400" />
-              Hierarchy (SubGroupOf)
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
-                <div className="mb-1.5 text-[10px] uppercase tracking-wider text-slate-500">
+          {/* Membership */}
+          <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+            <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">Membership</h3>
+            <div className="grid grid-cols-2 gap-[var(--space-3)]">
+              <div className="flint-sunken p-[var(--space-3)]">
+                <div className="flint-eyebrow mb-[var(--space-2)] text-[var(--color-text-subtle)]">
                   Ancestors ({relations.isolation?.ancestors.size ?? relations.parents.length})
                 </div>
                 {(relations.isolation?.ancestors.size ?? 0) === 0 ? (
-                  <div className="text-slate-500">Root tier</div>
+                  <div className="flint-small text-[var(--color-text-subtle)]">Root tier</div>
                 ) : (
-                  <div className="flex flex-wrap gap-1">
+                  <div className="flex flex-wrap gap-[var(--space-1)]">
                     {Array.from(relations.isolation!.ancestors)
                       .sort()
                       .map((p) => {
@@ -610,26 +581,24 @@ export function GroupDrawer({
                             key={p}
                             type="button"
                             onClick={() => onSelectGroup(p)}
-                            className="inline-flex items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] text-indigo-200 hover:bg-indigo-500/20"
+                            className="flint-badge hover:border-[var(--color-border-bright)] hover:text-[var(--color-text-default)]"
                           >
                             {p}
-                            {!isDirect && (
-                              <span className="text-[9px] text-indigo-300/70">trans</span>
-                            )}
+                            {!isDirect && <span>· trans</span>}
                           </button>
                         );
                       })}
                   </div>
                 )}
               </div>
-              <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
-                <div className="mb-1.5 text-[10px] uppercase tracking-wider text-slate-500">
+              <div className="flint-sunken p-[var(--space-3)]">
+                <div className="flint-eyebrow mb-[var(--space-2)] text-[var(--color-text-subtle)]">
                   Descendants ({relations.isolation?.descendants.size ?? relations.children.length})
                 </div>
                 {(relations.isolation?.descendants.size ?? 0) === 0 ? (
-                  <div className="text-slate-500">Leaf group</div>
+                  <div className="flint-small text-[var(--color-text-subtle)]">Leaf group</div>
                 ) : (
-                  <div className="flex flex-wrap gap-1">
+                  <div className="flex flex-wrap gap-[var(--space-1)]">
                     {Array.from(relations.isolation!.descendants)
                       .sort()
                       .map((c) => {
@@ -639,12 +608,10 @@ export function GroupDrawer({
                             key={c}
                             type="button"
                             onClick={() => onSelectGroup(c)}
-                            className="inline-flex items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20"
+                            className="flint-badge hover:border-[var(--color-border-bright)] hover:text-[var(--color-text-default)]"
                           >
                             {c}
-                            {!isDirect && (
-                              <span className="text-[9px] text-cyan-300/70">trans</span>
-                            )}
+                            {!isDirect && <span>· trans</span>}
                           </button>
                         );
                       })}
@@ -656,17 +623,21 @@ export function GroupDrawer({
 
           {/* Isolation Firewalls */}
           {relations.isolation && (
-            <section>
-              <div className="mb-2 flex items-center gap-1.5 font-semibold text-slate-200">
-                <ShieldBan className="h-3.5 w-3.5 text-slate-400" />
-                Isolated Groups ({relations.isolation.allIsolated.size})
+            <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+              <div className="flex items-center justify-between">
+                <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
+                  Isolated groups
+                </h3>
+                <span className="flint-code text-[var(--color-text-subtle)]">
+                  {relations.isolation.allIsolated.size}
+                </span>
               </div>
               {relations.isolation.allIsolated.size === 0 ? (
-                <div className="rounded-lg border border-slate-800/80 bg-slate-900/40 px-3 py-2 text-slate-500">
-                  No direct or transitive IsolatedFrom constraints apply to this group.
+                <div className="flint-small text-[var(--color-text-subtle)]">
+                  No isolation constraints.
                 </div>
               ) : (
-                <div className="space-y-1.5">
+                <div className="flex flex-col gap-[var(--space-2)]">
                   {Array.from(relations.isolation.allIsolated)
                     .sort()
                     .map((isoGid) => {
@@ -676,14 +647,17 @@ export function GroupDrawer({
                           key={isoGid}
                           type="button"
                           onClick={() => onSelectGroup(isoGid)}
-                          className="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-left hover:border-slate-700 hover:bg-slate-900"
+                          className="flint-sunken flint-row-interactive flex w-full items-center justify-between px-[var(--space-3)] py-[var(--space-2)] text-left"
                         >
-                          <div className="flex items-center gap-2">
-                            <ShieldBan className="h-3.5 w-3.5 text-slate-400" />
-                            <span className="font-mono text-slate-200">{isoGid}</span>
-                          </div>
-                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
-                            {isDirect ? "direct" : "transitive"}
+                          <span className="flint-code text-[var(--color-text-default)]">
+                            {isoGid}
+                          </span>
+                          <span
+                            className={
+                              isDirect ? "flint-badge flint-badge-danger" : "flint-badge"
+                            }
+                          >
+                            {isDirect ? "Direct" : "Transitive"}
                           </span>
                         </button>
                       );
@@ -694,27 +668,30 @@ export function GroupDrawer({
           )}
 
           {/* Group Metadata KV */}
-          <section>
-            <div className="mb-2 font-semibold text-slate-200">
-              Metadata ({metadataEntries.length})
+          <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+            <div className="flex items-center justify-between">
+              <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">Metadata</h3>
+              <span className="flint-code text-[var(--color-text-subtle)]">
+                {metadataEntries.length}
+              </span>
             </div>
             {metadataEntries.length === 0 ? (
-              <div className="rounded-lg border border-slate-800/80 bg-slate-900/40 px-3 py-2 text-slate-500">
-                No metadata key-value pairs attached.
-              </div>
+              <div className="flint-small text-[var(--color-text-subtle)]">No metadata.</div>
             ) : (
-              <div className="overflow-hidden rounded-lg border border-slate-800">
-                <table className="w-full text-left font-mono text-[11px]">
-                  <tbody className="divide-y divide-slate-800/80">
-                    {metadataEntries.map(([k, v]) => (
-                      <tr key={k} className="bg-slate-900/40">
-                        <td className="w-1/3 px-3 py-1.5 text-slate-400">{k}</td>
-                        <td className="px-3 py-1.5 text-slate-200 break-all">{v}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <table className="flint-sunken w-full text-left">
+                <tbody className="divide-y-2 divide-[var(--color-border-subtle)]">
+                  {metadataEntries.map(([k, v]) => (
+                    <tr key={k}>
+                      <td className="flint-code w-1/3 px-[var(--space-3)] py-[var(--space-2)] text-[var(--color-text-subtle)]">
+                        {k}
+                      </td>
+                      <td className="flint-code break-all px-[var(--space-3)] py-[var(--space-2)] text-[var(--color-text-default)]">
+                        {v}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             )}
           </section>
         </div>
@@ -723,12 +700,12 @@ export function GroupDrawer({
   );
 }
 
-function StatusDot({ status }: { status: "active" | "suspended" | "expelled" }) {
+function StatusSquare({ status }: { status: "active" | "suspended" | "expelled" }) {
   const cls =
     status === "active"
-      ? "bg-emerald-400"
+      ? "bg-[var(--color-status-success)]"
       : status === "suspended"
-        ? "bg-amber-400"
-        : "bg-rose-500";
-  return <span className={`h-2 w-2 shrink-0 rounded-full ${cls}`} title={status} />;
+        ? "bg-[var(--color-status-warning)]"
+        : "bg-[var(--color-status-danger)]";
+  return <span className={`inline-block h-2 w-2 shrink-0 ${cls}`} title={status} />;
 }

@@ -1,18 +1,10 @@
 import { memo } from "react";
-import {
-  AlertTriangle,
-  BadgeCheck,
-  Boxes,
-  Flame,
-  Globe,
-  Landmark,
-  Scale,
-  ShieldAlert,
-  Sparkles,
-  Zap,
-} from "lucide-react";
 import type { GroupKind, GroupSummary } from "../../api/types";
-import type { AggregatedAgentOverrides } from "../../lib/orgTopology";
+import type {
+  AggregatedAgentOverrides,
+  IsolationZoneDescriptor,
+} from "../../lib/orgTopology";
+import { FlintIcon } from "../FlintIcon";
 
 export type FocusRole =
   | "none"
@@ -34,67 +26,84 @@ export interface OrgGroupCardProps {
   agentOverrides: AggregatedAgentOverrides | null;
 }
 
-const KIND_STYLES: Record<
+export interface OrgGroupContainerProps {
+  group: GroupSummary;
+  depth: number;
+  childCount: number;
+  selected: boolean;
+  focusRole: FocusRole;
+  showAuthorityLayer: boolean;
+  agentOverrides: AggregatedAgentOverrides | null;
+}
+
+export type ZoneFocusState = "none" | "contains_selected" | "opposing_selected" | "dimmed";
+
+export interface IsolationZoneFrameProps {
+  descriptor: IsolationZoneDescriptor;
+  opposingLabels: string[];
+  activeAgents: number;
+  focusState: ZoneFocusState;
+}
+
+const KIND_META: Record<
   GroupKind,
   {
     label: string;
-    icon: typeof Boxes;
-    badgeCls: string;
-    accentBar: string;
-    borderCls: string;
+    accentColor: string;
   }
 > = {
   council: {
     label: "Council",
-    icon: Landmark,
-    badgeCls: "border-indigo-500/40 bg-indigo-500/15 text-indigo-300",
-    accentBar: "bg-indigo-500",
-    borderCls: "border-indigo-500/35 hover:border-indigo-400/70",
+    accentColor: "var(--color-chart-1)",
   },
   pod: {
     label: "Pod",
-    icon: Boxes,
-    badgeCls: "border-sky-500/40 bg-sky-500/15 text-sky-300",
-    accentBar: "bg-sky-500",
-    borderCls: "border-sky-500/35 hover:border-sky-400/70",
+    accentColor: "var(--color-chart-2)",
   },
   role: {
     label: "Role",
-    icon: BadgeCheck,
-    badgeCls: "border-amber-500/40 bg-amber-500/15 text-amber-300",
-    accentBar: "bg-amber-500",
-    borderCls: "border-amber-500/35 hover:border-amber-400/70",
+    accentColor: "var(--color-chart-3)",
   },
   jury_pool: {
     label: "JuryPool",
-    icon: Scale,
-    badgeCls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
-    accentBar: "bg-emerald-500",
-    borderCls: "border-emerald-500/35 hover:border-emerald-400/70",
+    accentColor: "var(--color-chart-4)",
   },
 };
 
-function strikeHeatStyle(strikes: number): {
-  cls: string;
+function strikeHeatLabel(strikes: number): {
+  badgeCls: string;
   label: string;
 } | null {
   if (strikes <= 0) return null;
   if (strikes >= 6) {
     return {
-      cls: "border-rose-500/50 bg-rose-500/20 text-rose-200",
-      label: `${strikes} strikes`,
-    };
-  }
-  if (strikes >= 3) {
-    return {
-      cls: "border-orange-500/45 bg-orange-500/15 text-orange-200",
+      badgeCls: "flint-badge flint-badge-danger",
       label: `${strikes} strikes`,
     };
   }
   return {
-    cls: "border-amber-500/40 bg-amber-500/15 text-amber-200",
+    badgeCls: "flint-badge flint-badge-warning",
     label: `${strikes} ${strikes === 1 ? "strike" : "strikes"}`,
   };
+}
+
+function getFocusClasses(focusRole: FocusRole, selected: boolean): string {
+  switch (focusRole) {
+    case "selected":
+      return "!border-[var(--color-border-bright)] outline-2 outline-[var(--color-border-bright)] opacity-100";
+    case "ancestor":
+    case "descendant":
+      return "!border-[var(--color-border-bright)] opacity-100";
+    case "direct_isolated":
+    case "transitive_isolated":
+      return "!border-dashed !border-[var(--color-status-danger)] opacity-85 hover:opacity-100";
+    case "dimmed":
+      return "opacity-30 hover:opacity-85";
+    default:
+      return selected
+        ? "!border-[var(--color-border-bright)] outline-2 outline-[var(--color-border-bright)] opacity-100"
+        : "hover:border-[var(--color-border-strong)] opacity-100";
+  }
 }
 
 function OrgGroupCardComponent({
@@ -107,106 +116,80 @@ function OrgGroupCardComponent({
   showAuthorityLayer,
   agentOverrides,
 }: OrgGroupCardProps) {
-  const focusContainerCls = (() => {
-    switch (focusRole) {
-      case "selected":
-        return "ring-2 ring-sky-400 shadow-lg shadow-sky-500/20 opacity-100";
-      case "ancestor":
-        return "ring-2 ring-indigo-400/80 shadow-md shadow-indigo-500/15 opacity-100";
-      case "descendant":
-        return "ring-2 ring-cyan-400/80 shadow-md shadow-cyan-500/15 opacity-100";
-      case "direct_isolated":
-      case "transitive_isolated":
-        return "ring-2 ring-rose-500/85 border-dashed opacity-70 hover:opacity-100 shadow-md shadow-rose-500/20";
-      case "dimmed":
-        return "opacity-30 hover:opacity-80";
-      default:
-        return selected
-          ? "ring-2 ring-sky-400/90 shadow-lg shadow-sky-500/20"
-          : "opacity-100";
-    }
-  })();
+  const focusContainerCls = getFocusClasses(focusRole, selected);
+  const selectedBg =
+    focusRole === "selected" || (focusRole === "none" && selected)
+      ? "bg-[var(--color-bg-overlay)]"
+      : "bg-[var(--color-bg-surface)]";
 
   if (isVirtualAllActive || !group) {
     return (
       <div
-        className={`relative w-[264px] rounded-xl border border-dashed border-cyan-500/50 bg-slate-900/95 px-3.5 py-2.5 text-slate-100 transition-colors transition-opacity ${focusContainerCls}`}
+        className={`relative h-full w-full border-2 border-dashed border-[var(--color-border-strong)] ${selectedBg} p-[var(--space-3)] text-[var(--color-text-default)] transition-[border-color,background-color,opacity] duration-150 ${focusContainerCls}`}
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-cyan-500/40 bg-cyan-500/15 text-cyan-300">
-              <Globe className="h-3.5 w-3.5" />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate font-mono text-xs font-semibold text-cyan-200">
-                all_active
-              </div>
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                Virtual Group
-              </div>
+        <div className="flex items-start justify-between gap-[var(--space-2)]">
+          <div className="min-w-0">
+            <div className="flint-eyebrow text-[var(--color-text-subtle)]">Virtual group</div>
+            <div className="flint-code mt-0.5 truncate text-[var(--color-text-default)]">
+              all_active
             </div>
           </div>
 
           {allActiveProposals > 0 && (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-200">
-              <Sparkles className="h-2.5 w-2.5" />
+            <span className="flint-badge flint-badge-bright shrink-0">
               {allActiveProposals} active
             </span>
           )}
         </div>
 
-        <div className="mt-2.5 flex items-center justify-between rounded-lg border border-slate-800/90 bg-slate-950/70 px-2.5 py-1.5 text-[11px]">
-          <span className="text-slate-400">Matches all active agents</span>
-          <span className="font-mono font-semibold tabular-nums text-emerald-300">
-            {allActiveCount}
-          </span>
+        <div className="flint-sunken mt-[var(--space-2)] flex items-center justify-between px-[var(--space-2)] py-[var(--space-1)]">
+          <span className="flint-eyebrow text-[var(--color-text-subtle)]">Active agents</span>
+          <span className="flint-code text-[var(--color-status-success)]">{allActiveCount}</span>
         </div>
       </div>
     );
   }
 
-  const kindStyle = KIND_STYLES[group.kind] ?? KIND_STYLES.pod;
-  const KindIcon = kindStyle.icon;
-  const strikeHeat = strikeHeatStyle(group.counts.total_strikes);
+  const kindMeta = KIND_META[group.kind] ?? KIND_META.pod;
+  const strikeHeat = strikeHeatLabel(group.counts.total_strikes);
   const activeProposals = group.active_proposal_count ?? 0;
 
   return (
     <div
-      className={`relative w-[264px] overflow-hidden rounded-xl border bg-slate-900/95 text-slate-100 shadow-lg shadow-slate-950/60 transition-colors transition-opacity ${kindStyle.borderCls} ${focusContainerCls}`}
+      className={`relative h-full w-full overflow-hidden border-2 border-[var(--color-border-default)] ${selectedBg} text-[var(--color-text-default)] transition-[border-color,background-color,opacity] duration-150 ${focusContainerCls}`}
     >
-      {/* Top accent strip */}
-      <div className={`h-1 w-full ${kindStyle.accentBar}`} />
+      {/* Top 4px data-color bar */}
+      <div className="h-1 w-full" style={{ backgroundColor: kindMeta.accentColor }} />
 
-      <div className="p-3">
+      <div className="p-[var(--space-3)]">
         {/* Header Row */}
-        <div className="flex items-start justify-between gap-2">
+        <div className="flex items-start justify-between gap-[var(--space-2)]">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span
-                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${kindStyle.badgeCls}`}
-              >
-                <KindIcon className="h-3 w-3" />
-                {kindStyle.label}
+            <div className="flex flex-wrap items-center gap-[var(--space-1)]">
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="inline-block h-2 w-2 shrink-0"
+                  style={{ backgroundColor: kindMeta.accentColor }}
+                  aria-hidden="true"
+                />
+                <span className="flint-eyebrow text-[var(--color-text-subtle)]">
+                  {kindMeta.label}
+                </span>
               </span>
               {focusRole === "ancestor" && (
-                <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-indigo-200">
-                  Ancestor
-                </span>
+                <span className="flint-badge flint-badge-bright">Ancestor</span>
               )}
               {focusRole === "descendant" && (
-                <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-cyan-200">
-                  Descendant
-                </span>
+                <span className="flint-badge flint-badge-bright">Descendant</span>
               )}
               {(focusRole === "direct_isolated" || focusRole === "transitive_isolated") && (
-                <span className="inline-flex items-center gap-0.5 rounded bg-rose-500/25 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-rose-200">
-                  <ShieldAlert className="h-2.5 w-2.5" />
-                  {focusRole === "direct_isolated" ? "Isolated" : "Trans. Isolated"}
+                <span className="flint-badge flint-badge-danger">
+                  {focusRole === "direct_isolated" ? "Isolated" : "Trans. iso"}
                 </span>
               )}
             </div>
             <div
-              className="mt-1 truncate font-mono text-xs font-semibold text-slate-100"
+              className="flint-code mt-1 truncate text-[var(--color-text-default)]"
               title={group.id}
             >
               {group.id}
@@ -215,74 +198,76 @@ function OrgGroupCardComponent({
 
           {activeProposals > 0 && (
             <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-200"
+              className="flint-badge flint-badge-bright shrink-0"
               title={`${activeProposals} pending proposal(s) targeting ${group.id}`}
             >
-              <Sparkles className="h-2.5 w-2.5 text-sky-400" />
-              {activeProposals}
+              {activeProposals} prop
             </span>
           )}
         </div>
 
         {/* Rollup Counts Bar */}
-        <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-lg border border-slate-800/90 bg-slate-950/70 p-1.5 text-center">
+        <div className="flint-sunken mt-[var(--space-2)] grid grid-cols-3 divide-x-2 divide-[var(--color-border-subtle)] py-[var(--space-1)] text-center">
           <div>
-            <div className="font-mono text-xs font-semibold tabular-nums text-emerald-300">
+            <div className="flint-code text-[var(--color-status-success)]">
               {group.counts.active}
             </div>
-            <div className="text-[9px] uppercase tracking-wider text-slate-500">Active</div>
+            <div className="flint-eyebrow text-[var(--color-text-subtle)]">Act</div>
           </div>
-          <div className="border-x border-slate-800/80">
+          <div>
             <div
-              className={`font-mono text-xs font-semibold tabular-nums ${
-                group.counts.suspended > 0 ? "text-amber-300" : "text-slate-500"
+              className={`flint-code ${
+                group.counts.suspended > 0
+                  ? "text-[var(--color-status-warning)]"
+                  : "text-[var(--color-text-subtle)]"
               }`}
             >
               {group.counts.suspended}
             </div>
-            <div className="text-[9px] uppercase tracking-wider text-slate-500">Susp</div>
+            <div className="flint-eyebrow text-[var(--color-text-subtle)]">Susp</div>
           </div>
           <div>
             <div
-              className={`font-mono text-xs font-semibold tabular-nums ${
-                group.counts.expelled > 0 ? "text-rose-300" : "text-slate-500"
+              className={`flint-code ${
+                group.counts.expelled > 0
+                  ? "text-[var(--color-status-danger)]"
+                  : "text-[var(--color-text-subtle)]"
               }`}
             >
               {group.counts.expelled}
             </div>
-            <div className="text-[9px] uppercase tracking-wider text-slate-500">Expel</div>
+            <div className="flint-eyebrow text-[var(--color-text-subtle)]">Exp</div>
           </div>
         </div>
 
-        {/* Footer Badges: direct members, strike heat, agent authority overrides */}
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
-          <span className="font-mono text-slate-400">
-            direct <span className="text-slate-200">{group.direct_member_count}</span>
+        {/* Footer Badges */}
+        <div className="mt-[var(--space-2)] flex flex-wrap items-center justify-between gap-[var(--space-1)]">
+          <span className="flint-code text-[var(--color-text-subtle)]">
+            direct{" "}
+            <span className="text-[var(--color-text-default)]">{group.direct_member_count}</span>
           </span>
 
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex flex-wrap items-center gap-[var(--space-1)]">
             {strikeHeat && (
               <span
-                className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.5 font-mono font-medium ${strikeHeat.cls}`}
-                title={`Total strikes across effective members: ${group.counts.total_strikes}`}
+                className={strikeHeat.badgeCls}
+                title={`Total strikes: ${group.counts.total_strikes}`}
               >
-                <Flame className="h-2.5 w-2.5" />
                 {strikeHeat.label}
               </span>
             )}
 
             {showAuthorityLayer && agentOverrides && agentOverrides.count > 0 && (
               <span
-                className="inline-flex items-center gap-0.5 rounded-full border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono font-medium text-amber-200"
-                title={`${agentOverrides.count} direct Agent -> Group authority override(s) targeting ${group.id} (max weight ${agentOverrides.maxWeight})`}
+                className="flint-badge flint-badge-warning"
+                title={`${agentOverrides.count} Agent -> Group override(s), max ${agentOverrides.maxWeight}`}
               >
-                <Zap className="h-2.5 w-2.5 text-amber-400" />
                 {agentOverrides.count} ag · ≤{agentOverrides.maxWeight}
               </span>
             )}
 
             {focusRole === "direct_isolated" && (
-              <AlertTriangle className="h-3 w-3 text-rose-400" />
+              <FlintIcon role="warning" size={16} className="text-[var(--color-status-danger)]" />
             )}
           </div>
         </div>
@@ -291,4 +276,162 @@ function OrgGroupCardComponent({
   );
 }
 
+function OrgGroupContainerComponent({
+  group,
+  depth,
+  childCount,
+  selected,
+  focusRole,
+  showAuthorityLayer,
+  agentOverrides,
+}: OrgGroupContainerProps) {
+  const kindMeta = KIND_META[group.kind] ?? KIND_META.pod;
+  const strikeHeat = strikeHeatLabel(group.counts.total_strikes);
+  const activeProposals = group.active_proposal_count ?? 0;
+  const focusCls = getFocusClasses(focusRole, selected);
+  const surfaceBg =
+    depth === 0 ? "bg-[var(--color-bg-canvas)]" : "bg-[var(--color-bg-surface)]";
+
+  return (
+    <div
+      className={`relative flex h-full w-full flex-col border-2 border-[var(--color-border-default)] ${surfaceBg} text-[var(--color-text-default)] transition-[border-color,background-color,opacity] duration-150 ${focusCls}`}
+    >
+      {/* Top 4px data-color bar */}
+      <div className="h-1 w-full shrink-0" style={{ backgroundColor: kindMeta.accentColor }} />
+
+      {/* Container Header Strip (72px + 4px top bar = 76px CONTAINER_HEADER_HEIGHT) */}
+      <div className="flex h-[72px] shrink-0 items-center justify-between gap-[var(--space-3)] border-b-2 border-[var(--color-border-subtle)] px-[var(--space-4)]">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-[var(--space-2)]">
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className="inline-block h-2 w-2 shrink-0"
+                style={{ backgroundColor: kindMeta.accentColor }}
+                aria-hidden="true"
+              />
+              <span className="flint-eyebrow text-[var(--color-text-subtle)]">
+                {kindMeta.label}
+              </span>
+            </span>
+            <span className="flint-eyebrow text-[var(--color-text-subtle)]">
+              · {childCount} {childCount === 1 ? "subgroup" : "subgroups"}
+            </span>
+            {focusRole === "ancestor" && (
+              <span className="flint-badge flint-badge-bright">Ancestor</span>
+            )}
+            {focusRole === "descendant" && (
+              <span className="flint-badge flint-badge-bright">Descendant</span>
+            )}
+            {(focusRole === "direct_isolated" || focusRole === "transitive_isolated") && (
+              <span className="flint-badge flint-badge-danger">
+                {focusRole === "direct_isolated" ? "Isolated" : "Trans. iso"}
+              </span>
+            )}
+          </div>
+          <div
+            className="flint-heading mt-0.5 truncate font-mono text-[var(--color-text-default)]"
+            title={group.id}
+          >
+            {group.id}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-[var(--space-2)]">
+          <span className="flint-code text-[var(--color-status-success)]" title="Effective active">
+            {group.counts.active} act
+          </span>
+          {group.counts.suspended > 0 && (
+            <span className="flint-code text-[var(--color-status-warning)]">
+              {group.counts.suspended} susp
+            </span>
+          )}
+          {group.counts.expelled > 0 && (
+            <span className="flint-code text-[var(--color-status-danger)]">
+              {group.counts.expelled} exp
+            </span>
+          )}
+          <span className="flint-code text-[var(--color-text-subtle)]">
+            dir {group.direct_member_count}
+          </span>
+          {activeProposals > 0 && (
+            <span className="flint-badge flint-badge-bright">{activeProposals} prop</span>
+          )}
+          {strikeHeat && <span className={strikeHeat.badgeCls}>{strikeHeat.label}</span>}
+          {showAuthorityLayer && agentOverrides && agentOverrides.count > 0 && (
+            <span className="flint-badge flint-badge-warning">
+              {agentOverrides.count} ag · ≤{agentOverrides.maxWeight}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function IsolationZoneFrameComponent({
+  descriptor,
+  opposingLabels,
+  activeAgents,
+  focusState,
+}: IsolationZoneFrameProps) {
+  const borderCls = descriptor.isUnconstrained
+    ? focusState === "contains_selected"
+      ? "border-[var(--color-border-bright)]"
+      : "border-[var(--color-border-default)]"
+    : focusState === "contains_selected"
+      ? "border-[var(--color-border-bright)]"
+      : "border-[var(--color-status-danger)]";
+
+  const opacityCls = focusState === "dimmed" ? "opacity-35" : "opacity-100";
+
+  return (
+    <div
+      className={`flint-view-enter flex h-full w-full flex-col border-2 border-dashed bg-[var(--color-bg-canvas)] transition-[border-color,opacity] duration-150 ${borderCls} ${opacityCls}`}
+    >
+      <div
+        className={`flex h-[44px] shrink-0 items-center justify-between gap-[var(--space-3)] border-b-2 border-dashed px-[var(--space-4)] ${
+          descriptor.isUnconstrained
+            ? "border-[var(--color-border-default)] bg-[var(--color-bg-surface)]"
+            : "border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)]"
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-[var(--space-2)]">
+          <span
+            className={`inline-block h-2 w-2 shrink-0 ${
+              descriptor.isUnconstrained
+                ? "bg-[var(--color-border-strong)]"
+                : "bg-[var(--color-status-danger)]"
+            }`}
+            aria-hidden="true"
+          />
+          <span
+            className={`flint-eyebrow ${
+              descriptor.isUnconstrained
+                ? "text-[var(--color-text-muted)]"
+                : "text-[var(--color-status-danger)]"
+            }`}
+          >
+            {descriptor.label}
+          </span>
+          {opposingLabels.length > 0 && (
+            <span className="flint-code truncate text-[var(--color-text-subtle)]">
+              ⊥ {opposingLabels.join(", ")}
+            </span>
+          )}
+          {focusState === "opposing_selected" && (
+            <span className="flint-badge flint-badge-danger">Isolated</span>
+          )}
+        </div>
+
+        <div className="flint-code shrink-0 text-[var(--color-text-subtle)]">
+          {descriptor.groupIds.length}{" "}
+          {descriptor.groupIds.length === 1 ? "group" : "groups"} · {activeAgents} act
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export const OrgGroupCard = memo(OrgGroupCardComponent);
+export const OrgGroupContainer = memo(OrgGroupContainerComponent);
+export const IsolationZoneFrame = memo(IsolationZoneFrameComponent);
