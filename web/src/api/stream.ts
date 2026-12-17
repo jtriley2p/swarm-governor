@@ -102,7 +102,16 @@ export function useAdminStream() {
       switch (msg.type) {
         case "sync":
           store.setStreamState({ status: "live", error: null });
-          scheduleInvalidation("health", "orgSummary", "proposals", "alerts", "effects", "revocations");
+          scheduleInvalidation(
+            "health",
+            "orgSummary",
+            "agents",
+            "agentDetail",
+            "proposals",
+            "alerts",
+            "effects",
+            "revocations",
+          );
           break;
         case "resync_required":
           scheduleInvalidation("*");
@@ -130,13 +139,13 @@ export function useAdminStream() {
             msg.kind === "vote" ||
             msg.kind === "proposal"
           ) {
-            toInvalidate.push("orgSummary", "agents");
+            toInvalidate.push("orgSummary", "agents", "agentDetail");
           }
           if (msg.kind === "action_outcome" || msg.kind === "escalate" || msg.kind === "proposal") {
             toInvalidate.push("effects");
           }
           if (msg.kind === "escalate") {
-            toInvalidate.push("alerts");
+            toInvalidate.push("alerts", "agentDetail");
           }
           scheduleInvalidation(...toInvalidate);
           break;
@@ -148,7 +157,7 @@ export function useAdminStream() {
           scheduleInvalidation("alerts", "health");
           break;
         case "revocation":
-          scheduleInvalidation("revocations", "orgSummary", "agents");
+          scheduleInvalidation("revocations", "orgSummary", "agents", "agentDetail");
           break;
         case "effect_status":
           scheduleInvalidation("effects", "health");

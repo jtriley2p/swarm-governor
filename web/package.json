@@ -12,6 +12,8 @@
   "dependencies": {
     "@tanstack/react-query": "^5.90.0",
     "@tanstack/react-virtual": "^3.13.12",
+    "@xyflow/react": "^13.1.0",
+    "elkjs": "^0.12.2",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

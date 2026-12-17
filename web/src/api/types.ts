@@ -81,12 +81,19 @@ export interface GroupSummary {
   kind: GroupKind;
   metadata: Record<string, string>;
   direct_member_count: number;
+  active_proposal_count?: number;
   counts: {
     active: number;
     suspended: number;
     expelled: number;
     total_strikes: number;
   };
+}
+
+export interface ActionSummary {
+  action_type: string;
+  scope: string | null;
+  proposers: string;
 }
 
 export interface AuthorityEdgeSummary {
@@ -107,6 +114,12 @@ export interface OrgSummaryResponse {
     total_strikes: number;
     groups: number;
   };
+  all_active?: {
+    active: number;
+    active_proposal_count: number;
+  };
+  action_scopes?: string[];
+  actions?: ActionSummary[];
   groups: GroupSummary[];
   sub_group_of: { child: string; parent: string }[];
   authority_over: AuthorityEdgeSummary[];
@@ -119,12 +132,48 @@ export interface AgentSummaryItem {
   suspended_until: number | null;
   strikes: number;
   pubkey_alg: string;
+  pubkey_bytes_len?: number;
   pubkey_hex_prefix: string;
   direct_groups: string[];
   effective_groups: string[];
   metadata: Record<string, string>;
   escalation_count_in_window: number;
   escalation_max_count: number;
+  escalation_window_secs?: number;
+}
+
+export interface AgentBallotItem {
+  seq: number;
+  timestamp: number;
+  proposal_id: string | null;
+  event_hash_hex: string;
+  payload: Record<string, unknown>;
+}
+
+export interface AgentDetailResponse {
+  id: string;
+  status: "active" | "suspended" | "expelled";
+  suspended_until: number | null;
+  strikes: number;
+  pubkey_alg: string;
+  pubkey_bytes_len: number;
+  pubkey_hex: string;
+  pubkey_hash_hex: string;
+  direct_groups: string[];
+  effective_groups: string[];
+  metadata: Record<string, string>;
+  direct_authority_edges: AuthorityEdgeSummary[];
+  inherited_authority_edges: AuthorityEdgeSummary[];
+  escalation: {
+    count_in_window: number;
+    max_count: number;
+    window_secs: number;
+    recent_timestamps: number[];
+    all_timestamps: number[];
+  };
+  recent_proposals: ProposalSummary[];
+  recent_ballots: AgentBallotItem[];
+  server_time: number;
 }
 
 export interface AgentsResponse {

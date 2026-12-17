@@ -1,10 +1,15 @@
-import { ShieldAlert } from "lucide-react";
+import { lazy, Suspense } from "react";
+import { Loader2, ShieldAlert } from "lucide-react";
 import { useAdminStream } from "./api/stream";
 import { ConnectionModal } from "./components/ConnectionModal";
 import { HeaderStrip } from "./components/HeaderStrip";
 import { LedgerPage } from "./pages/LedgerPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { useGovernorStore } from "./store/useGovernorStore";
+
+const TopologyPage = lazy(() =>
+  import("./pages/TopologyPage").then((m) => ({ default: m.TopologyPage })),
+);
 
 export function App() {
   useAdminStream();
@@ -39,7 +44,22 @@ export function App() {
       )}
 
       <main className="mx-auto max-w-[1600px] px-4 py-5 sm:px-6">
-        {activeTab === "overview" ? <OverviewPage /> : <LedgerPage />}
+        {activeTab === "overview" ? (
+          <OverviewPage />
+        ) : activeTab === "topology" ? (
+          <Suspense
+            fallback={
+              <div className="flex h-[540px] items-center justify-center gap-2 rounded-xl border border-slate-800 bg-slate-950 text-sm text-slate-400">
+                <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+                Loading Topology workspace...
+              </div>
+            }
+          >
+            <TopologyPage />
+          </Suspense>
+        ) : (
+          <LedgerPage />
+        )}
       </main>
 
       <ConnectionModal />

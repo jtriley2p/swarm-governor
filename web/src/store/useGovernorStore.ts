@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { AdminStreamMessage, EventKind, VerificationReport } from "../api/types";
+import type { AuthorityScopeFilter, LayoutDirection } from "../lib/orgTopology";
 
 const BASE_URL_KEY = "governor.adminBaseUrl";
 const SESSION_TOKEN_KEY = "governor.adminToken";
@@ -21,8 +22,19 @@ function safeReadSession(key: string): string {
   }
 }
 
-export type ActiveTab = "overview" | "ledger";
+export type ActiveTab = "overview" | "topology" | "ledger";
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "auth_error" | "error";
+
+export interface TopologyState {
+  layoutDirection: LayoutDirection;
+  showAllActiveNode: boolean;
+  showHierarchyLayer: boolean;
+  muteHierarchyOnAuthority: boolean;
+  showAuthorityLayer: boolean;
+  authorityScopeFilter: AuthorityScopeFilter;
+  showIsolationLayer: boolean;
+  isolationFocusMode: boolean;
+}
 
 export interface LedgerFilters {
   kind: EventKind | "";
@@ -62,6 +74,10 @@ interface GovernorStore {
   ledgerFilters: LedgerFilters;
   selectedEventSeq: number | null;
 
+  topology: TopologyState;
+  selectedGroupId: string | null;
+  selectedAgentId: string | null;
+
   setConnection: (baseUrl: string, token: string, persistInSession: boolean) => void;
   setActiveTab: (tab: ActiveTab) => void;
   setConnectionModalOpen: (open: boolean) => void;
@@ -82,9 +98,26 @@ interface GovernorStore {
   setLedgerFilters: (patch: Partial<LedgerFilters>) => void;
   resetLedgerFilters: () => void;
   jumpToProposalLedger: (proposalId: string) => void;
+  jumpToAgentLedger: (agentId: string) => void;
   jumpToSeqInspector: (seq: number) => void;
   setSelectedEventSeq: (seq: number | null) => void;
+
+  setTopologyState: (patch: Partial<TopologyState>) => void;
+  setSelectedGroupId: (groupId: string | null) => void;
+  setSelectedAgentId: (agentId: string | null) => void;
+  openGroupInTopology: (groupId: string) => void;
 }
+
+const DEFAULT_TOPOLOGY: TopologyState = {
+  layoutDirection: "TB",
+  showAllActiveNode: true,
+  showHierarchyLayer: true,
+  muteHierarchyOnAuthority: false,
+  showAuthorityLayer: true,
+  authorityScopeFilter: "__all__",
+  showIsolationLayer: true,
+  isolationFocusMode: false,
+};
 
 const DEFAULT_LEDGER_FILTERS: LedgerFilters = {
   kind: "",
@@ -119,6 +152,10 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
 
   ledgerFilters: DEFAULT_LEDGER_FILTERS,
   selectedEventSeq: null,
+
+  topology: DEFAULT_TOPOLOGY,
+  selectedGroupId: null,
+  selectedAgentId: null,
 
   setConnection: (baseUrl, token, persistInSession) => {
     const cleanUrl = baseUrl.trim().replace(/\/+$/, "");
@@ -243,13 +280,43 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
         order: "asc",
       },
       selectedEventSeq: null,
+      selectedAgentId: null,
+      selectedGroupId: null,
+    }),
+
+  jumpToAgentLedger: (agentId) =>
+    set({
+      activeTab: "ledger",
+      ledgerFilters: {
+        ...DEFAULT_LEDGER_FILTERS,
+        author: `agent:${agentId}`,
+        order: "desc",
+      },
+      selectedEventSeq: null,
+      selectedAgentId: null,
+      selectedGroupId: null,
     }),
 
   jumpToSeqInspector: (seq) =>
     set({
       activeTab: "ledger",
       selectedEventSeq: seq,
+      selectedAgentId: null,
     }),
 
   setSelectedEventSeq: (selectedEventSeq) => set({ selectedEventSeq }),
+
+  setTopologyState: (patch) =>
+    set((s) => ({
+      topology: { ...s.topology, ...patch },
+    })),
+
+  setSelectedGroupId: (selectedGroupId) => set({ selectedGroupId }),
+  setSelectedAgentId: (selectedAgentId) => set({ selectedAgentId }),
+  openGroupInTopology: (groupId) =>
+    set({
+      activeTab: "topology",
+      selectedGroupId: groupId,
+      selectedAgentId: null,
+    }),
 }));

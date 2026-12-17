@@ -5,6 +5,7 @@ import {
   Bell,
   CheckCircle2,
   Loader2,
+  Network,
   PauseCircle,
   RefreshCw,
   ScrollText,
@@ -116,7 +117,7 @@ export function HeaderStrip() {
                   Swarm Governor
                 </span>
                 <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                  PHASE 1
+                  PHASE 2
                 </span>
               </div>
               <div className="font-mono text-[10px] text-slate-500">
@@ -138,6 +139,18 @@ export function HeaderStrip() {
             >
               <Activity className="h-3.5 w-3.5" />
               Overview
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("topology")}
+              className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                activeTab === "topology"
+                  ? "bg-slate-800 text-slate-100 shadow-xs"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Network className="h-3.5 w-3.5" />
+              Topology
             </button>
             <button
               type="button"

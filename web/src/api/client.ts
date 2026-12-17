@@ -1,5 +1,6 @@
 import type {
   AdminHealthResponse,
+  AgentDetailResponse,
   AgentsResponse,
   AlertsResponse,
   CheckpointsResponse,
@@ -102,6 +103,8 @@ export function fetchOrgSummary(cfg: AdminClientConfig, signal?: AbortSignal) {
 export interface FetchAgentsParams {
   group?: string;
   status?: string;
+  min_strikes?: number;
+  membership?: "direct" | "transitive" | "";
   q?: string;
   cursor?: string;
   limit?: number;
@@ -118,10 +121,25 @@ export function fetchAgents(
     {
       group: params.group,
       status: params.status,
+      min_strikes: params.min_strikes,
+      membership: params.membership || undefined,
       q: params.q,
       cursor: params.cursor,
       limit: params.limit,
     },
+    signal,
+  );
+}
+
+export function fetchAgentDetail(
+  cfg: AdminClientConfig,
+  agentId: string,
+  signal?: AbortSignal,
+) {
+  return fetchAdminJson<AgentDetailResponse>(
+    cfg,
+    `/admin/agents/${encodeURIComponent(agentId)}`,
+    undefined,
     signal,
   );
 }
