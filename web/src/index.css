@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "@xyflow/react/dist/style.css";
 
 @layer base {
   html,
@@ -16,36 +15,4 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
-}
-
-/* Dark theme overrides for @xyflow/react controls & minimap */
-.react-flow__controls {
-  background: rgb(15 23 42 / 0.92);
-  border: 1px solid rgb(30 41 59);
-  border-radius: 0.5rem;
-  box-shadow: 0 10px 25px -5px rgb(0 0 0 / 0.5);
-  overflow: hidden;
-}
-
-.react-flow__controls-button {
-  background: transparent !important;
-  border-bottom: 1px solid rgb(30 41 59) !important;
-  color: rgb(148 163 184) !important;
-  fill: rgb(148 163 184) !important;
-}
-
-.react-flow__controls-button:hover {
-  background: rgb(30 41 59) !important;
-  color: rgb(241 245 249) !important;
-  fill: rgb(241 245 249) !important;
-}
-
-.react-flow__minimap {
-  background: rgb(2 6 23 / 0.92) !important;
-  border: 1px solid rgb(30 41 59);
-  border-radius: 0.5rem;
-}
-
-.react-flow__attribution {
-  display: none;
 }

@@ -1,3 +1,12 @@
+import {
+  forceCenter,
+  forceLink,
+  forceManyBody,
+  forceSimulation,
+  forceY,
+  type SimulationLinkDatum,
+  type SimulationNodeDatum,
+} from "d3-force";
 import ELK from "elkjs/lib/elk.bundled.js";
 import type { AuthorityEdgeSummary, GroupSummary, OrgSummaryResponse } from "../api/types";
 
@@ -8,6 +17,7 @@ export const ALL_ACTIVE_NODE_WIDTH = 264;
 export const ALL_ACTIVE_NODE_HEIGHT = 104;
 
 export type LayoutDirection = "TB" | "LR";
+export type LayoutMode = "force" | LayoutDirection;
 export type AuthorityScopeFilter = "__all__" | "__unscoped__" | (string & {});
 
 export interface IsolationAnalysis {
@@ -438,4 +448,603 @@ export async function computeOrgDagLayout(
   }
 
   return positions;
+}
+
+interface ForceGroupSimNode extends SimulationNodeDatum {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  depth: number;
+}
+
+interface ForceGroupSimLink extends SimulationLinkDatum<ForceGroupSimNode> {
+  source: string | ForceGroupSimNode;
+  target: string | ForceGroupSimNode;
+  kind: "subgroup" | "authority";
+}
+
+function hashStringToUnit(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return (h % 10_000) / 10_000;
+}
+
+/**
+ * Computes longest-path depth from root ancestors in the `SubGroupOf` DAG.
+ * Root groups have depth 0; children sit below their deepest parent.
+ */
+function computeDagDepths(
+  groupIds: string[],
+  subGroupOf: { child: string; parent: string }[],
+): Map<string, number> {
+  const parentsMap = new Map<string, string[]>();
+  for (const e of subGroupOf) {
+    const list = parentsMap.get(e.child);
+    if (list) list.push(e.parent);
+    else parentsMap.set(e.child, [e.parent]);
+  }
+  const memo = new Map<string, number>();
+  const visiting = new Set<string>();
+
+  const depthOf = (gid: string): number => {
+    const cached = memo.get(gid);
+    if (cached !== undefined) return cached;
+    if (visiting.has(gid)) return 0;
+    visiting.add(gid);
+    const parents = parentsMap.get(gid) ?? [];
+    let best = 0;
+    for (const p of parents) {
+      best = Math.max(best, depthOf(p) + 1);
+    }
+    visiting.delete(gid);
+    memo.set(gid, best);
+    return best;
+  };
+
+  for (const gid of groupIds) depthOf(gid);
+  return memo;
+}
+
+/**
+ * Resolves rectangular AABB overlaps between nodes with generous padding so cards never collide.
+ * Respects pinned/dragged nodes (`fx != null || fy != null`) by shifting the unpinned neighbor instead.
+ */
+function separateRectOverlaps(
+  nodes: ForceGroupSimNode[],
+  padX: number,
+  padY: number,
+  strength: number,
+) {
+  for (let i = 0; i < nodes.length; i++) {
+    const a = nodes[i];
+    const aPinned = a.fx != null || a.fy != null;
+    for (let j = i + 1; j < nodes.length; j++) {
+      const b = nodes[j];
+      const bPinned = b.fx != null || b.fy != null;
+      if (aPinned && bPinned) continue;
+
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const minX = (a.width + b.width) / 2 + padX;
+      const minY = (a.height + b.height) / 2 + padY;
+      const overlapX = minX - Math.abs(dx);
+      const overlapY = minY - Math.abs(dy);
+
+      if (overlapX > 0 && overlapY > 0) {
+        if (overlapX < overlapY) {
+          const dir = dx >= 0 ? 1 : -1;
+          const totalPush = overlapX * strength;
+          if (aPinned) {
+            b.x += totalPush * dir;
+          } else if (bPinned) {
+            a.x -= totalPush * dir;
+          } else {
+            a.x -= (totalPush / 2) * dir;
+            b.x += (totalPush / 2) * dir;
+          }
+        } else {
+          const dir = dy >= 0 ? 1 : -1;
+          const totalPush = overlapY * strength;
+          if (aPinned) {
+            b.y += totalPush * dir;
+          } else if (bPinned) {
+            a.y -= totalPush * dir;
+          } else {
+            a.y -= (totalPush / 2) * dir;
+            b.y += (totalPush / 2) * dir;
+          }
+        }
+      }
+    }
+  }
+}
+
+export interface LiveForceSimulation {
+  /** Snapshot of current top-left node rectangles. */
+  getPositions: () => Map<string, PositionedGroupNode>;
+  /** Begin dragging a node (sets `fx`/`fy` and reheats physics). */
+  startDrag: (id: string, topLeftX: number, topLeftY: number) => void;
+  /** Update dragged node position while physics react live around it. */
+  dragTo: (id: string, topLeftX: number, topLeftY: number) => void;
+  /** Release dragged node and let the simulation smoothly cool down. */
+  endDrag: (id: string) => void;
+  /** Subscribe to live animation-frame ticks. Returns unsubscribe function. */
+  onTick: (listener: (positions: Map<string, PositionedGroupNode>) => void) => () => void;
+  /** Re-run deterministic layout from initial equilibrium. */
+  stop: () => void;
+}
+
+/**
+ * Builds a deterministic semantic `d3-force` simulation pre-settled to equilibrium,
+ * with live interactive drag support (`startDrag` / `dragTo` / `endDrag`) so dragging
+ * a group pulls connected pods and repels isolated clusters smoothly at 60fps.
+ */
+export function createLiveForceSimulation(
+  groups: GroupSummary[],
+  subGroupOf: { child: string; parent: string }[],
+  authorityOver: AuthorityEdgeSummary[],
+  isolatedFrom: [string, string][],
+  includeAllActive: boolean,
+): LiveForceSimulation {
+  const sortedGroups = [...groups].sort((a, b) => a.id.localeCompare(b.id));
+  const groupIdSet = new Set(sortedGroups.map((g) => g.id));
+
+  const depths = computeDagDepths(
+    sortedGroups.map((g) => g.id),
+    subGroupOf,
+  );
+
+  const n = sortedGroups.length;
+  const initRadius = Math.max(220, n * 48);
+  const simNodes: ForceGroupSimNode[] = sortedGroups.map((g, idx) => {
+    const angle = (2 * Math.PI * idx) / Math.max(1, n) - Math.PI / 2;
+    const jitter = (hashStringToUnit(g.id) - 0.5) * 32;
+    const depth = depths.get(g.id) ?? 0;
+    return {
+      id: g.id,
+      x: Math.cos(angle) * initRadius + jitter,
+      y: Math.sin(angle) * initRadius * 0.72 + depth * 110,
+      width: GROUP_NODE_WIDTH,
+      height: GROUP_NODE_HEIGHT,
+      depth,
+    };
+  });
+
+  const nodeById = new Map(simNodes.map((nd) => [nd.id, nd]));
+  const simLinks: ForceGroupSimLink[] = [];
+  const seenLinkKeys = new Set<string>();
+
+  const validSubEdges = subGroupOf
+    .filter((e) => groupIdSet.has(e.parent) && groupIdSet.has(e.child))
+    .sort((a, b) => a.parent.localeCompare(b.parent) || a.child.localeCompare(b.child));
+
+  for (const e of validSubEdges) {
+    const key = `sg:${e.parent}->${e.child}`;
+    if (seenLinkKeys.has(key)) continue;
+    seenLinkKeys.add(key);
+    simLinks.push({ source: e.parent, target: e.child, kind: "subgroup" });
+  }
+
+  const validGroupAuth = authorityOver
+    .filter(
+      (e) =>
+        e.source.kind === "group" &&
+        groupIdSet.has(e.source.id) &&
+        groupIdSet.has(e.target) &&
+        e.source.id !== e.target,
+    )
+    .sort((a, b) => a.source.id.localeCompare(b.source.id) || a.target.localeCompare(b.target));
+
+  for (const e of validGroupAuth) {
+    const key = `auth:${e.source.id}->${e.target}`;
+    if (seenLinkKeys.has(key)) continue;
+    seenLinkKeys.add(key);
+    simLinks.push({ source: e.source.id, target: e.target, kind: "authority" });
+  }
+
+  // Expand each IsolatedFrom(a, b) to transitive descendants so whole isolated clusters separate.
+  const isolatedRepulsionPairs: [ForceGroupSimNode, ForceGroupSimNode, number][] = [];
+  const seenIsoPairs = new Set<string>();
+  const sortedIso = [...isolatedFrom]
+    .filter(([a, b]) => groupIdSet.has(a) && groupIdSet.has(b))
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+
+  for (const [a, b] of sortedIso) {
+    const descA = computeGroupDescendants(a, validSubEdges);
+    const descB = computeGroupDescendants(b, validSubEdges);
+    for (const ga of descA) {
+      for (const gb of descB) {
+        if (ga === gb) continue;
+        const pairKey = canonicalPairKey(ga, gb);
+        if (seenIsoPairs.has(pairKey)) continue;
+        seenIsoPairs.add(pairKey);
+        const na = nodeById.get(ga);
+        const nb = nodeById.get(gb);
+        if (na && nb) {
+          const isDirect = (ga === a && gb === b) || (ga === b && gb === a);
+          isolatedRepulsionPairs.push([na, nb, isDirect ? 520 : 440]);
+        }
+      }
+    }
+  }
+
+  const avgDepth =
+    simNodes.reduce((sum, nd) => sum + nd.depth, 0) / Math.max(1, simNodes.length);
+
+  const applyCustomForces = (alpha: number) => {
+    for (const [na, nb, targetDist] of isolatedRepulsionPairs) {
+      const aPinned = na.fx != null || na.fy != null;
+      const bPinned = nb.fx != null || nb.fy != null;
+      if (aPinned && bPinned) continue;
+
+      let dx = nb.x - na.x;
+      let dy = nb.y - na.y;
+      let dist = Math.hypot(dx, dy);
+      if (dist < 1) {
+        dx = 1;
+        dy = 0.25;
+        dist = Math.hypot(dx, dy);
+      }
+      if (dist < targetDist) {
+        const push = ((targetDist - dist) / targetDist) * 26 * Math.max(alpha, 0.12);
+        const ux = dx / dist;
+        const uy = dy / dist;
+        if (aPinned) {
+          nb.x += ux * push * 1.5;
+          nb.y += uy * push * 1.5;
+        } else if (bPinned) {
+          na.x -= ux * push * 1.5;
+          na.y -= uy * push * 1.5;
+        } else {
+          na.x -= ux * push;
+          na.y -= uy * push;
+          nb.x += ux * push;
+          nb.y += uy * push;
+        }
+      }
+    }
+    separateRectOverlaps(simNodes, 56, 48, 0.78);
+  };
+
+  const simulation = forceSimulation<ForceGroupSimNode>(simNodes)
+    .force(
+      "link",
+      forceLink<ForceGroupSimNode, ForceGroupSimLink>(simLinks)
+        .id((d) => d.id)
+        .distance((l) => (l.kind === "subgroup" ? 245 : 310))
+        .strength((l) => (l.kind === "subgroup" ? 0.58 : 0.24)),
+    )
+    .force("charge", forceManyBody<ForceGroupSimNode>().strength(-1050).distanceMax(1000))
+    .force(
+      "depthY",
+      forceY<ForceGroupSimNode>((d) => (d.depth - avgDepth) * 185).strength(0.085),
+    )
+    .force("center", forceCenter(0, 0).strength(0.04))
+    .velocityDecay(0.42)
+    .stop();
+
+  // Pre-settle synchronously so initial render is deterministic with zero explosion.
+  if (simNodes.length > 0) {
+    for (let tick = 0; tick < 300; tick++) {
+      simulation.tick();
+      applyCustomForces(simulation.alpha());
+    }
+    for (let pass = 0; pass < 24; pass++) {
+      separateRectOverlaps(simNodes, 52, 44, 1.0);
+    }
+    for (const nd of simNodes) {
+      nd.vx = 0;
+      nd.vy = 0;
+    }
+  }
+
+  let virtualAllActivePos: PositionedGroupNode | null = null;
+  if (includeAllActive) {
+    if (simNodes.length === 0) {
+      virtualAllActivePos = {
+        id: ALL_ACTIVE_GROUP_ID,
+        x: 0,
+        y: 0,
+        width: ALL_ACTIVE_NODE_WIDTH,
+        height: ALL_ACTIVE_NODE_HEIGHT,
+        isVirtual: true,
+      };
+    } else {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      for (const nd of simNodes) {
+        const x = nd.x - nd.width / 2;
+        const y = nd.y - nd.height / 2;
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x + nd.width);
+        minY = Math.min(minY, y);
+      }
+      virtualAllActivePos = {
+        id: ALL_ACTIVE_GROUP_ID,
+        x: Math.round((minX + maxX) / 2 - ALL_ACTIVE_NODE_WIDTH / 2),
+        y: Math.round(minY - ALL_ACTIVE_NODE_HEIGHT - 64),
+        width: ALL_ACTIVE_NODE_WIDTH,
+        height: ALL_ACTIVE_NODE_HEIGHT,
+        isVirtual: true,
+      };
+    }
+  }
+
+  const getPositions = (): Map<string, PositionedGroupNode> => {
+    const out = new Map<string, PositionedGroupNode>();
+    for (const nd of simNodes) {
+      out.set(nd.id, {
+        id: nd.id,
+        x: Math.round(nd.x - nd.width / 2),
+        y: Math.round(nd.y - nd.height / 2),
+        width: nd.width,
+        height: nd.height,
+      });
+    }
+    if (virtualAllActivePos) {
+      out.set(ALL_ACTIVE_GROUP_ID, { ...virtualAllActivePos });
+    }
+    return out;
+  };
+
+  const listeners = new Set<(positions: Map<string, PositionedGroupNode>) => void>();
+  const emitPositions = () => {
+    if (listeners.size === 0) return;
+    const snap = getPositions();
+    for (const cb of listeners) cb(snap);
+  };
+
+  simulation.on("tick", () => {
+    applyCustomForces(simulation.alpha());
+    emitPositions();
+  });
+
+  return {
+    getPositions,
+    startDrag(id, topLeftX, topLeftY) {
+      if (id === ALL_ACTIVE_GROUP_ID && virtualAllActivePos) {
+        virtualAllActivePos = { ...virtualAllActivePos, x: topLeftX, y: topLeftY };
+        emitPositions();
+        return;
+      }
+      const nd = nodeById.get(id);
+      if (!nd) return;
+      nd.fx = topLeftX + nd.width / 2;
+      nd.fy = topLeftY + nd.height / 2;
+      nd.x = nd.fx;
+      nd.y = nd.fy;
+      simulation.alphaTarget(0.28).restart();
+    },
+    dragTo(id, topLeftX, topLeftY) {
+      if (id === ALL_ACTIVE_GROUP_ID && virtualAllActivePos) {
+        virtualAllActivePos = { ...virtualAllActivePos, x: topLeftX, y: topLeftY };
+        emitPositions();
+        return;
+      }
+      const nd = nodeById.get(id);
+      if (!nd) return;
+      nd.fx = topLeftX + nd.width / 2;
+      nd.fy = topLeftY + nd.height / 2;
+      nd.x = nd.fx;
+      nd.y = nd.fy;
+      if (simulation.alpha() < 0.08) {
+        simulation.alpha(0.18).restart();
+      }
+      emitPositions();
+    },
+    endDrag(id) {
+      if (id === ALL_ACTIVE_GROUP_ID) return;
+      const nd = nodeById.get(id);
+      if (!nd) return;
+      nd.fx = null;
+      nd.fy = null;
+      simulation.alphaTarget(0);
+    },
+    onTick(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    stop() {
+      simulation.stop();
+      listeners.clear();
+    },
+  };
+}
+
+/**
+ * Synchronous deterministic semantic force-directed layout snapshot over concrete `Group` nodes.
+ */
+export function computeForceOrgLayout(
+  groups: GroupSummary[],
+  subGroupOf: { child: string; parent: string }[],
+  authorityOver: AuthorityEdgeSummary[],
+  isolatedFrom: [string, string][],
+  includeAllActive: boolean,
+): Map<string, PositionedGroupNode> {
+  const sim = createLiveForceSimulation(
+    groups,
+    subGroupOf,
+    authorityOver,
+    isolatedFrom,
+    includeAllActive,
+  );
+  const pos = sim.getPositions();
+  sim.stop();
+  return pos;
+}
+
+export interface RectBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type RectSide = "top" | "bottom" | "left" | "right";
+
+/**
+ * Computes the exact point on `fromRect`'s perimeter along the segment from `fromRect`'s center
+ * toward `toRect`'s center, along with which side of the rectangle it exits.
+ */
+export function computeRectIntersection(
+  fromRect: RectBox,
+  toRect: RectBox,
+): { x: number; y: number; side: RectSide } {
+  const cx = fromRect.x + fromRect.width / 2;
+  const cy = fromRect.y + fromRect.height / 2;
+  const tx = toRect.x + toRect.width / 2;
+  const ty = toRect.y + toRect.height / 2;
+
+  const dx = tx - cx;
+  const dy = ty - cy;
+  const hw = fromRect.width / 2;
+  const hh = fromRect.height / 2;
+
+  if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) {
+    return { x: cx, y: cy + hh, side: "bottom" };
+  }
+
+  const scaleX = Math.abs(dx) > 0.001 ? hw / Math.abs(dx) : Infinity;
+  const scaleY = Math.abs(dy) > 0.001 ? hh / Math.abs(dy) : Infinity;
+
+  if (scaleX < scaleY) {
+    const side: RectSide = dx >= 0 ? "right" : "left";
+    return {
+      x: cx + (dx >= 0 ? hw : -hw),
+      y: cy + dy * scaleX,
+      side,
+    };
+  }
+  const side: RectSide = dy >= 0 ? "bottom" : "top";
+  return {
+    x: cx + dx * scaleY,
+    y: cy + (dy >= 0 ? hh : -hh),
+    side,
+  };
+}
+
+export interface EdgePathGeometry {
+  path: string;
+  labelX: number;
+  labelY: number;
+}
+
+function sideNormal(side: RectSide): [number, number] {
+  switch (side) {
+    case "top":
+      return [0, -1];
+    case "bottom":
+      return [0, 1];
+    case "left":
+      return [-1, 0];
+    case "right":
+      return [1, 0];
+  }
+}
+
+/**
+ * Computes a smooth cubic bezier curve between the closest perimeter points of two rects.
+ */
+export function computeFloatingBezierPath(
+  sourceRect: RectBox,
+  targetRect: RectBox,
+  padTarget = 4,
+): EdgePathGeometry {
+  const s = computeRectIntersection(sourceRect, targetRect);
+  const tRaw = computeRectIntersection(targetRect, sourceRect);
+  const [tnx, tny] = sideNormal(tRaw.side);
+  const tx = tRaw.x + tnx * padTarget;
+  const ty = tRaw.y + tny * padTarget;
+
+  const dist = Math.hypot(tx - s.x, ty - s.y);
+  const ctrl = Math.min(84, Math.max(28, dist * 0.28));
+  const [snx, sny] = sideNormal(s.side);
+  const c1x = s.x + snx * ctrl;
+  const c1y = s.y + sny * ctrl;
+  const c2x = tx + tnx * ctrl;
+  const c2y = ty + tny * ctrl;
+
+  const labelX = 0.125 * s.x + 0.375 * c1x + 0.375 * c2x + 0.125 * tx;
+  const labelY = 0.125 * s.y + 0.375 * c1y + 0.375 * c2y + 0.125 * ty;
+
+  return {
+    path: `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
+    labelX,
+    labelY,
+  };
+}
+
+/**
+ * Computes a clean directional cubic bezier between standard hierarchy faces (`TB` or `LR`).
+ */
+export function computeLayeredHierarchyPath(
+  sourceRect: RectBox,
+  targetRect: RectBox,
+  direction: LayoutDirection,
+  padTarget = 4,
+): EdgePathGeometry {
+  if (direction === "TB") {
+    const sx = sourceRect.x + sourceRect.width / 2;
+    const sy = sourceRect.y + sourceRect.height;
+    const tx = targetRect.x + targetRect.width / 2;
+    const ty = targetRect.y - padTarget;
+    const midY = (sy + ty) / 2;
+    return {
+      path: `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${sx.toFixed(1)} ${midY.toFixed(1)}, ${tx.toFixed(1)} ${midY.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
+      labelX: (sx + tx) / 2,
+      labelY: midY,
+    };
+  }
+  const sx = sourceRect.x + sourceRect.width;
+  const sy = sourceRect.y + sourceRect.height / 2;
+  const tx = targetRect.x - padTarget;
+  const ty = targetRect.y + targetRect.height / 2;
+  const midX = (sx + tx) / 2;
+  return {
+    path: `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${midX.toFixed(1)} ${sy.toFixed(1)}, ${midX.toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
+    labelX: midX,
+    labelY: (sy + ty) / 2,
+  };
+}
+
+/**
+ * Computes a bowed quadratic bezier between the closest perimeter points of two rects,
+ * offsetting laterally so parallel/overlapping authority or isolation edges never collide.
+ */
+export function computeBowedEdgePath(
+  sourceRect: RectBox,
+  targetRect: RectBox,
+  bowPx: number,
+  padTarget = 4,
+): EdgePathGeometry {
+  const s = computeRectIntersection(sourceRect, targetRect);
+  const tRaw = computeRectIntersection(targetRect, sourceRect);
+  const [tnx, tny] = sideNormal(tRaw.side);
+  const tx = tRaw.x + tnx * padTarget;
+  const ty = tRaw.y + tny * padTarget;
+
+  const dx = tx - s.x;
+  const dy = ty - s.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const cx = (s.x + tx) / 2 + nx * bowPx;
+  const cy = (s.y + ty) / 2 + ny * bowPx;
+
+  const labelX = 0.25 * s.x + 0.5 * cx + 0.25 * tx;
+  const labelY = 0.25 * s.y + 0.5 * cy + 0.25 * ty;
+
+  return {
+    path: `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
+    labelX,
+    labelY,
+  };
 }

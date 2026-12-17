@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Copy, FileCode2, KeySquare, Loader2, ShieldCheck, X } from "lucide-react";
 import { fetchEvents } from "../api/client";
@@ -21,6 +21,15 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
   const seq = eventSummary?.seq ?? selectedSeq;
+
+  useEffect(() => {
+    if (seq === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [seq, onClose]);
 
   // Fetch full event with canonical CBOR & full signature hex on demand when drawer is open.
   const fullEventQuery = useQuery({
@@ -51,7 +60,12 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/60 backdrop-blur-[1px]">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-40 flex justify-end bg-slate-950/60 backdrop-blur-[1px]"
+    >
       <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-800 bg-slate-950 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">

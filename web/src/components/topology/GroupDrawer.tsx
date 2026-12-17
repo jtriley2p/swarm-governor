@@ -5,13 +5,11 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   ChevronRight,
-  Crosshair,
   Flame,
   GitBranch,
   Globe,
   Loader2,
   Search,
-  ShieldAlert,
   ShieldBan,
   Users,
   X,
@@ -28,6 +26,7 @@ import { useGovernorStore } from "../../store/useGovernorStore";
 interface GroupDrawerProps {
   org: OrgSummaryResponse;
   groupId: string;
+  hasChildDrawerOpen?: boolean;
   onClose: () => void;
   onSelectGroup: (groupId: string) => void;
   onSelectAgent: (agentId: string) => void;
@@ -38,14 +37,13 @@ type DrawerTab = "roster" | "relations";
 export function GroupDrawer({
   org,
   groupId,
+  hasChildDrawerOpen = false,
   onClose,
   onSelectGroup,
   onSelectAgent,
 }: GroupDrawerProps) {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
-  const isolationFocusMode = useGovernorStore((s) => s.topology.isolationFocusMode);
-  const setTopologyState = useGovernorStore((s) => s.setTopologyState);
 
   const [tab, setTab] = useState<DrawerTab>("roster");
   const [searchInput, setSearchInput] = useState("");
@@ -64,6 +62,37 @@ export function GroupDrawer({
   useEffect(() => {
     setMembershipFilter("");
   }, [groupId]);
+
+  // Dismiss on Escape or clicking outside the drawer (except graph nodes/controls/toolbar).
+  useEffect(() => {
+    if (hasChildDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (
+        target.closest("[data-group-drawer]") ||
+        target.closest("[data-agent-drawer]") ||
+        target.closest("[data-graph-node]") ||
+        target.closest("[data-graph-control]") ||
+        target.closest("[data-topology-toolbar]")
+      ) {
+        return;
+      }
+      // Note: pane clicks inside GraphViewport are handled on click (so panning doesn't close
+      // prematurely unless it's a true click); clicks anywhere outside the canvas close immediately.
+      if (target.closest("[data-graph-viewport]")) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [hasChildDrawerOpen, onClose]);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQuery(searchInput.trim()), 180);
@@ -160,7 +189,10 @@ export function GroupDrawer({
   );
 
   return (
-    <div className="fixed inset-y-0 right-0 z-30 flex w-full max-w-xl flex-col border-l border-slate-800 bg-slate-950/98 shadow-2xl backdrop-blur-md">
+    <div
+      data-group-drawer="true"
+      className="fixed inset-y-0 right-0 z-30 flex w-full max-w-xl flex-col border-l border-slate-800 bg-slate-950/98 shadow-2xl backdrop-blur-md"
+    >
       {/* Header */}
       <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-5 py-4">
         <div className="min-w-0">
@@ -174,22 +206,6 @@ export function GroupDrawer({
               <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
                 {group?.kind ?? "group"}
               </span>
-            )}
-            {!isVirtual && (
-              <button
-                type="button"
-                onClick={() =>
-                  setTopologyState({ isolationFocusMode: !isolationFocusMode })
-                }
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
-                  isolationFocusMode
-                    ? "border-rose-400/60 bg-rose-500/20 text-rose-200"
-                    : "border-slate-700 bg-slate-900 text-slate-300 hover:border-rose-500/40 hover:text-rose-200"
-                }`}
-              >
-                <Crosshair className="h-3 w-3" />
-                {isolationFocusMode ? "Isolation Focus On" : "Isolation Focus"}
-              </button>
             )}
           </div>
           <h2 className="mt-1 truncate font-mono text-base font-semibold text-slate-100">
@@ -236,6 +252,40 @@ export function GroupDrawer({
           <div className="text-[10px] uppercase tracking-wider text-slate-500">Proposals</div>
         </div>
       </div>
+
+      {/* Lineage & Isolation Metadata (standard neutral KV rows, visible on concrete groups) */}
+      {!isVirtual && relations.isolation && (
+        <div className="border-b border-slate-800 bg-slate-950 px-5 py-2.5">
+          <dl className="grid grid-cols-3 gap-x-4 gap-y-1 text-xs">
+            <div className="flex items-baseline justify-between gap-2">
+              <dt className="text-[11px] text-slate-400">Ancestors</dt>
+              <dd className="font-mono text-xs font-medium tabular-nums text-slate-200">
+                {relations.isolation.ancestors.size}
+              </dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-2">
+              <dt className="text-[11px] text-slate-400">Descendants</dt>
+              <dd className="font-mono text-xs font-medium tabular-nums text-slate-200">
+                {relations.isolation.descendants.size}
+              </dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-2">
+              <dt className="text-[11px] text-slate-400">Isolated</dt>
+              <dd
+                className="font-mono text-xs font-medium tabular-nums text-slate-200"
+                title={`${relations.isolation.directlyIsolated.size} direct, ${relations.isolation.allIsolated.size} total including transitive`}
+              >
+                {relations.isolation.allIsolated.size}
+                {relations.isolation.directlyIsolated.size > 0 && (
+                  <span className="ml-1 text-[10px] text-slate-400">
+                    ({relations.isolation.directlyIsolated.size} dir)
+                  </span>
+                )}
+              </dd>
+            </div>
+          </dl>
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex items-center gap-1 border-b border-slate-800 px-5 py-2">
@@ -545,43 +595,59 @@ export function GroupDrawer({
             <div className="grid grid-cols-2 gap-2.5">
               <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
                 <div className="mb-1.5 text-[10px] uppercase tracking-wider text-slate-500">
-                  Direct Parents ({relations.parents.length})
+                  Ancestors ({relations.isolation?.ancestors.size ?? relations.parents.length})
                 </div>
-                {relations.parents.length === 0 ? (
+                {(relations.isolation?.ancestors.size ?? 0) === 0 ? (
                   <div className="text-slate-500">Root tier</div>
                 ) : (
                   <div className="flex flex-wrap gap-1">
-                    {relations.parents.map((p) => (
-                      <button
-                        key={p}
-                        type="button"
-                        onClick={() => onSelectGroup(p)}
-                        className="rounded border border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] text-indigo-200 hover:bg-indigo-500/20"
-                      >
-                        {p}
-                      </button>
-                    ))}
+                    {Array.from(relations.isolation!.ancestors)
+                      .sort()
+                      .map((p) => {
+                        const isDirect = relations.parents.includes(p);
+                        return (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => onSelectGroup(p)}
+                            className="inline-flex items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] text-indigo-200 hover:bg-indigo-500/20"
+                          >
+                            {p}
+                            {!isDirect && (
+                              <span className="text-[9px] text-indigo-300/70">trans</span>
+                            )}
+                          </button>
+                        );
+                      })}
                   </div>
                 )}
               </div>
               <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
                 <div className="mb-1.5 text-[10px] uppercase tracking-wider text-slate-500">
-                  Direct Subgroups ({relations.children.length})
+                  Descendants ({relations.isolation?.descendants.size ?? relations.children.length})
                 </div>
-                {relations.children.length === 0 ? (
+                {(relations.isolation?.descendants.size ?? 0) === 0 ? (
                   <div className="text-slate-500">Leaf group</div>
                 ) : (
                   <div className="flex flex-wrap gap-1">
-                    {relations.children.map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => onSelectGroup(c)}
-                        className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20"
-                      >
-                        {c}
-                      </button>
-                    ))}
+                    {Array.from(relations.isolation!.descendants)
+                      .sort()
+                      .map((c) => {
+                        const isDirect = relations.children.includes(c);
+                        return (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => onSelectGroup(c)}
+                            className="inline-flex items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20"
+                          >
+                            {c}
+                            {!isDirect && (
+                              <span className="text-[9px] text-cyan-300/70">trans</span>
+                            )}
+                          </button>
+                        );
+                      })}
                   </div>
                 )}
               </div>
@@ -592,8 +658,8 @@ export function GroupDrawer({
           {relations.isolation && (
             <section>
               <div className="mb-2 flex items-center gap-1.5 font-semibold text-slate-200">
-                <ShieldBan className="h-3.5 w-3.5 text-rose-400" />
-                Isolation Firewalls ({relations.isolation.allIsolated.size})
+                <ShieldBan className="h-3.5 w-3.5 text-slate-400" />
+                Isolated Groups ({relations.isolation.allIsolated.size})
               </div>
               {relations.isolation.allIsolated.size === 0 ? (
                 <div className="rounded-lg border border-slate-800/80 bg-slate-900/40 px-3 py-2 text-slate-500">
@@ -610,14 +676,14 @@ export function GroupDrawer({
                           key={isoGid}
                           type="button"
                           onClick={() => onSelectGroup(isoGid)}
-                          className="flex w-full items-center justify-between rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-left hover:bg-rose-500/15"
+                          className="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-left hover:border-slate-700 hover:bg-slate-900"
                         >
                           <div className="flex items-center gap-2">
-                            <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
-                            <span className="font-mono text-rose-100">{isoGid}</span>
+                            <ShieldBan className="h-3.5 w-3.5 text-slate-400" />
+                            <span className="font-mono text-slate-200">{isoGid}</span>
                           </div>
-                          <span className="rounded bg-rose-950/80 px-1.5 py-0.5 font-mono text-[10px] uppercase text-rose-300">
-                            {isDirect ? "direct firewall" : "transitive"}
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+                            {isDirect ? "direct" : "transitive"}
                           </span>
                         </button>
                       );

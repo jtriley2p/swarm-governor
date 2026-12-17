@@ -1,5 +1,4 @@
 import { memo } from "react";
-import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 import {
   AlertTriangle,
   BadgeCheck,
@@ -13,7 +12,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { GroupKind, GroupSummary } from "../../api/types";
-import type { AggregatedAgentOverrides, LayoutDirection } from "../../lib/orgTopology";
+import type { AggregatedAgentOverrides } from "../../lib/orgTopology";
 
 export type FocusRole =
   | "none"
@@ -24,20 +23,16 @@ export type FocusRole =
   | "transitive_isolated"
   | "dimmed";
 
-export interface OrgGroupNodeData extends Record<string, unknown> {
+export interface OrgGroupCardProps {
   group: GroupSummary | null;
   isVirtualAllActive?: boolean;
   allActiveCount?: number;
   allActiveProposals?: number;
-  direction: LayoutDirection;
   selected: boolean;
   focusRole: FocusRole;
   showAuthorityLayer: boolean;
   agentOverrides: AggregatedAgentOverrides | null;
-  isolatedCount: number;
 }
-
-export type OrgGroupFlowNode = Node<OrgGroupNodeData, "orgGroup">;
 
 const KIND_STYLES: Record<
   GroupKind,
@@ -102,18 +97,16 @@ function strikeHeatStyle(strikes: number): {
   };
 }
 
-function OrgGroupNodeComponent({ data }: NodeProps<OrgGroupFlowNode>) {
-  const {
-    group,
-    isVirtualAllActive,
-    allActiveCount = 0,
-    allActiveProposals = 0,
-    selected,
-    focusRole,
-    showAuthorityLayer,
-    agentOverrides,
-  } = data;
-
+function OrgGroupCardComponent({
+  group,
+  isVirtualAllActive,
+  allActiveCount = 0,
+  allActiveProposals = 0,
+  selected,
+  focusRole,
+  showAuthorityLayer,
+  agentOverrides,
+}: OrgGroupCardProps) {
   const focusContainerCls = (() => {
     switch (focusRole) {
       case "selected":
@@ -137,10 +130,10 @@ function OrgGroupNodeComponent({ data }: NodeProps<OrgGroupFlowNode>) {
   if (isVirtualAllActive || !group) {
     return (
       <div
-        className={`relative w-[264px] cursor-pointer rounded-xl border border-dashed border-cyan-500/50 bg-slate-900/95 px-3.5 py-2.5 text-slate-100 transition-all ${focusContainerCls}`}
+        className={`relative w-[264px] rounded-xl border border-dashed border-cyan-500/50 bg-slate-900/95 px-3.5 py-2.5 text-slate-100 transition-colors transition-opacity ${focusContainerCls}`}
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex min-w-0 items-center gap-2">
             <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-cyan-500/40 bg-cyan-500/15 text-cyan-300">
               <Globe className="h-3.5 w-3.5" />
             </div>
@@ -168,9 +161,6 @@ function OrgGroupNodeComponent({ data }: NodeProps<OrgGroupFlowNode>) {
             {allActiveCount}
           </span>
         </div>
-
-        <Handle type="source" position={Position.Bottom} id="bottom" className="!opacity-0 !w-2 !h-2" />
-        <Handle type="source" position={Position.Right} id="right" className="!opacity-0 !w-2 !h-2" />
       </div>
     );
   }
@@ -182,36 +172,10 @@ function OrgGroupNodeComponent({ data }: NodeProps<OrgGroupFlowNode>) {
 
   return (
     <div
-      className={`relative w-[264px] cursor-pointer overflow-hidden rounded-xl border bg-slate-900/95 text-slate-100 shadow-lg shadow-slate-950/60 transition-all ${kindStyle.borderCls} ${focusContainerCls}`}
+      className={`relative w-[264px] overflow-hidden rounded-xl border bg-slate-900/95 text-slate-100 shadow-lg shadow-slate-950/60 transition-colors transition-opacity ${kindStyle.borderCls} ${focusContainerCls}`}
     >
       {/* Top accent strip */}
       <div className={`h-1 w-full ${kindStyle.accentBar}`} />
-
-      {/* Handles for TB / LR & lateral authority/isolation connections */}
-      <Handle
-        type="target"
-        position={Position.Top}
-        id="t-top"
-        className="!h-2 !w-2 !border-slate-900 !bg-slate-500/80"
-      />
-      <Handle
-        type="source"
-        position={Position.Bottom}
-        id="s-bottom"
-        className="!h-2 !w-2 !border-slate-900 !bg-slate-500/80"
-      />
-      <Handle
-        type="target"
-        position={Position.Left}
-        id="t-left"
-        className="!h-2 !w-2 !border-slate-900 !bg-slate-500/80"
-      />
-      <Handle
-        type="source"
-        position={Position.Right}
-        id="s-right"
-        className="!h-2 !w-2 !border-slate-900 !bg-slate-500/80"
-      />
 
       <div className="p-3">
         {/* Header Row */}
@@ -327,4 +291,4 @@ function OrgGroupNodeComponent({ data }: NodeProps<OrgGroupFlowNode>) {
   );
 }
 
-export const OrgGroupNode = memo(OrgGroupNodeComponent);
+export const OrgGroupCard = memo(OrgGroupCardComponent);

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { AdminStreamMessage, EventKind, VerificationReport } from "../api/types";
-import type { AuthorityScopeFilter, LayoutDirection } from "../lib/orgTopology";
+import type { AuthorityScopeFilter, LayoutMode } from "../lib/orgTopology";
 
 const BASE_URL_KEY = "governor.adminBaseUrl";
 const SESSION_TOKEN_KEY = "governor.adminToken";
@@ -26,14 +26,13 @@ export type ActiveTab = "overview" | "topology" | "ledger";
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "auth_error" | "error";
 
 export interface TopologyState {
-  layoutDirection: LayoutDirection;
+  layoutMode: LayoutMode;
   showAllActiveNode: boolean;
   showHierarchyLayer: boolean;
   muteHierarchyOnAuthority: boolean;
   showAuthorityLayer: boolean;
   authorityScopeFilter: AuthorityScopeFilter;
   showIsolationLayer: boolean;
-  isolationFocusMode: boolean;
 }
 
 export interface LedgerFilters {
@@ -109,14 +108,13 @@ interface GovernorStore {
 }
 
 const DEFAULT_TOPOLOGY: TopologyState = {
-  layoutDirection: "TB",
+  layoutMode: "force",
   showAllActiveNode: true,
   showHierarchyLayer: true,
   muteHierarchyOnAuthority: false,
   showAuthorityLayer: true,
   authorityScopeFilter: "__all__",
   showIsolationLayer: true,
-  isolationFocusMode: false,
 };
 
 const DEFAULT_LEDGER_FILTERS: LedgerFilters = {

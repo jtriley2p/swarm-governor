@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -53,6 +53,14 @@ export function AgentInspectorDrawer({
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [activityTab, setActivityTab] = useState<"proposals" | "ballots">("proposals");
   const nowSecs = useUnixNow();
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
@@ -120,7 +128,13 @@ export function AgentInspectorDrawer({
     : 0;
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/55 backdrop-blur-[1px]">
+    <div
+      data-agent-drawer="true"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-40 flex justify-end bg-slate-950/55 backdrop-blur-[1px]"
+    >
       <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-800 bg-slate-950 shadow-2xl">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-5 py-4">

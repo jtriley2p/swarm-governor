@@ -3,11 +3,17 @@ import type { AuthorityEdgeSummary, GroupSummary } from "../api/types";
 import {
   ALL_ACTIVE_GROUP_ID,
   aggregateAgentOverrides,
+  computeBowedEdgePath,
+  computeFloatingBezierPath,
+  computeForceOrgLayout,
   computeGroupAncestors,
   computeGroupDescendants,
   computeIsolationAnalysis,
+  computeLayeredHierarchyPath,
   computeOrgDagLayout,
+  computeRectIntersection,
   consolidateGroupAuthorityEdges,
+  createLiveForceSimulation,
   filterAuthorityEdges,
 } from "./orgTopology";
 
@@ -177,5 +183,137 @@ describe("orgTopology graph semantics", () => {
     const lr = await computeOrgDagLayout(groups, SUB_GROUP_OF, "LR", false);
     expect(lr.get("executive_council")!.x).toBeLessThan(lr.get("ops_division")!.x);
     expect(lr.get("ops_division")!.x).toBeLessThan(lr.get("alpha_pod")!.x);
+  });
+
+  it("computes deterministic, non-overlapping semantic force layout with isolation separation", () => {
+    const groups: GroupSummary[] = ALL_GROUPS.map((id) => ({
+      id,
+      kind: id.includes("jury")
+        ? "jury_pool"
+        : id.includes("council")
+          ? "council"
+          : id.includes("leads")
+            ? "role"
+            : "pod",
+      metadata: {},
+      direct_member_count: 2,
+      active_proposal_count: 0,
+      counts: { active: 2, suspended: 0, expelled: 0, total_strikes: 0 },
+    }));
+
+    const authority: AuthorityEdgeSummary[] = [
+      {
+        source: { kind: "group", id: "security_leads" },
+        target: "alpha_pod",
+        weight: "3.0",
+        weight_raw: 30_000,
+        scope: "security",
+      },
+    ];
+
+    const run1 = computeForceOrgLayout(groups, SUB_GROUP_OF, authority, ISOLATED_FROM, true);
+    const run2 = computeForceOrgLayout(
+      [...groups].reverse(),
+      [...SUB_GROUP_OF].reverse(),
+      authority,
+      ISOLATED_FROM,
+      true,
+    );
+
+    expect(run1.size).toBe(ALL_GROUPS.length + 1);
+    for (const [id, pos1] of run1.entries()) {
+      const pos2 = run2.get(id)!;
+      expect(pos2.x).toBe(pos1.x);
+      expect(pos2.y).toBe(pos1.y);
+    }
+
+    // Zero overlapping bounding boxes across all laid-out nodes.
+    const rects = Array.from(run1.values());
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        const overlaps =
+          a.x < b.x + b.width &&
+          a.x + a.width > b.x &&
+          a.y < b.y + b.height &&
+          a.y + a.height > b.y;
+        expect(overlaps).toBe(false);
+      }
+    }
+
+    // Isolated clusters (`ops_division` vs `independent_jury`) sit farther apart than
+    // tightly linked `SubGroupOf` parent-child (`ops_division` vs `alpha_pod`).
+    const center = (id: string) => {
+      const r = run1.get(id)!;
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    };
+    const dist = (a: string, b: string) => {
+      const ca = center(a);
+      const cb = center(b);
+      return Math.hypot(ca.x - cb.x, ca.y - cb.y);
+    };
+    expect(dist("ops_division", "independent_jury")).toBeGreaterThan(
+      dist("ops_division", "alpha_pod"),
+    );
+  });
+
+  it("computes floating perimeter intersection on all four rectangle sides", () => {
+    const center = { x: 0, y: 0, width: 200, height: 100 };
+    const right = computeRectIntersection(center, { x: 400, y: 0, width: 200, height: 100 });
+    expect(right.side).toBe("right");
+    expect(right.x).toBe(200);
+    expect(right.y).toBe(50);
+
+    const below = computeRectIntersection(center, { x: 0, y: 300, width: 200, height: 100 });
+    expect(below.side).toBe("bottom");
+    expect(below.x).toBe(100);
+    expect(below.y).toBe(100);
+
+    const bez = computeFloatingBezierPath(center, { x: 400, y: 0, width: 200, height: 100 });
+    expect(bez.path.startsWith("M ")).toBe(true);
+    expect(bez.labelX).toBeGreaterThan(200);
+    expect(bez.labelX).toBeLessThan(400);
+
+    const layered = computeLayeredHierarchyPath(center, { x: 0, y: 300, width: 200, height: 100 }, "TB");
+    expect(layered.path.startsWith("M 100.0 100.0 C ")).toBe(true);
+
+    const bowed = computeBowedEdgePath(center, { x: 400, y: 0, width: 200, height: 100 }, 40);
+    expect(bowed.path.startsWith("M ")).toBe(true);
+    expect(Math.abs(bowed.labelY - 50)).toBeGreaterThan(5);
+  });
+
+  it("updates node coordinates cleanly during live force simulation drag", () => {
+    const groups: GroupSummary[] = ["executive_council", "ops_division", "alpha_pod"].map((id) => ({
+      id,
+      kind: id === "executive_council" ? "council" : "pod",
+      metadata: {},
+      direct_member_count: 1,
+      active_proposal_count: 0,
+      counts: { active: 1, suspended: 0, expelled: 0, total_strikes: 0 },
+    }));
+    const sim = createLiveForceSimulation(
+      groups,
+      [
+        { child: "ops_division", parent: "executive_council" },
+        { child: "alpha_pod", parent: "ops_division" },
+      ],
+      [],
+      [],
+      false,
+    );
+    let ticks = 0;
+    const unsub = sim.onTick(() => {
+      ticks += 1;
+    });
+    sim.startDrag("alpha_pod", 500, 300);
+    sim.dragTo("alpha_pod", 620, 340);
+    const pos = sim.getPositions().get("alpha_pod")!;
+    expect(pos.x).toBe(620);
+    expect(pos.y).toBe(340);
+    expect(ticks).toBeGreaterThan(0);
+    sim.endDrag("alpha_pod");
+    unsub();
+    sim.stop();
   });
 });
