@@ -14,9 +14,13 @@ import {
   computeBowedEdgePath,
   computeFloatingBezierPath,
   computeLayeredHierarchyPath,
+  computeNestedContainmentEdgePath,
+  rectEncloses,
   type EdgePathGeometry,
   type LayoutDirection,
   type PositionedGroupNode,
+  type PositionedZoneFrame,
+  type RectBox,
 } from "../../lib/orgTopology";
 
 export interface GraphViewportNode {
@@ -24,6 +28,16 @@ export interface GraphViewportNode {
   width: number;
   height: number;
   minimapColor: string;
+  /** Compound container frames sit behind edges and leaf cards; sorted by depth. */
+  isContainer?: boolean;
+  /** Nesting depth (0 = outermost container, higher = nested deeper). */
+  depth?: number;
+  content: ReactNode;
+}
+
+export interface GraphViewportZone {
+  id: string;
+  isUnconstrained?: boolean;
   content: ReactNode;
 }
 
@@ -44,9 +58,13 @@ export interface GraphViewportEdge {
 }
 
 export interface GraphViewportHandle {
-  /** Imperatively update node/edge/minimap positions in the DOM (0 React re-renders). */
-  setPositions: (positions: Map<string, PositionedGroupNode>, animateMs?: number) => void;
-  /** Fit all currently positioned nodes into the viewport. */
+  /** Imperatively update node/edge/zone/minimap positions in the DOM (0 React re-renders). */
+  setPositions: (
+    positions: Map<string, PositionedGroupNode>,
+    animateMs?: number,
+    zones?: PositionedZoneFrame[],
+  ) => void;
+  /** Fit all currently positioned nodes & zones into the viewport. */
   fitToContent: (durationMs?: number) => void;
   /** Center viewport smoothly on a specific node ID. */
   focusNode: (id: string, durationMs?: number) => void;
@@ -57,6 +75,7 @@ export interface GraphViewportHandle {
 interface GraphViewportProps {
   nodes: GraphViewportNode[];
   edges: GraphViewportEdge[];
+  zones?: GraphViewportZone[];
   onNodeClick?: (id: string) => void;
   onPaneClick?: () => void;
   onDragStart?: (id: string, x: number, y: number) => void;
@@ -77,6 +96,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
     {
       nodes,
       edges,
+      zones = [],
       onNodeClick,
       onPaneClick,
       onDragStart,
@@ -92,13 +112,18 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
     const worldRef = useRef<HTMLDivElement | null>(null);
 
     const nodeElMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
+    const zoneElMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
     const edgePathMapRef = useRef<Map<string, SVGPathElement>>(new Map());
     const edgeLabelMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
     const minimapRectMapRef = useRef<Map<string, SVGRectElement>>(new Map());
+    const minimapZoneMapRef = useRef<Map<string, SVGRectElement>>(new Map());
     const minimapViewportRef = useRef<SVGRectElement | null>(null);
 
     const positionsRef = useRef<Map<string, PositionedGroupNode>>(new Map());
     const targetPositionsRef = useRef<Map<string, PositionedGroupNode>>(new Map());
+    const zoneBoxesRef = useRef<Map<string, RectBox>>(new Map());
+    const targetZoneBoxesRef = useRef<Map<string, RectBox>>(new Map());
+
     const zoomBehaviorRef = useRef<ZoomBehavior<HTMLDivElement, unknown> | null>(null);
     const zoomTransformRef = useRef<ZoomTransform>(zoomIdentity);
     const animFrameRef = useRef<number | null>(null);
@@ -116,13 +141,15 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       startClientY: number;
       startNodeX: number;
       startNodeY: number;
+      enclosedStarts: Map<string, { x: number; y: number }>;
       moved: boolean;
     } | null>(null);
 
     const syncMinimap = useCallback(() => {
       const container = containerRef.current;
       const posMap = positionsRef.current;
-      if (!container || posMap.size === 0) return;
+      const zMap = zoneBoxesRef.current;
+      if (!container || (posMap.size === 0 && zMap.size === 0)) return;
 
       let minX = Infinity;
       let minY = Infinity;
@@ -134,6 +161,12 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         maxX = Math.max(maxX, p.x + p.width);
         maxY = Math.max(maxY, p.y + p.height);
       }
+      for (const z of zMap.values()) {
+        minX = Math.min(minX, z.x);
+        minY = Math.min(minY, z.y);
+        maxX = Math.max(maxX, z.x + z.width);
+        maxY = Math.max(maxY, z.y + z.height);
+      }
 
       const contentW = Math.max(1, maxX - minX);
       const contentH = Math.max(1, maxY - minY);
@@ -143,6 +176,15 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       );
       const offsetX = (MINIMAP_W - contentW * scale) / 2 - minX * scale;
       const offsetY = (MINIMAP_H - contentH * scale) / 2 - minY * scale;
+
+      for (const [id, rectEl] of minimapZoneMapRef.current.entries()) {
+        const z = zMap.get(id);
+        if (!z) continue;
+        rectEl.setAttribute("x", (z.x * scale + offsetX).toFixed(1));
+        rectEl.setAttribute("y", (z.y * scale + offsetY).toFixed(1));
+        rectEl.setAttribute("width", Math.max(6, z.width * scale).toFixed(1));
+        rectEl.setAttribute("height", Math.max(6, z.height * scale).toFixed(1));
+      }
 
       for (const [id, rectEl] of minimapRectMapRef.current.entries()) {
         const p = posMap.get(id);
@@ -170,11 +212,22 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
 
     const syncDomPositions = useCallback(() => {
       const posMap = positionsRef.current;
+      const zMap = zoneBoxesRef.current;
+
+      for (const [id, el] of zoneElMapRef.current.entries()) {
+        const z = zMap.get(id);
+        if (!z) continue;
+        el.style.transform = `translate3d(${z.x}px, ${z.y}px, 0)`;
+        el.style.width = `${z.width}px`;
+        el.style.height = `${z.height}px`;
+      }
 
       for (const [id, el] of nodeElMapRef.current.entries()) {
         const p = posMap.get(id);
         if (!p) continue;
         el.style.transform = `translate3d(${p.x}px, ${p.y}px, 0)`;
+        el.style.width = `${p.width}px`;
+        el.style.height = `${p.height}px`;
       }
 
       for (const edge of edgesRef.current) {
@@ -185,7 +238,9 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
 
         const padTarget = edge.markerEndId ? 5 : 1;
         let geom: EdgePathGeometry;
-        if (edge.layeredDirection) {
+        if (rectEncloses(src, tgt) || rectEncloses(tgt, src)) {
+          geom = computeNestedContainmentEdgePath(src, tgt, padTarget);
+        } else if (edge.layeredDirection) {
           geom = computeLayeredHierarchyPath(src, tgt, edge.layeredDirection, padTarget);
         } else if (edge.bowPx && edge.bowPx !== 0) {
           geom = computeBowedEdgePath(src, tgt, edge.bowPx, padTarget);
@@ -263,7 +318,11 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
           targetPositionsRef.current.size > 0
             ? targetPositionsRef.current
             : positionsRef.current;
-        if (!el || posMap.size === 0) return;
+        const zMap =
+          targetZoneBoxesRef.current.size > 0
+            ? targetZoneBoxesRef.current
+            : zoneBoxesRef.current;
+        if (!el || (posMap.size === 0 && zMap.size === 0)) return;
 
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
@@ -278,13 +337,19 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
           maxX = Math.max(maxX, p.x + p.width);
           maxY = Math.max(maxY, p.y + p.height);
         }
+        for (const z of zMap.values()) {
+          minX = Math.min(minX, z.x);
+          minY = Math.min(minY, z.y);
+          maxX = Math.max(maxX, z.x + z.width);
+          maxY = Math.max(maxY, z.y + z.height);
+        }
 
         const contentW = Math.max(1, maxX - minX);
         const contentH = Math.max(1, maxY - minY);
-        const padding = 0.14;
+        const padding = 0.12;
         const availW = rect.width * (1 - padding * 2);
         const availH = rect.height * (1 - padding * 2);
-        const k = Math.min(1.15, Math.max(MIN_ZOOM, Math.min(availW / contentW, availH / contentH)));
+        const k = Math.min(1.1, Math.max(MIN_ZOOM, Math.min(availW / contentW, availH / contentH)));
         const tx = rect.width / 2 - ((minX + maxX) / 2) * k;
         const ty = rect.height / 2 - ((minY + maxY) / 2) * k;
 
@@ -299,7 +364,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         const p = targetPositionsRef.current.get(id) ?? positionsRef.current.get(id);
         if (!el || !p) return;
         const rect = el.getBoundingClientRect();
-        const k = Math.max(zoomTransformRef.current.k, 1.0);
+        const k = Math.max(Math.min(zoomTransformRef.current.k, 1.1), 0.85);
         const cx = p.x + p.width / 2;
         const cy = p.y + p.height / 2;
         const tx = rect.width / 2 - cx * k;
@@ -310,7 +375,11 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
     );
 
     const setPositions = useCallback(
-      (nextPositions: Map<string, PositionedGroupNode>, animateMs = 0) => {
+      (
+        nextPositions: Map<string, PositionedGroupNode>,
+        animateMs = 0,
+        nextZones?: PositionedZoneFrame[],
+      ) => {
         if (animFrameRef.current !== null) {
           cancelAnimationFrame(animFrameRef.current);
           animFrameRef.current = null;
@@ -319,16 +388,27 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         const targetSnap = new Map(nextPositions);
         targetPositionsRef.current = targetSnap;
 
+        const targetZonesSnap = new Map<string, RectBox>();
+        if (nextZones) {
+          for (const z of nextZones) {
+            targetZonesSnap.set(z.id, { x: z.x, y: z.y, width: z.width, height: z.height });
+          }
+        }
+        targetZoneBoxesRef.current = targetZonesSnap;
+
         const prevPositions = positionsRef.current;
+        const prevZones = zoneBoxesRef.current;
         const canAnimate = animateMs > 0 && prevPositions.size > 0;
 
         if (!canAnimate) {
           positionsRef.current = targetSnap;
+          zoneBoxesRef.current = targetZonesSnap;
           syncDomPositions();
           return;
         }
 
         const startSnap = new Map(prevPositions);
+        const startZonesSnap = new Map(prevZones);
         const t0 = performance.now();
 
         const step = (now: number) => {
@@ -344,15 +424,33 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
                 ...tgt,
                 x: src.x + (tgt.x - src.x) * ease,
                 y: src.y + (tgt.y - src.y) * ease,
+                width: src.width + (tgt.width - src.width) * ease,
+                height: src.height + (tgt.height - src.height) * ease,
+              });
+            }
+          }
+          const blendedZones = new Map<string, RectBox>();
+          for (const [id, tgt] of targetZonesSnap.entries()) {
+            const src = startZonesSnap.get(id);
+            if (!src) {
+              blendedZones.set(id, tgt);
+            } else {
+              blendedZones.set(id, {
+                x: src.x + (tgt.x - src.x) * ease,
+                y: src.y + (tgt.y - src.y) * ease,
+                width: src.width + (tgt.width - src.width) * ease,
+                height: src.height + (tgt.height - src.height) * ease,
               });
             }
           }
           positionsRef.current = blended;
+          zoneBoxesRef.current = blendedZones;
           syncDomPositions();
           if (raw < 1) {
             animFrameRef.current = requestAnimationFrame(step);
           } else {
             positionsRef.current = targetSnap;
+            zoneBoxesRef.current = targetZonesSnap;
             syncDomPositions();
             animFrameRef.current = null;
           }
@@ -405,7 +503,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
 
     useLayoutEffect(() => {
       syncDomPositions();
-    }, [nodes, edges, syncDomPositions]);
+    }, [nodes, edges, zones, syncDomPositions]);
 
     const handleNodePointerDown = useCallback(
       (id: string, e: ReactPointerEvent<HTMLDivElement>) => {
@@ -413,6 +511,14 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         e.stopPropagation();
         const pos = positionsRef.current.get(id);
         if (!pos) return;
+
+        // Capture any enclosed child nodes so dragging a compound container moves its subtree together.
+        const enclosedStarts = new Map<string, { x: number; y: number }>();
+        for (const [otherId, otherPos] of positionsRef.current.entries()) {
+          if (otherId !== id && rectEncloses(pos, otherPos)) {
+            enclosedStarts.set(otherId, { x: otherPos.x, y: otherPos.y });
+          }
+        }
 
         e.currentTarget.setPointerCapture(e.pointerId);
         dragStateRef.current = {
@@ -422,6 +528,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
           startClientY: e.clientY,
           startNodeX: pos.x,
           startNodeY: pos.y,
+          enclosedStarts,
           moved: false,
         };
       },
@@ -439,20 +546,32 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         if (!drag.moved) {
           if (Math.hypot(dxScreen, dyScreen) < 4) return;
           drag.moved = true;
-          e.currentTarget.style.zIndex = "30";
           e.currentTarget.style.cursor = "grabbing";
           onDragStart?.(id, drag.startNodeX, drag.startNodeY);
         }
 
         const k = zoomTransformRef.current.k || 1;
-        const nextX = drag.startNodeX + dxScreen / k;
-        const nextY = drag.startNodeY + dyScreen / k;
+        const dxWorld = dxScreen / k;
+        const dyWorld = dyScreen / k;
+        const nextX = drag.startNodeX + dxWorld;
+        const nextY = drag.startNodeY + dyWorld;
 
         const cur = positionsRef.current.get(id);
         if (cur) {
           const updated = { ...cur, x: nextX, y: nextY };
           positionsRef.current.set(id, updated);
           targetPositionsRef.current.set(id, updated);
+          for (const [childId, childStart] of drag.enclosedStarts.entries()) {
+            const childCur = positionsRef.current.get(childId);
+            if (!childCur) continue;
+            const childUpd = {
+              ...childCur,
+              x: childStart.x + dxWorld,
+              y: childStart.y + dyWorld,
+            };
+            positionsRef.current.set(childId, childUpd);
+            targetPositionsRef.current.set(childId, childUpd);
+          }
           syncDomPositions();
         }
         onDragMove?.(id, nextX, nextY);
@@ -469,7 +588,6 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
         }
-        e.currentTarget.style.zIndex = "";
         e.currentTarget.style.cursor = "";
 
         if (!drag.moved) {
@@ -500,6 +618,9 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       [animateZoomTo],
     );
 
+    const containerNodes = nodes.filter((n) => n.isContainer);
+    const leafNodes = nodes.filter((n) => !n.isContainer);
+
     return (
       <div
         ref={containerRef}
@@ -528,11 +649,53 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
           ref={worldRef}
           className="absolute left-0 top-0 origin-top-left will-change-transform"
         >
-          {/* SVG Edge Layer */}
+          {/* Backdrop Isolation Zone Frames (z-0) */}
+          {zones.map((zone) => (
+            <div
+              key={zone.id}
+              data-graph-zone={zone.id}
+              ref={(el) => {
+                if (el) zoneElMapRef.current.set(zone.id, el);
+                else zoneElMapRef.current.delete(zone.id);
+              }}
+              className="pointer-events-none absolute left-0 top-0 will-change-transform"
+              style={{ zIndex: 0 }}
+            >
+              {zone.content}
+            </div>
+          ))}
+
+          {/* Compound Container Nodes (z-1..9, behind edges & leaf cards) */}
+          {containerNodes.map((node) => (
+            <div
+              key={node.id}
+              data-graph-node={node.id}
+              ref={(el) => {
+                if (el) nodeElMapRef.current.set(node.id, el);
+                else nodeElMapRef.current.delete(node.id);
+              }}
+              onPointerDown={(e) => handleNodePointerDown(node.id, e)}
+              onPointerMove={(e) => handleNodePointerMove(node.id, e)}
+              onPointerUp={(e) => handleNodePointerUp(node.id, e)}
+              onPointerCancel={(e) => handleNodePointerUp(node.id, e)}
+              style={{
+                width: node.width,
+                height: node.height,
+                touchAction: "none",
+                zIndex: Math.min(9, 1 + (node.depth ?? 0)),
+              }}
+              className="absolute left-0 top-0 cursor-grab will-change-transform"
+            >
+              {node.content}
+            </div>
+          ))}
+
+          {/* SVG Edge Layer (z-10: above container backgrounds, below leaf cards) */}
           <svg
             className="pointer-events-none absolute left-0 top-0 overflow-visible"
             width={1}
             height={1}
+            style={{ zIndex: 10 }}
           >
             <defs>
               <marker
@@ -607,14 +770,15 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
                 markerEnd={edge.markerEndId ? `url(#${edge.markerEndId})` : undefined}
                 className={edge.animated ? "flint-edge-flow" : undefined}
                 style={{
-                  transition: "opacity 180ms cubic-bezier(0.2, 0, 0, 1), stroke 180ms cubic-bezier(0.2, 0, 0, 1)",
+                  transition:
+                    "opacity 180ms cubic-bezier(0.2, 0, 0, 1), stroke 180ms cubic-bezier(0.2, 0, 0, 1)",
                 }}
               />
             ))}
           </svg>
 
-          {/* HTML Node Layer */}
-          {nodes.map((node) => (
+          {/* Leaf HTML Node Layer (z-12) */}
+          {leafNodes.map((node) => (
             <div
               key={node.id}
               data-graph-node={node.id}
@@ -626,14 +790,14 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
               onPointerMove={(e) => handleNodePointerMove(node.id, e)}
               onPointerUp={(e) => handleNodePointerUp(node.id, e)}
               onPointerCancel={(e) => handleNodePointerUp(node.id, e)}
-              style={{ width: node.width, touchAction: "none" }}
+              style={{ width: node.width, height: node.height, touchAction: "none", zIndex: 12 }}
               className="absolute left-0 top-0 cursor-grab will-change-transform"
             >
               {node.content}
             </div>
           ))}
 
-          {/* HTML Edge Label Layer */}
+          {/* HTML Edge Label Layer (z-18) */}
           {edges.map((edge) =>
             edge.label ? (
               <div
@@ -644,9 +808,10 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
                 }}
                 style={{
                   opacity: edge.labelOpacity ?? 1,
+                  zIndex: 18,
                   transition: "opacity 180ms cubic-bezier(0.2, 0, 0, 1)",
                 }}
-                className="pointer-events-none absolute left-0 top-0 z-10 will-change-transform"
+                className="pointer-events-none absolute left-0 top-0 will-change-transform"
               >
                 {edge.label}
               </div>
@@ -710,7 +875,35 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
             className="flint-overlay pointer-events-none absolute bottom-4 right-4 z-20"
           >
             <svg width={MINIMAP_W} height={MINIMAP_H}>
-              {nodes.map((n) => (
+              {zones.map((z) => (
+                <rect
+                  key={`mmz-${z.id}`}
+                  ref={(el) => {
+                    if (el) minimapZoneMapRef.current.set(z.id, el);
+                    else minimapZoneMapRef.current.delete(z.id);
+                  }}
+                  rx={0}
+                  fill="none"
+                  stroke={z.isUnconstrained ? "var(--color-border-default)" : "var(--color-status-danger)"}
+                  strokeDasharray="3 2"
+                  strokeWidth={1}
+                />
+              ))}
+              {containerNodes.map((n) => (
+                <rect
+                  key={`mm-${n.id}`}
+                  ref={(el) => {
+                    if (el) minimapRectMapRef.current.set(n.id, el);
+                    else minimapRectMapRef.current.delete(n.id);
+                  }}
+                  rx={0}
+                  fill={n.minimapColor}
+                  fillOpacity={0.18}
+                  stroke={n.minimapColor}
+                  strokeWidth={1}
+                />
+              ))}
+              {leafNodes.map((n) => (
                 <rect
                   key={`mm-${n.id}`}
                   ref={(el) => {

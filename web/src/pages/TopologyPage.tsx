@@ -8,10 +8,17 @@ import {
   type GraphViewportEdge,
   type GraphViewportHandle,
   type GraphViewportNode,
+  type GraphViewportZone,
 } from "../components/graph/GraphViewport";
 import { AgentInspectorDrawer } from "../components/topology/AgentInspectorDrawer";
 import { GroupDrawer } from "../components/topology/GroupDrawer";
-import { OrgGroupCard, type FocusRole } from "../components/topology/OrgGroupNode";
+import {
+  IsolationZoneFrame,
+  OrgGroupCard,
+  OrgGroupContainer,
+  type FocusRole,
+  type ZoneFocusState,
+} from "../components/topology/OrgGroupNode";
 import {
   ALL_ACTIVE_GROUP_ID,
   ALL_ACTIVE_NODE_HEIGHT,
@@ -21,12 +28,19 @@ import {
   aggregateAgentOverrides,
   canonicalPairKey,
   computeIsolationAnalysis,
+  computeIsolationZoneDescriptors,
+  computeIsolationZonesLayout,
+  computeMembershipCompoundLayout,
   computeOrgDagLayout,
   consolidateGroupAuthorityEdges,
+  createIsolationZonesForceSimulation,
   createLiveForceSimulation,
+  createMembershipCompoundForceSimulation,
+  extractMembershipContainment,
   filterAuthorityEdges,
   type LayoutFocusEdge,
   type LiveForceSimulation,
+  type TopologyFrameMode,
 } from "../lib/orgTopology";
 import { useGovernorStore } from "../store/useGovernorStore";
 
@@ -96,6 +110,19 @@ export function TopologyPage() {
     [org],
   );
 
+  const membershipContainment = useMemo(
+    () => (org ? extractMembershipContainment(org.groups, org.sub_group_of) : null),
+    [org],
+  );
+
+  const isolationZoneDescriptors = useMemo(
+    () =>
+      org && topology.frameMode === "isolation"
+        ? computeIsolationZoneDescriptors(org.groups, org.sub_group_of, org.isolated_from)
+        : [],
+    [org, topology.frameMode],
+  );
+
   const focusTargetGroup =
     selectedGroupId &&
     selectedGroupId !== ALL_ACTIVE_GROUP_ID &&
@@ -124,7 +151,9 @@ export function TopologyPage() {
       .sort()
       .join(",");
     const auth =
-      topology.layoutMode === "force" || topology.layoutFocusEdge === "authority"
+      topology.layoutMode === "force" ||
+      topology.frameMode === "membership" ||
+      topology.layoutFocusEdge === "authority"
         ? org.authority_over
             .filter((e) => e.source.kind === "group")
             .map((e) => `${e.source.id}->${e.target}`)
@@ -132,14 +161,23 @@ export function TopologyPage() {
             .join(",")
         : "";
     const iso =
-      topology.layoutMode === "force" || topology.layoutFocusEdge === "isolation"
+      topology.layoutMode === "force" ||
+      topology.frameMode === "isolation" ||
+      topology.layoutFocusEdge === "isolation"
         ? org.isolated_from
             .map(([a, b]) => `${a}<>${b}`)
             .sort()
             .join(",")
         : "";
-    return `${layoutNonce}|${topology.layoutMode}|${topology.layoutFocusEdge}|${topology.showAllActiveNode ? "1" : "0"}|${gIds}|${sg}|${auth}|${iso}`;
-  }, [org, topology.layoutMode, topology.layoutFocusEdge, topology.showAllActiveNode, layoutNonce]);
+    return `${layoutNonce}|${topology.frameMode}|${topology.layoutMode}|${topology.layoutFocusEdge}|${topology.showAllActiveNode ? "1" : "0"}|${gIds}|${sg}|${auth}|${iso}`;
+  }, [
+    org,
+    topology.frameMode,
+    topology.layoutMode,
+    topology.layoutFocusEdge,
+    topology.showAllActiveNode,
+    layoutNonce,
+  ]);
 
   useEffect(() => {
     if (!org) return;
@@ -150,28 +188,46 @@ export function TopologyPage() {
     forceSimRef.current?.stop();
     forceSimRef.current = null;
 
-    const animateMs = hasFitOnceRef.current ? 240 : 0;
+    const animateMs = hasFitOnceRef.current ? 260 : 0;
 
     if (topology.layoutMode === "force") {
-      const sim = createLiveForceSimulation(
-        org.groups,
-        org.sub_group_of,
-        org.authority_over,
-        org.isolated_from,
-        topology.showAllActiveNode,
-        topology.layoutFocusEdge,
-      );
+      const sim =
+        topology.frameMode === "membership"
+          ? createMembershipCompoundForceSimulation(
+              org.groups,
+              org.sub_group_of,
+              org.authority_over,
+              org.isolated_from,
+              topology.showAllActiveNode,
+            )
+          : topology.frameMode === "isolation"
+            ? createIsolationZonesForceSimulation(
+                org.groups,
+                org.sub_group_of,
+                org.authority_over,
+                org.isolated_from,
+                topology.showAllActiveNode,
+              )
+            : createLiveForceSimulation(
+                org.groups,
+                org.sub_group_of,
+                org.authority_over,
+                org.isolated_from,
+                topology.showAllActiveNode,
+                topology.layoutFocusEdge,
+              );
+
       forceSimRef.current = sim;
-      viewportRef.current?.setPositions(sim.getPositions(), animateMs);
+      viewportRef.current?.setPositions(sim.getPositions(), animateMs, sim.getZoneFrames?.());
       setLayoutBusy(false);
 
-      const unsub = sim.onTick((pos) => {
-        viewportRef.current?.setPositions(pos, 0);
+      const unsub = sim.onTick((pos, zFrames) => {
+        viewportRef.current?.setPositions(pos, 0, zFrames);
       });
 
       requestAnimationFrame(() => {
         if (!cancelled) {
-          viewportRef.current?.fitToContent(hasFitOnceRef.current ? 260 : 0);
+          viewportRef.current?.fitToContent(hasFitOnceRef.current ? 280 : 0);
           hasFitOnceRef.current = true;
         }
       });
@@ -184,25 +240,57 @@ export function TopologyPage() {
       };
     }
 
+    if (topology.frameMode === "isolation") {
+      const { positions, zones } = computeIsolationZonesLayout(
+        org.groups,
+        org.sub_group_of,
+        org.isolated_from,
+        topology.layoutMode,
+        topology.showAllActiveNode,
+      );
+      viewportRef.current?.setPositions(positions, animateMs, zones);
+      setLayoutBusy(false);
+      requestAnimationFrame(() => {
+        if (!cancelled) {
+          viewportRef.current?.fitToContent(hasFitOnceRef.current ? 280 : 0);
+          hasFitOnceRef.current = true;
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     setLayoutBusy(true);
-    void computeOrgDagLayout(
-      org.groups,
-      org.sub_group_of,
-      topology.layoutMode,
-      topology.showAllActiveNode,
-      {
-        focusEdge: topology.layoutFocusEdge,
-        authorityOver: org.authority_over,
-        isolatedFrom: org.isolated_from,
-      },
-    )
+    const layoutPromise =
+      topology.frameMode === "membership"
+        ? computeMembershipCompoundLayout(
+            org.groups,
+            org.sub_group_of,
+            topology.layoutMode,
+            topology.showAllActiveNode,
+            org.authority_over,
+          )
+        : computeOrgDagLayout(
+            org.groups,
+            org.sub_group_of,
+            topology.layoutMode,
+            topology.showAllActiveNode,
+            {
+              focusEdge: topology.layoutFocusEdge,
+              authorityOver: org.authority_over,
+              isolatedFrom: org.isolated_from,
+            },
+          );
+
+    void layoutPromise
       .then((nextPositions) => {
         if (cancelled) return;
         viewportRef.current?.setPositions(nextPositions, animateMs);
         setLayoutBusy(false);
         requestAnimationFrame(() => {
           if (!cancelled) {
-            viewportRef.current?.fitToContent(hasFitOnceRef.current ? 260 : 0);
+            viewportRef.current?.fitToContent(hasFitOnceRef.current ? 280 : 0);
             hasFitOnceRef.current = true;
           }
         });
@@ -217,9 +305,50 @@ export function TopologyPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [structuralKey]);
 
+  const viewportZones: GraphViewportZone[] = useMemo(() => {
+    if (!org || topology.frameMode !== "isolation") return [];
+    const groupById = new Map(org.groups.map((g) => [g.id, g]));
+    const labelById = new Map(isolationZoneDescriptors.map((z) => [z.id, z.label]));
+
+    return isolationZoneDescriptors.map((desc) => {
+      const opposingLabels = desc.isolatedFromZoneIds
+        .map((id) => labelById.get(id) ?? id)
+        .filter(Boolean);
+      const activeAgents = desc.groupIds.reduce(
+        (sum, gid) => sum + (groupById.get(gid)?.counts.active ?? 0),
+        0,
+      );
+
+      let focusState: ZoneFocusState = "none";
+      if (isolationAnalysis) {
+        if (desc.groupIds.includes(isolationAnalysis.selectedGroupId)) {
+          focusState = "contains_selected";
+        } else if (desc.groupIds.some((gid) => isolationAnalysis.allIsolated.has(gid))) {
+          focusState = "opposing_selected";
+        } else {
+          focusState = "dimmed";
+        }
+      }
+
+      return {
+        id: desc.id,
+        isUnconstrained: desc.isUnconstrained,
+        content: (
+          <IsolationZoneFrame
+            descriptor={desc}
+            opposingLabels={opposingLabels}
+            activeAgents={activeAgents}
+            focusState={focusState}
+          />
+        ),
+      };
+    });
+  }, [org, topology.frameMode, isolationZoneDescriptors, isolationAnalysis]);
+
   const viewportNodes: GraphViewportNode[] = useMemo(() => {
     if (!org) return [];
     const list: GraphViewportNode[] = [];
+    const isMembershipFrames = topology.frameMode === "membership";
 
     if (topology.showAllActiveNode) {
       list.push({
@@ -254,12 +383,29 @@ export function TopologyPage() {
         else focusRole = "dimmed";
       }
 
+      const isContainer =
+        isMembershipFrames && (membershipContainment?.containerIds.has(group.id) ?? false);
+      const depth = membershipContainment?.depthByGroup.get(group.id) ?? 0;
+      const childCount = membershipContainment?.childrenByParent.get(group.id)?.length ?? 0;
+
       list.push({
         id: group.id,
         width: GROUP_NODE_WIDTH,
         height: GROUP_NODE_HEIGHT,
         minimapColor: MINIMAP_COLORS[group.kind] ?? "var(--color-border-strong)",
-        content: (
+        isContainer,
+        depth,
+        content: isContainer ? (
+          <OrgGroupContainer
+            group={group}
+            depth={depth}
+            childCount={childCount}
+            selected={selectedGroupId === group.id}
+            focusRole={focusRole}
+            showAuthorityLayer={topology.showAuthorityLayer}
+            agentOverrides={agentOverridesByTarget.get(group.id) ?? null}
+          />
+        ) : (
           <OrgGroupCard
             group={group}
             selected={selectedGroupId === group.id}
@@ -274,28 +420,38 @@ export function TopologyPage() {
     return list;
   }, [
     org,
+    topology.frameMode,
     topology.showAllActiveNode,
     topology.showAuthorityLayer,
     selectedGroupId,
     isolationAnalysis,
     agentOverridesByTarget,
+    membershipContainment,
   ]);
 
   const viewportEdges: GraphViewportEdge[] = useMemo(() => {
     if (!org) return [];
     const list: GraphViewportEdge[] = [];
     const groupSet = new Set(concreteGroupIds);
-    const layeredDir = topology.layoutMode === "force" ? null : topology.layoutMode;
+    const isEdgesMode = topology.frameMode === "edges";
+    const layeredDir =
+      isEdgesMode && topology.layoutMode !== "force" ? topology.layoutMode : null;
     const hierarchyLayeredDir =
       topology.layoutFocusEdge === "hierarchy" ? layeredDir : null;
     const authorityLayeredDir =
       topology.layoutFocusEdge === "authority" ? layeredDir : null;
 
-    // 1. Hierarchy (`SubGroupOf`) edges: parent -> child.
+    // 1. Membership (`SubGroupOf`) edges.
+    // In `Frame: Membership` mode, primary edges are shown by physical containment; only
+    // secondary multi-parent DAG overflow edges render as dashed fallback edges.
     if (topology.showHierarchyLayer) {
-      const mutedByAuthority =
-        topology.showAuthorityLayer && topology.muteHierarchyOnAuthority;
-      for (const sg of org.sub_group_of) {
+      const subEdges =
+        topology.frameMode === "membership"
+          ? (membershipContainment?.overflowSubGroupEdges ?? [])
+          : org.sub_group_of;
+      const isOverflowOnly = topology.frameMode === "membership";
+
+      for (const sg of subEdges) {
         if (!groupSet.has(sg.parent) || !groupSet.has(sg.child)) continue;
         const inLineage =
           isolationAnalysis !== null &&
@@ -308,7 +464,8 @@ export function TopologyPage() {
           target: sg.child,
           stroke: inLineage ? "var(--color-border-bright)" : "var(--color-border-strong)",
           strokeWidth: inLineage ? 3 : 2,
-          opacity: dimmed ? 0.14 : mutedByAuthority ? 0.28 : inLineage ? 1 : 0.85,
+          strokeDasharray: isOverflowOnly ? "4 4" : undefined,
+          opacity: dimmed ? 0.14 : inLineage ? 1 : 0.85,
           markerEndId: inLineage ? "gv-arrow-hierarchy-hi" : "gv-arrow-hierarchy",
           layeredDirection: hierarchyLayeredDir,
         });
@@ -340,7 +497,7 @@ export function TopologyPage() {
             authorityLayeredDir && !item.hasReverse ? authorityLayeredDir : null,
           bowPx: item.hasReverse
             ? 54
-            : !authorityLayeredDir && item.overlapsSubGroup
+            : !authorityLayeredDir && item.overlapsSubGroup && topology.frameMode !== "membership"
               ? 44
               : 0,
           labelOpacity: dimmed ? 0.2 : 1,
@@ -349,7 +506,7 @@ export function TopologyPage() {
               {item.edges.slice(0, 3).map((e, idx) => (
                 <span
                   key={`${e.scope ?? "any"}-${e.weight}-${idx}`}
-                  className={`whitespace-nowrap border-2 bg-[var(--color-bg-overlay)] px-2 py-0.5 font-mono text-[11px] ${
+                  className={`whitespace-nowrap border-2 bg-[var(--color-bg-overlay)] px-2 py-0.5 font-mono text-[12px] ${
                     e.matchKind === "global_fallback"
                       ? "border-[var(--color-border-default)] text-[var(--color-text-muted)]"
                       : "border-[var(--color-chart-2)] text-[var(--color-text-default)]"
@@ -362,7 +519,7 @@ export function TopologyPage() {
                 </span>
               ))}
               {item.edges.length > 3 && (
-                <span className="border-2 border-[var(--color-border-default)] bg-[var(--color-bg-overlay)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-text-muted)]">
+                <span className="border-2 border-[var(--color-border-default)] bg-[var(--color-bg-overlay)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--color-text-muted)]">
                   +{item.edges.length - 3}
                 </span>
               )}
@@ -373,13 +530,17 @@ export function TopologyPage() {
     }
 
     // 3. Isolation (`IsolatedFrom`) dashed firewall edges.
-    if (topology.showIsolationLayer || isolationAnalysis !== null) {
+    // In `Frame: Isolation` mode, zone walls carry the firewall by default; implicated edges
+    // still surface on selection so you can trace exact constitutional rules.
+    const showAllIsoEdges =
+      topology.frameMode !== "isolation" && topology.showIsolationLayer;
+    if (showAllIsoEdges || isolationAnalysis !== null) {
       const showLabelsByDefault = org.isolated_from.length <= 8;
       for (const [a, b] of org.isolated_from) {
         if (!groupSet.has(a) || !groupSet.has(b)) continue;
         const pairKey = canonicalPairKey(a, b);
         const implicated = isolationAnalysis?.implicatedPairKeys.has(pairKey) ?? false;
-        if (!topology.showIsolationLayer && !implicated) continue;
+        if (!showAllIsoEdges && !implicated) continue;
         const dimmed = isolationAnalysis !== null && !implicated;
         list.push({
           id: `iso:${a}<->${b}`,
@@ -412,14 +573,15 @@ export function TopologyPage() {
   }, [
     org,
     concreteGroupIds,
+    topology.frameMode,
     topology.layoutMode,
     topology.layoutFocusEdge,
     topology.showHierarchyLayer,
-    topology.muteHierarchyOnAuthority,
     topology.showAuthorityLayer,
     topology.showIsolationLayer,
     consolidatedGroupAuth,
     isolationAnalysis,
+    membershipContainment,
   ]);
 
   const handleDragStart = useCallback((id: string, x: number, y: number) => {
@@ -476,94 +638,35 @@ export function TopologyPage() {
         data-topology-toolbar="true"
         className="flint-surface flex flex-wrap items-center justify-between gap-[var(--space-3)] px-[var(--component-card-padding)] py-[var(--space-3)]"
       >
-        {/* Left: Edge Layers & Scope Filter */}
-        <div className="flex flex-wrap items-center gap-[var(--space-2)]">
-          {/* Hierarchy Layer Toggle */}
-          <div className="flex items-center">
-            <button
-              type="button"
-              onClick={() =>
-                setTopologyState({ showHierarchyLayer: !topology.showHierarchyLayer })
-              }
-              className={`flint-btn-secondary ${
-                topology.showHierarchyLayer
-                  ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
-                  : "!text-[var(--color-text-muted)]"
-              }`}
-            >
-              Membership
-            </button>
-            {topology.showHierarchyLayer && topology.showAuthorityLayer && (
-              <button
-                type="button"
-                onClick={() =>
-                  setTopologyState({
-                    muteHierarchyOnAuthority: !topology.muteHierarchyOnAuthority,
-                  })
-                }
-                className={`flint-btn-secondary -ml-[2px] ${
-                  topology.muteHierarchyOnAuthority
-                    ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
-                    : "!text-[var(--color-text-muted)]"
-                }`}
-              >
-                {topology.muteHierarchyOnAuthority ? "Muted" : "Mute"}
-              </button>
-            )}
+        {/* Left: Frame Mode & Quick Group Jump */}
+        <div className="flex flex-wrap items-center gap-[var(--space-3)]">
+          {/* Framing Mode Switcher: Edges | Membership | Isolation */}
+          <div className="flex items-center gap-[var(--space-2)]">
+            <span className="flint-eyebrow text-[var(--color-text-subtle)]">Frame</span>
+            <div className="flex items-center" role="group" aria-label="Topology framing mode">
+              {(
+                [
+                  { mode: "edges", label: "Edges" },
+                  { mode: "membership", label: "Membership" },
+                  { mode: "isolation", label: "Isolation" },
+                ] as const satisfies readonly { mode: TopologyFrameMode; label: string }[]
+              ).map(({ mode, label }, idx) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setTopologyState({ frameMode: mode })}
+                  className={`flint-btn-secondary ${idx > 0 ? "-ml-[2px]" : ""} ${
+                    topology.frameMode === mode
+                      ? "z-10 !border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
+                      : "!text-[var(--color-text-muted)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          {/* Authority Layer Toggle */}
-          <button
-            type="button"
-            onClick={() =>
-              setTopologyState({ showAuthorityLayer: !topology.showAuthorityLayer })
-            }
-            className={`flint-btn-secondary ${
-              topology.showAuthorityLayer
-                ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
-                : "!text-[var(--color-text-muted)]"
-            }`}
-          >
-            <span>Authority</span>
-            <span className="flint-code text-[var(--color-text-subtle)]">
-              {filteredAuthority.length}
-            </span>
-          </button>
-
-          {/* Isolation Layer Toggle */}
-          <button
-            type="button"
-            onClick={() =>
-              setTopologyState({ showIsolationLayer: !topology.showIsolationLayer })
-            }
-            className={`flint-btn-secondary ${
-              topology.showIsolationLayer
-                ? "!border-[var(--color-status-danger)] !bg-[var(--color-status-danger-tint)] !text-[var(--color-status-danger)]"
-                : "!text-[var(--color-text-muted)]"
-            }`}
-          >
-            <span>Isolation</span>
-            <span className="flint-code">{org?.isolated_from.length ?? 0}</span>
-          </button>
-
-          {/* Virtual all_active Toggle */}
-          <button
-            type="button"
-            onClick={() =>
-              setTopologyState({ showAllActiveNode: !topology.showAllActiveNode })
-            }
-            className={`flint-btn-secondary ${
-              topology.showAllActiveNode
-                ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
-                : "!text-[var(--color-text-muted)]"
-            }`}
-          >
-            <span className="flint-code">all_active</span>
-          </button>
-        </div>
-
-        {/* Right: Quick Jump + Layout Mode + Reset + Fit */}
-        <div className="flex flex-wrap items-center gap-[var(--space-2)]">
           <div className="relative">
             <FlintIcon
               role="search"
@@ -580,10 +683,10 @@ export function TopologyPage() {
                 setJumpDropdownOpen(true);
               }}
               placeholder="Jump to group"
-              className="flint-input flint-input-mono w-48 !pl-9"
+              className="flint-input flint-input-mono w-44 !pl-9"
             />
             {jumpDropdownOpen && matchingJumpGroups.length > 0 && (
-              <div className="flint-overlay flint-dropdown-enter absolute right-0 z-30 mt-1 max-h-64 w-64 overflow-y-auto">
+              <div className="flint-overlay flint-dropdown-enter absolute left-0 z-30 mt-1 max-h-64 w-64 overflow-y-auto">
                 {matchingJumpGroups.map((g) => (
                   <button
                     key={g.id}
@@ -592,7 +695,7 @@ export function TopologyPage() {
                       e.preventDefault();
                       handleFocusGroupOnCanvas(g.id);
                     }}
-                    className="flint-row-interactive flex h-8 w-full items-center justify-between gap-[var(--space-2)] border-b-2 border-[var(--color-border-default)] px-[var(--space-3)] text-left last:border-b-0 focus-visible:outline-offset-[-4px]"
+                    className="flint-row-interactive flex h-9 w-full items-center justify-between gap-[var(--space-2)] border-b-2 border-[var(--color-border-default)] px-[var(--space-3)] text-left last:border-b-0 focus-visible:outline-offset-[-4px]"
                   >
                     <span className="flint-code truncate text-[var(--color-text-default)]">
                       {g.id}
@@ -605,83 +708,110 @@ export function TopologyPage() {
               </div>
             )}
           </div>
+        </div>
 
-          {/* Layout Focus Edge Toggle */}
-          <div className="flex items-center gap-[var(--space-2)]">
-            <span className="flint-eyebrow text-[var(--color-text-subtle)]">Order by</span>
-            <div className="flex items-center" role="group" aria-label="Layout edge focus">
-              {(
-                [
-                  { focus: "hierarchy", label: "Membership" },
-                  { focus: "authority", label: "Authority" },
-                  { focus: "isolation", label: "Isolation" },
-                ] as const satisfies readonly { focus: LayoutFocusEdge; label: string }[]
-              ).map(({ focus, label }, idx) => (
-                <button
-                  key={focus}
-                  type="button"
-                  onClick={() => {
-                    const layerPatch =
-                      focus === "hierarchy"
-                        ? { showHierarchyLayer: true }
-                        : focus === "authority"
-                          ? { showAuthorityLayer: true }
-                          : { showIsolationLayer: true };
-                    setTopologyState({ layoutFocusEdge: focus, ...layerPatch });
-                  }}
-                  className={`flint-btn-secondary ${idx > 0 ? "-ml-[2px]" : ""} ${
-                    topology.layoutFocusEdge === focus
-                      ? "z-10 !border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
-                      : "!text-[var(--color-text-muted)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Layout Mode Segmented Controls */}
-          <div className="flex items-center">
-            {(
-              [
-                { mode: "force", label: "Force" },
-                { mode: "TB", label: "TB" },
-                { mode: "LR", label: "LR" },
-              ] as const
-            ).map(({ mode, label }, idx) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setTopologyState({ layoutMode: mode })}
-                className={`flint-btn-secondary ${idx > 0 ? "-ml-[2px]" : ""} ${
-                  topology.layoutMode === mode
-                    ? "z-10 !border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
-                    : "!text-[var(--color-text-muted)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          {hasDraggedNodes && (
-            <button
-              type="button"
-              onClick={() => setLayoutNonce((n) => n + 1)}
-              className="flint-btn-secondary"
-            >
-              Reset
-            </button>
+        {/* Right: Order By (Edges mode) & Edge Layer Selectors */}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-[var(--space-3)]">
+          {topology.frameMode === "edges" && (
+            <>
+              <div className="flex items-center gap-[var(--space-2)]">
+                <span className="flint-eyebrow text-[var(--color-text-subtle)]">Order by</span>
+                <div className="flex items-center" role="group" aria-label="Layout edge focus">
+                  {(
+                    [
+                      { focus: "hierarchy", label: "Membership" },
+                      { focus: "authority", label: "Authority" },
+                      { focus: "isolation", label: "Isolation" },
+                    ] as const satisfies readonly { focus: LayoutFocusEdge; label: string }[]
+                  ).map(({ focus, label }, idx) => (
+                    <button
+                      key={focus}
+                      type="button"
+                      onClick={() => {
+                        const layerPatch =
+                          focus === "hierarchy"
+                            ? { showHierarchyLayer: true }
+                            : focus === "authority"
+                              ? { showAuthorityLayer: true }
+                              : { showIsolationLayer: true };
+                        setTopologyState({ layoutFocusEdge: focus, ...layerPatch });
+                      }}
+                      className={`flint-btn-secondary ${idx > 0 ? "-ml-[2px]" : ""} ${
+                        topology.layoutFocusEdge === focus
+                          ? "z-10 !border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
+                          : "!text-[var(--color-text-muted)]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <span className="h-5 w-[2px] bg-[var(--color-border-default)]" aria-hidden="true" />
+            </>
           )}
 
-          <button
-            type="button"
-            onClick={() => viewportRef.current?.fitToContent(240)}
-            className="flint-btn-secondary"
-          >
-            Fit
-          </button>
+          <div className="flex flex-wrap items-center justify-end gap-[var(--space-2)]">
+            <button
+              type="button"
+              onClick={() =>
+                setTopologyState({ showHierarchyLayer: !topology.showHierarchyLayer })
+              }
+              className={`flint-btn-secondary ${
+                topology.showHierarchyLayer
+                  ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
+                  : "!text-[var(--color-text-muted)]"
+              }`}
+            >
+              Membership
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setTopologyState({ showAuthorityLayer: !topology.showAuthorityLayer })
+              }
+              className={`flint-btn-secondary ${
+                topology.showAuthorityLayer
+                  ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
+                  : "!text-[var(--color-text-muted)]"
+              }`}
+            >
+              <span>Authority</span>
+              <span className="flint-code text-[var(--color-text-subtle)]">
+                {filteredAuthority.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setTopologyState({ showIsolationLayer: !topology.showIsolationLayer })
+              }
+              className={`flint-btn-secondary ${
+                topology.showIsolationLayer
+                  ? "!border-[var(--color-status-danger)] !bg-[var(--color-status-danger-tint)] !text-[var(--color-status-danger)]"
+                  : "!text-[var(--color-text-muted)]"
+              }`}
+            >
+              <span>Isolation</span>
+              <span className="flint-code">{org?.isolated_from.length ?? 0}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setTopologyState({ showAllActiveNode: !topology.showAllActiveNode })
+              }
+              className={`flint-btn-secondary ${
+                topology.showAllActiveNode
+                  ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
+                  : "!text-[var(--color-text-muted)]"
+              }`}
+            >
+              <span className="flint-code">all_active</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -710,15 +840,129 @@ export function TopologyPage() {
             ref={viewportRef}
             nodes={viewportNodes}
             edges={viewportEdges}
+            zones={viewportZones}
             onNodeClick={(id) => setSelectedGroupId(id)}
             onPaneClick={() => setSelectedGroupId(null)}
             onDragStart={handleDragStart}
             onDragMove={handleDragMove}
             onDragEnd={handleDragEnd}
           >
+            {/* Floating Top-Right Layout Mode Bar (Force / TB / LR) */}
+            <div
+              data-graph-control="layout"
+              className="absolute right-4 top-4 z-20 flex items-center gap-[var(--space-2)]"
+            >
+              {hasDraggedNodes && (
+                <button
+                  type="button"
+                  onClick={() => setLayoutNonce((n) => n + 1)}
+                  className="flint-overlay flint-row-interactive h-9 px-[var(--space-3)] flint-label text-[var(--color-text-default)]"
+                  title="Reset dragged positions"
+                >
+                  Reset
+                </button>
+              )}
+
+              <div
+                className="flint-overlay flex items-center divide-x-2 divide-[var(--color-border-default)]"
+                role="group"
+                aria-label="Graph layout mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => setTopologyState({ layoutMode: "force" })}
+                  aria-label="Force layout"
+                  aria-pressed={topology.layoutMode === "force"}
+                  title="Force layout"
+                  className={`flex h-9 w-9 items-center justify-center transition-colors duration-150 ${
+                    topology.layoutMode === "force"
+                      ? "bg-[var(--color-accent-default)] text-[var(--color-text-on-accent)]"
+                      : "text-[var(--color-text-muted)] hover:bg-[var(--color-bg-muted)] hover:text-[var(--color-text-default)]"
+                  }`}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    width="16"
+                    height="16"
+                    aria-hidden="true"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="square"
+                    strokeLinejoin="miter"
+                  >
+                    <line x1="6" y1="6" x2="2.5" y2="2.5" />
+                    <polyline points="2.5,5.5 2.5,2.5 5.5,2.5" />
+                    <line x1="10" y1="6" x2="13.5" y2="2.5" />
+                    <polyline points="10.5,2.5 13.5,2.5 13.5,5.5" />
+                    <line x1="6" y1="10" x2="2.5" y2="13.5" />
+                    <polyline points="2.5,10.5 2.5,13.5 5.5,13.5" />
+                    <line x1="10" y1="10" x2="13.5" y2="13.5" />
+                    <polyline points="10.5,13.5 13.5,13.5 13.5,10.5" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTopologyState({ layoutMode: "TB" })}
+                  aria-label="Top-to-bottom layout"
+                  aria-pressed={topology.layoutMode === "TB"}
+                  title="Top-to-bottom layout"
+                  className={`flex h-9 w-9 items-center justify-center transition-colors duration-150 ${
+                    topology.layoutMode === "TB"
+                      ? "bg-[var(--color-accent-default)] text-[var(--color-text-on-accent)]"
+                      : "text-[var(--color-text-muted)] hover:bg-[var(--color-bg-muted)] hover:text-[var(--color-text-default)]"
+                  }`}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    width="16"
+                    height="16"
+                    aria-hidden="true"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="square"
+                    strokeLinejoin="miter"
+                  >
+                    <line x1="8" y1="2.5" x2="8" y2="13.5" />
+                    <polyline points="4.5,6 8,2.5 11.5,6" />
+                    <polyline points="4.5,10 8,13.5 11.5,10" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTopologyState({ layoutMode: "LR" })}
+                  aria-label="Left-to-right layout"
+                  aria-pressed={topology.layoutMode === "LR"}
+                  title="Left-to-right layout"
+                  className={`flex h-9 w-9 items-center justify-center transition-colors duration-150 ${
+                    topology.layoutMode === "LR"
+                      ? "bg-[var(--color-accent-default)] text-[var(--color-text-on-accent)]"
+                      : "text-[var(--color-text-muted)] hover:bg-[var(--color-bg-muted)] hover:text-[var(--color-text-default)]"
+                  }`}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    width="16"
+                    height="16"
+                    aria-hidden="true"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="square"
+                    strokeLinejoin="miter"
+                  >
+                    <line x1="2.5" y1="8" x2="13.5" y2="8" />
+                    <polyline points="6,4.5 2.5,8 6,11.5" />
+                    <polyline points="10,4.5 13.5,8 10,11.5" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
             {/* Layout Busy Indicator */}
             {layoutBusy && (
-              <div className="flint-overlay flint-dropdown-enter pointer-events-none absolute right-4 top-4 z-20 px-[var(--space-3)] py-[var(--space-2)]">
+              <div className="flint-overlay flint-dropdown-enter pointer-events-none absolute left-4 top-4 z-20 px-[var(--space-3)] py-[var(--space-2)]">
                 <FlintLoader label="Computing layout" />
               </div>
             )}

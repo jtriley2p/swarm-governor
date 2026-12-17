@@ -1,6 +1,9 @@
 import { memo } from "react";
 import type { GroupKind, GroupSummary } from "../../api/types";
-import type { AggregatedAgentOverrides } from "../../lib/orgTopology";
+import type {
+  AggregatedAgentOverrides,
+  IsolationZoneDescriptor,
+} from "../../lib/orgTopology";
 import { FlintIcon } from "../FlintIcon";
 
 export type FocusRole =
@@ -21,6 +24,25 @@ export interface OrgGroupCardProps {
   focusRole: FocusRole;
   showAuthorityLayer: boolean;
   agentOverrides: AggregatedAgentOverrides | null;
+}
+
+export interface OrgGroupContainerProps {
+  group: GroupSummary;
+  depth: number;
+  childCount: number;
+  selected: boolean;
+  focusRole: FocusRole;
+  showAuthorityLayer: boolean;
+  agentOverrides: AggregatedAgentOverrides | null;
+}
+
+export type ZoneFocusState = "none" | "contains_selected" | "opposing_selected" | "dimmed";
+
+export interface IsolationZoneFrameProps {
+  descriptor: IsolationZoneDescriptor;
+  opposingLabels: string[];
+  activeAgents: number;
+  focusState: ZoneFocusState;
 }
 
 const KIND_META: Record<
@@ -65,6 +87,25 @@ function strikeHeatLabel(strikes: number): {
   };
 }
 
+function getFocusClasses(focusRole: FocusRole, selected: boolean): string {
+  switch (focusRole) {
+    case "selected":
+      return "!border-[var(--color-border-bright)] outline-2 outline-[var(--color-border-bright)] opacity-100";
+    case "ancestor":
+    case "descendant":
+      return "!border-[var(--color-border-bright)] opacity-100";
+    case "direct_isolated":
+    case "transitive_isolated":
+      return "!border-dashed !border-[var(--color-status-danger)] opacity-85 hover:opacity-100";
+    case "dimmed":
+      return "opacity-30 hover:opacity-85";
+    default:
+      return selected
+        ? "!border-[var(--color-border-bright)] outline-2 outline-[var(--color-border-bright)] opacity-100"
+        : "hover:border-[var(--color-border-strong)] opacity-100";
+  }
+}
+
 function OrgGroupCardComponent({
   group,
   isVirtualAllActive,
@@ -75,29 +116,16 @@ function OrgGroupCardComponent({
   showAuthorityLayer,
   agentOverrides,
 }: OrgGroupCardProps) {
-  const focusContainerCls = (() => {
-    switch (focusRole) {
-      case "selected":
-        return "!border-[var(--color-border-bright)] bg-[var(--color-bg-overlay)] outline-2 outline-[var(--color-border-bright)] opacity-100";
-      case "ancestor":
-      case "descendant":
-        return "!border-[var(--color-border-bright)] opacity-100";
-      case "direct_isolated":
-      case "transitive_isolated":
-        return "!border-dashed !border-[var(--color-status-danger)] opacity-85 hover:opacity-100";
-      case "dimmed":
-        return "opacity-30 hover:opacity-85";
-      default:
-        return selected
-          ? "!border-[var(--color-border-bright)] bg-[var(--color-bg-overlay)] outline-2 outline-[var(--color-border-bright)] opacity-100"
-          : "hover:border-[var(--color-border-strong)] opacity-100";
-    }
-  })();
+  const focusContainerCls = getFocusClasses(focusRole, selected);
+  const selectedBg =
+    focusRole === "selected" || (focusRole === "none" && selected)
+      ? "bg-[var(--color-bg-overlay)]"
+      : "bg-[var(--color-bg-surface)]";
 
   if (isVirtualAllActive || !group) {
     return (
       <div
-        className={`relative w-[284px] border-2 border-dashed border-[var(--color-border-strong)] bg-[var(--color-bg-surface)] p-[var(--space-3)] text-[var(--color-text-default)] transition-[border-color,background-color,opacity] duration-150 ${focusContainerCls}`}
+        className={`relative h-full w-full border-2 border-dashed border-[var(--color-border-strong)] ${selectedBg} p-[var(--space-3)] text-[var(--color-text-default)] transition-[border-color,background-color,opacity] duration-150 ${focusContainerCls}`}
       >
         <div className="flex items-start justify-between gap-[var(--space-2)]">
           <div className="min-w-0">
@@ -128,7 +156,7 @@ function OrgGroupCardComponent({
 
   return (
     <div
-      className={`relative w-[284px] border-2 border-[var(--color-border-default)] bg-[var(--color-bg-surface)] text-[var(--color-text-default)] transition-[border-color,background-color,opacity] duration-150 ${focusContainerCls}`}
+      className={`relative h-full w-full overflow-hidden border-2 border-[var(--color-border-default)] ${selectedBg} text-[var(--color-text-default)] transition-[border-color,background-color,opacity] duration-150 ${focusContainerCls}`}
     >
       {/* Top 4px data-color bar */}
       <div className="h-1 w-full" style={{ backgroundColor: kindMeta.accentColor }} />
@@ -215,7 +243,8 @@ function OrgGroupCardComponent({
         {/* Footer Badges */}
         <div className="mt-[var(--space-2)] flex flex-wrap items-center justify-between gap-[var(--space-1)]">
           <span className="flint-code text-[var(--color-text-subtle)]">
-            direct <span className="text-[var(--color-text-default)]">{group.direct_member_count}</span>
+            direct{" "}
+            <span className="text-[var(--color-text-default)]">{group.direct_member_count}</span>
           </span>
 
           <div className="flex flex-wrap items-center gap-[var(--space-1)]">
@@ -247,4 +276,162 @@ function OrgGroupCardComponent({
   );
 }
 
+function OrgGroupContainerComponent({
+  group,
+  depth,
+  childCount,
+  selected,
+  focusRole,
+  showAuthorityLayer,
+  agentOverrides,
+}: OrgGroupContainerProps) {
+  const kindMeta = KIND_META[group.kind] ?? KIND_META.pod;
+  const strikeHeat = strikeHeatLabel(group.counts.total_strikes);
+  const activeProposals = group.active_proposal_count ?? 0;
+  const focusCls = getFocusClasses(focusRole, selected);
+  const surfaceBg =
+    depth === 0 ? "bg-[var(--color-bg-canvas)]" : "bg-[var(--color-bg-surface)]";
+
+  return (
+    <div
+      className={`relative flex h-full w-full flex-col border-2 border-[var(--color-border-default)] ${surfaceBg} text-[var(--color-text-default)] transition-[border-color,background-color,opacity] duration-150 ${focusCls}`}
+    >
+      {/* Top 4px data-color bar */}
+      <div className="h-1 w-full shrink-0" style={{ backgroundColor: kindMeta.accentColor }} />
+
+      {/* Container Header Strip (72px + 4px top bar = 76px CONTAINER_HEADER_HEIGHT) */}
+      <div className="flex h-[72px] shrink-0 items-center justify-between gap-[var(--space-3)] border-b-2 border-[var(--color-border-subtle)] px-[var(--space-4)]">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-[var(--space-2)]">
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className="inline-block h-2 w-2 shrink-0"
+                style={{ backgroundColor: kindMeta.accentColor }}
+                aria-hidden="true"
+              />
+              <span className="flint-eyebrow text-[var(--color-text-subtle)]">
+                {kindMeta.label}
+              </span>
+            </span>
+            <span className="flint-eyebrow text-[var(--color-text-subtle)]">
+              · {childCount} {childCount === 1 ? "subgroup" : "subgroups"}
+            </span>
+            {focusRole === "ancestor" && (
+              <span className="flint-badge flint-badge-bright">Ancestor</span>
+            )}
+            {focusRole === "descendant" && (
+              <span className="flint-badge flint-badge-bright">Descendant</span>
+            )}
+            {(focusRole === "direct_isolated" || focusRole === "transitive_isolated") && (
+              <span className="flint-badge flint-badge-danger">
+                {focusRole === "direct_isolated" ? "Isolated" : "Trans. iso"}
+              </span>
+            )}
+          </div>
+          <div
+            className="flint-heading mt-0.5 truncate font-mono text-[var(--color-text-default)]"
+            title={group.id}
+          >
+            {group.id}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-[var(--space-2)]">
+          <span className="flint-code text-[var(--color-status-success)]" title="Effective active">
+            {group.counts.active} act
+          </span>
+          {group.counts.suspended > 0 && (
+            <span className="flint-code text-[var(--color-status-warning)]">
+              {group.counts.suspended} susp
+            </span>
+          )}
+          {group.counts.expelled > 0 && (
+            <span className="flint-code text-[var(--color-status-danger)]">
+              {group.counts.expelled} exp
+            </span>
+          )}
+          <span className="flint-code text-[var(--color-text-subtle)]">
+            dir {group.direct_member_count}
+          </span>
+          {activeProposals > 0 && (
+            <span className="flint-badge flint-badge-bright">{activeProposals} prop</span>
+          )}
+          {strikeHeat && <span className={strikeHeat.badgeCls}>{strikeHeat.label}</span>}
+          {showAuthorityLayer && agentOverrides && agentOverrides.count > 0 && (
+            <span className="flint-badge flint-badge-warning">
+              {agentOverrides.count} ag · ≤{agentOverrides.maxWeight}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function IsolationZoneFrameComponent({
+  descriptor,
+  opposingLabels,
+  activeAgents,
+  focusState,
+}: IsolationZoneFrameProps) {
+  const borderCls = descriptor.isUnconstrained
+    ? focusState === "contains_selected"
+      ? "border-[var(--color-border-bright)]"
+      : "border-[var(--color-border-default)]"
+    : focusState === "contains_selected"
+      ? "border-[var(--color-border-bright)]"
+      : "border-[var(--color-status-danger)]";
+
+  const opacityCls = focusState === "dimmed" ? "opacity-35" : "opacity-100";
+
+  return (
+    <div
+      className={`flint-view-enter flex h-full w-full flex-col border-2 border-dashed bg-[var(--color-bg-canvas)] transition-[border-color,opacity] duration-150 ${borderCls} ${opacityCls}`}
+    >
+      <div
+        className={`flex h-[44px] shrink-0 items-center justify-between gap-[var(--space-3)] border-b-2 border-dashed px-[var(--space-4)] ${
+          descriptor.isUnconstrained
+            ? "border-[var(--color-border-default)] bg-[var(--color-bg-surface)]"
+            : "border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)]"
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-[var(--space-2)]">
+          <span
+            className={`inline-block h-2 w-2 shrink-0 ${
+              descriptor.isUnconstrained
+                ? "bg-[var(--color-border-strong)]"
+                : "bg-[var(--color-status-danger)]"
+            }`}
+            aria-hidden="true"
+          />
+          <span
+            className={`flint-eyebrow ${
+              descriptor.isUnconstrained
+                ? "text-[var(--color-text-muted)]"
+                : "text-[var(--color-status-danger)]"
+            }`}
+          >
+            {descriptor.label}
+          </span>
+          {opposingLabels.length > 0 && (
+            <span className="flint-code truncate text-[var(--color-text-subtle)]">
+              ⊥ {opposingLabels.join(", ")}
+            </span>
+          )}
+          {focusState === "opposing_selected" && (
+            <span className="flint-badge flint-badge-danger">Isolated</span>
+          )}
+        </div>
+
+        <div className="flint-code shrink-0 text-[var(--color-text-subtle)]">
+          {descriptor.groupIds.length}{" "}
+          {descriptor.groupIds.length === 1 ? "group" : "groups"} · {activeAgents} act
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export const OrgGroupCard = memo(OrgGroupCardComponent);
+export const OrgGroupContainer = memo(OrgGroupContainerComponent);
+export const IsolationZoneFrame = memo(IsolationZoneFrameComponent);

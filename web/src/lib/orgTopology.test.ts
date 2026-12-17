@@ -9,12 +9,19 @@ import {
   computeGroupAncestors,
   computeGroupDescendants,
   computeIsolationAnalysis,
+  computeIsolationZonesLayout,
   computeLayeredHierarchyPath,
+  computeMembershipCompoundLayout,
+  computeNestedContainmentEdgePath,
   computeOrgDagLayout,
   computeRectIntersection,
   consolidateGroupAuthorityEdges,
+  createIsolationZonesForceSimulation,
   createLiveForceSimulation,
+  createMembershipCompoundForceSimulation,
+  extractMembershipContainment,
   filterAuthorityEdges,
+  rectEncloses,
 } from "./orgTopology";
 
 const SUB_GROUP_OF = [
@@ -364,5 +371,138 @@ describe("orgTopology graph semantics", () => {
     sim.endDrag("alpha_pod");
     unsub();
     sim.stop();
+  });
+
+  it("extracts membership containment trees and computes non-overlapping compound Membership layouts", async () => {
+    const groups: GroupSummary[] = ALL_GROUPS.map((id) => ({
+      id,
+      kind: id.includes("jury")
+        ? "jury_pool"
+        : id.includes("council")
+          ? "council"
+          : id.includes("leads")
+            ? "role"
+            : "pod",
+      metadata: {},
+      direct_member_count: 2,
+      active_proposal_count: 0,
+      counts: { active: 2, suspended: 0, expelled: 0, total_strikes: 0 },
+    }));
+
+    // Multi-parent DAG diamond should assign one primary parent and emit an overflow edge.
+    const diamondEdges = [...SUB_GROUP_OF, { child: "alpha_pod", parent: "security_leads" }];
+    const containment = extractMembershipContainment(groups, diamondEdges);
+    expect(containment.primaryParentByChild.get("alpha_pod")).toBe("ops_division");
+    expect(containment.overflowSubGroupEdges).toEqual([
+      { child: "alpha_pod", parent: "security_leads" },
+    ]);
+    expect(containment.containerIds.has("executive_council")).toBe(true);
+    expect(containment.containerIds.has("ops_division")).toBe(true);
+    expect(containment.containerIds.has("alpha_pod")).toBe(false);
+
+    const compoundTb = await computeMembershipCompoundLayout(groups, SUB_GROUP_OF, "TB", true);
+    const execRect = compoundTb.get("executive_council")!;
+    const opsRect = compoundTb.get("ops_division")!;
+    const alphaRect = compoundTb.get("alpha_pod")!;
+    const betaRect = compoundTb.get("beta_pod")!;
+    const juryRect = compoundTb.get("independent_jury")!;
+    const subJuryRect = compoundTb.get("sub_jury")!;
+
+    // Strict physical nesting: executive_council -> ops_division -> alpha_pod & beta_pod
+    expect(rectEncloses(execRect, opsRect)).toBe(true);
+    expect(rectEncloses(opsRect, alphaRect)).toBe(true);
+    expect(rectEncloses(opsRect, betaRect)).toBe(true);
+    expect(rectEncloses(juryRect, subJuryRect)).toBe(true);
+
+    // Siblings inside ops_division do not overlap each other
+    const siblingsOverlap =
+      alphaRect.x < betaRect.x + betaRect.width &&
+      alphaRect.x + alphaRect.width > betaRect.x &&
+      alphaRect.y < betaRect.y + betaRect.height &&
+      alphaRect.y + alphaRect.height > betaRect.y;
+    expect(siblingsOverlap).toBe(false);
+
+    // Nested containment edge path starts below parent header and reaches child top edge
+    const nestedEdge = computeNestedContainmentEdgePath(execRect, opsRect, 5);
+    expect(nestedEdge.path.startsWith("M ")).toBe(true);
+
+    // Compound force simulation maintains nesting and zero overlap between top-level trees
+    const sim = createMembershipCompoundForceSimulation(
+      groups,
+      SUB_GROUP_OF,
+      [],
+      ISOLATED_FROM,
+      true,
+    );
+    const forcePos = sim.getPositions();
+    expect(rectEncloses(forcePos.get("executive_council")!, forcePos.get("ops_division")!)).toBe(
+      true,
+    );
+    expect(rectEncloses(forcePos.get("ops_division")!, forcePos.get("alpha_pod")!)).toBe(true);
+    sim.stop();
+  });
+
+  it("partitions conflicting clusters into disjoint non-overlapping Isolation Zone frames", () => {
+    const groups: GroupSummary[] = ALL_GROUPS.map((id) => ({
+      id,
+      kind: id.includes("jury")
+        ? "jury_pool"
+        : id.includes("council")
+          ? "council"
+          : id.includes("leads")
+            ? "role"
+            : "pod",
+      metadata: {},
+      direct_member_count: 2,
+      active_proposal_count: 0,
+      counts: { active: 2, suspended: 0, expelled: 0, total_strikes: 0 },
+    }));
+
+    const { positions, zones } = computeIsolationZonesLayout(
+      groups,
+      SUB_GROUP_OF,
+      ISOLATED_FROM,
+      "LR",
+      true,
+    );
+
+    expect(zones.length).toBeGreaterThanOrEqual(3); // 2 opposing conflict zones + unconstrained
+    // Every zone strictly encloses its assigned groups
+    for (const z of zones) {
+      for (const gid of z.descriptor.groupIds) {
+        expect(rectEncloses(z, positions.get(gid)!)).toBe(true);
+      }
+    }
+    // Zones never overlap each other
+    for (let i = 0; i < zones.length; i++) {
+      for (let j = i + 1; j < zones.length; j++) {
+        const a = zones[i];
+        const b = zones[j];
+        const overlaps =
+          a.x < b.x + b.width &&
+          a.x + a.width > b.x &&
+          a.y < b.y + b.height &&
+          a.y + a.height > b.y;
+        expect(overlaps).toBe(false);
+      }
+    }
+
+    // Force simulation in isolation frame mode produces matching non-overlapping zone frames
+    const isoSim = createIsolationZonesForceSimulation(
+      groups,
+      SUB_GROUP_OF,
+      [],
+      ISOLATED_FROM,
+      false,
+    );
+    const fZones = isoSim.getZoneFrames?.() ?? [];
+    const fPos = isoSim.getPositions();
+    expect(fZones.length).toBe(zones.length);
+    for (const z of fZones) {
+      for (const gid of z.descriptor.groupIds) {
+        expect(rectEncloses(z, fPos.get(gid)!)).toBe(true);
+      }
+    }
+    isoSim.stop();
   });
 });

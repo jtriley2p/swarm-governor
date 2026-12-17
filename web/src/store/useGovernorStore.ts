@@ -1,6 +1,11 @@
 import { create } from "zustand";
 import type { AdminStreamMessage, EventKind, VerificationReport } from "../api/types";
-import type { AuthorityScopeFilter, LayoutFocusEdge, LayoutMode } from "../lib/orgTopology";
+import type {
+  AuthorityScopeFilter,
+  LayoutFocusEdge,
+  LayoutMode,
+  TopologyFrameMode,
+} from "../lib/orgTopology";
 
 const BASE_URL_KEY = "governor.adminBaseUrl";
 const SESSION_TOKEN_KEY = "governor.adminToken";
@@ -26,6 +31,7 @@ export type ActiveTab = "overview" | "topology" | "ledger";
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "auth_error" | "error";
 
 export interface TopologyState {
+  frameMode: TopologyFrameMode;
   layoutMode: LayoutMode;
   layoutFocusEdge: LayoutFocusEdge;
   showAllActiveNode: boolean;
@@ -109,6 +115,7 @@ interface GovernorStore {
 }
 
 const DEFAULT_TOPOLOGY: TopologyState = {
+  frameMode: "edges",
   layoutMode: "force",
   layoutFocusEdge: "hierarchy",
   showAllActiveNode: true,
