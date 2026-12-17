@@ -1,18 +1,686 @@
+@import "./styles/flint/tokens.css";
 @import "tailwindcss";
+
+:root {
+  --font-size-xs: 12.5px;
+  --font-size-code: 14px;
+  --font-size-sm: 15.5px;
+  --font-size-md: 16.5px;
+  --font-size-lg: 19px;
+  --font-size-xl: 28px;
+  --font-size-2xl: 34px;
+  --font-size-3xl: 48px;
+  --text-display: 600 48px/1.08 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-title: 600 28px/1.2 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-heading: 600 19px/1.35 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-body: 400 16.5px/1.58 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-small: 400 15.5px/1.45 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-label: 500 15.5px/1.45 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-eyebrow: 500 12.5px/1.4 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --text-code: 400 14px/1.5 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --text-code-block: 400 14px/1.35 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@theme {
+  --font-sans: "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
 
 @layer base {
   html,
   body,
   #root {
     height: 100%;
+    background-color: var(--color-bg-canvas);
+    color: var(--color-text-default);
+    font: var(--text-body);
+    letter-spacing: var(--text-body-letter-spacing);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: var(--color-accent-default);
+    color: var(--color-text-on-accent);
   }
 
   * {
+    border-radius: var(--radius-none);
     scrollbar-width: thin;
-    scrollbar-color: rgb(51 65 85) transparent;
+    scrollbar-color: var(--color-border-strong) transparent;
   }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: var(--color-bg-sunken);
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: var(--color-border-strong);
+    border-radius: var(--radius-xs);
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: var(--color-border-bright);
+  }
+
+  :where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: var(--border-focus);
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  input:disabled,
+  select:disabled {
+    cursor: not-allowed;
+    color: var(--color-text-disabled);
+  }
+}
+
+/* ── Flint Typography Roles ───────────────────────────────────────────────── */
+
+.flint-display {
+  font: var(--text-display);
+  letter-spacing: var(--text-display-letter-spacing);
+}
+
+.flint-title {
+  font: var(--text-title);
+  letter-spacing: var(--text-title-letter-spacing);
+}
+
+.flint-heading {
+  font: var(--text-heading);
+  letter-spacing: var(--text-heading-letter-spacing);
+}
+
+.flint-body {
+  font: var(--text-body);
+  letter-spacing: var(--text-body-letter-spacing);
+}
+
+.flint-small {
+  font: var(--text-small);
+  letter-spacing: var(--text-small-letter-spacing);
+}
+
+.flint-label {
+  font: var(--text-label);
+  letter-spacing: var(--text-label-letter-spacing);
+}
+
+.flint-eyebrow {
+  font: var(--text-eyebrow);
+  letter-spacing: var(--text-eyebrow-letter-spacing);
+  text-transform: uppercase;
+}
+
+.flint-code {
+  font: var(--text-code);
+  letter-spacing: var(--text-code-letter-spacing);
+  font-variant-numeric: tabular-nums;
+}
+
+.flint-code-block {
+  font: var(--text-code-block);
+  letter-spacing: var(--text-code-block-letter-spacing);
+  white-space: pre;
+  background-color: var(--color-bg-sunken);
+  color: var(--color-text-default);
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* ── Flint Surface Ladder ─────────────────────────────────────────────────── */
+
+.flint-surface {
+  background-color: var(--color-bg-surface);
+  border: var(--border-default);
+}
+
+.flint-overlay {
+  background-color: var(--component-overlay-bg);
+  border: var(--component-overlay-border);
+}
+
+.flint-sunken {
+  background-color: var(--color-bg-sunken);
+}
+
+.flint-scrim {
+  background-color: color-mix(in srgb, var(--color-bg-sunken) 78%, transparent);
+}
+
+/* ── Flint Interactive Primitives ─────────────────────────────────────────── */
+
+.flint-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 36px;
+  padding-inline: var(--space-4);
+  background-color: var(--color-accent-default);
+  color: var(--color-text-on-accent);
+  border: var(--border-width-1) solid var(--color-accent-default);
+  font: var(--text-label);
+  letter-spacing: var(--text-label-letter-spacing);
+  transition:
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    border-color var(--motion-duration-ui) var(--motion-easing-step),
+    transform var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-btn-primary:hover:not(:disabled) {
+  background-color: var(--color-accent-hover);
+  border-color: var(--color-accent-hover);
+}
+
+.flint-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.flint-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 36px;
+  padding-inline: var(--space-3);
+  background-color: transparent;
+  color: var(--color-text-default);
+  border: var(--component-button-border-secondary);
+  font: var(--text-label);
+  letter-spacing: var(--text-label-letter-spacing);
+  transition:
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    border-color var(--motion-duration-ui) var(--motion-easing-step),
+    color var(--motion-duration-ui) var(--motion-easing-step),
+    transform var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-btn-secondary:hover:not(:disabled) {
+  background-color: var(--color-bg-muted);
+  border-color: var(--color-border-bright);
+}
+
+.flint-btn-secondary:active:not(:disabled) {
+  background-color: var(--color-bg-active);
+  transform: translateY(1px);
+}
+
+.flint-btn-secondary:disabled {
+  border: var(--border-default);
+  background-color: transparent;
+  color: var(--color-text-disabled);
+}
+
+.flint-btn-sm {
+  height: 30px;
+  padding-inline: var(--space-2);
+}
+
+.flint-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 36px;
+  padding-inline: var(--space-2);
+  background-color: transparent;
+  color: var(--color-text-muted);
+  border: var(--border-width-1) solid transparent;
+  font: var(--text-label);
+  letter-spacing: var(--text-label-letter-spacing);
+  transition:
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    color var(--motion-duration-ui) var(--motion-easing-step),
+    border-color var(--motion-duration-ui) var(--motion-easing-step),
+    transform var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-btn-ghost:hover:not(:disabled) {
+  background-color: var(--color-bg-muted);
+  color: var(--color-text-default);
+}
+
+.flint-btn-ghost:active:not(:disabled) {
+  background-color: var(--color-bg-active);
+  transform: translateY(1px);
+}
+
+.flint-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  background-color: transparent;
+  color: var(--color-text-muted);
+  border: var(--border-width-1) solid transparent;
+  transition:
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    color var(--motion-duration-ui) var(--motion-easing-step),
+    border-color var(--motion-duration-ui) var(--motion-easing-step),
+    transform var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-icon-btn:hover:not(:disabled) {
+  background-color: var(--color-bg-muted);
+  color: var(--color-text-default);
+  border-color: var(--color-border-strong);
+}
+
+.flint-icon-btn:active:not(:disabled) {
+  background-color: var(--color-bg-active);
+  transform: translateY(1px);
+}
+
+.flint-input {
+  height: 36px;
+  padding-inline: var(--space-3);
+  background-color: var(--component-input-bg);
+  border: var(--component-input-border);
+  border-bottom: var(--component-input-border-bottom);
+  color: var(--color-text-default);
+  font: var(--text-body);
+  letter-spacing: var(--text-body-letter-spacing);
+  transition:
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    border-color var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-input::placeholder {
+  color: var(--color-text-subtle);
+}
+
+.flint-input:hover:not(:disabled) {
+  background-color: var(--color-bg-active);
+}
+
+.flint-input:focus {
+  border-bottom-color: var(--color-accent-default);
+}
+
+.flint-input-mono {
+  font: var(--text-code);
+  letter-spacing: var(--text-code-letter-spacing);
+}
+
+.flint-select {
+  height: 36px;
+  padding-inline: var(--space-3);
+  background-color: var(--component-input-bg);
+  border: var(--component-input-border);
+  border-bottom: var(--component-input-border-bottom);
+  color: var(--color-text-default);
+  font: var(--text-small);
+  transition:
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    border-color var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-select:hover:not(:disabled) {
+  background-color: var(--color-bg-active);
+}
+
+.flint-select:focus {
+  border-bottom-color: var(--color-accent-default);
+}
+
+.flint-select option {
+  background-color: var(--color-bg-overlay);
+  color: var(--color-text-default);
+}
+
+.flint-checkbox {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  border-radius: var(--radius-xs);
+  border: var(--border-strong);
+  background-color: var(--color-bg-sunken);
+  display: inline-grid;
+  place-content: center;
+  transition:
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    border-color var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-checkbox::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  background-color: var(--color-text-on-accent);
+  transform: scale(0);
+  transition: transform var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-checkbox:hover {
+  border-color: var(--color-border-bright);
+}
+
+.flint-checkbox:checked {
+  background-color: var(--color-accent-default);
+  border-color: var(--color-accent-default);
+}
+
+.flint-checkbox:checked::after {
+  transform: scale(1);
+}
+
+.flint-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 40px;
+  padding-inline: var(--space-3);
+  font: var(--text-label);
+  color: var(--color-text-muted);
+  background-color: transparent;
+  transition:
+    color var(--motion-duration-ui) var(--motion-easing-step),
+    background-color var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-tab:hover {
+  color: var(--color-text-default);
+  background-color: var(--color-bg-muted);
+}
+
+.flint-tab:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: -4px;
+}
+
+.flint-tab[data-active="true"] {
+  color: var(--color-text-default);
+}
+
+.flint-tab[data-active="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -2px;
+  height: var(--component-tab-indicator-width);
+  background-color: var(--color-border-bright);
+  transform-origin: center;
+  animation: flint-tab-bar-in var(--motion-duration-step) var(--motion-easing-step) both;
+}
+
+.flint-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--component-badge-padding-y) var(--space-2);
+  border: var(--component-badge-border-width) solid var(--color-border-default);
+  background-color: var(--color-bg-muted);
+  color: var(--color-text-muted);
+  font: var(--text-eyebrow);
+  letter-spacing: var(--text-eyebrow-letter-spacing);
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition:
+    border-color var(--motion-duration-ui) var(--motion-easing-step),
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    color var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-badge-success {
+  border-color: var(--color-status-success);
+  background-color: var(--color-status-success-tint);
+  color: var(--color-status-success);
+}
+
+.flint-badge-warning {
+  border-color: var(--color-status-warning);
+  background-color: var(--color-status-warning-tint);
+  color: var(--color-status-warning);
+}
+
+.flint-badge-danger {
+  border-color: var(--color-status-danger);
+  background-color: var(--color-status-danger-tint);
+  color: var(--color-status-danger);
+}
+
+.flint-badge-bright {
+  border-color: var(--color-border-bright);
+  background-color: var(--color-bg-active);
+  color: var(--color-text-default);
+}
+
+/* ── Flint Motion & Choreography ──────────────────────────────────────────── */
+
+@keyframes flint-enter-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes flint-enter-down {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes flint-tab-bar-in {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes flint-drawer-in {
+  from {
+    opacity: 0.4;
+    transform: translateX(48px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes flint-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes flint-scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes flint-row-flash {
+  0% {
+    background-color: var(--color-bg-active);
+    transform: translateY(-4px);
+    opacity: 0;
+  }
+  30% {
+    background-color: var(--color-bg-active);
+    transform: translateY(0);
+    opacity: 1;
+  }
+  100% {
+    background-color: transparent;
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes flint-beacon {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes flint-loader-step {
+  0%,
+  100% {
+    opacity: 0.22;
+    transform: scaleY(0.55);
+  }
+  35% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes flint-edge-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.flint-view-enter {
+  animation: flint-enter-up var(--motion-duration-step) var(--motion-easing-step) both;
+}
+
+.flint-stagger-1 {
+  animation: flint-enter-up var(--motion-duration-step) var(--motion-easing-step) 0ms both;
+}
+
+.flint-stagger-2 {
+  animation: flint-enter-up var(--motion-duration-step) var(--motion-easing-step) 40ms both;
+}
+
+.flint-stagger-3 {
+  animation: flint-enter-up var(--motion-duration-step) var(--motion-easing-step) 80ms both;
+}
+
+.flint-stagger-4 {
+  animation: flint-enter-up var(--motion-duration-step) var(--motion-easing-step) 120ms both;
+}
+
+.flint-dropdown-enter {
+  animation: flint-enter-down 160ms var(--motion-easing-step) both;
+}
+
+.flint-drawer-enter {
+  animation: flint-drawer-in var(--motion-duration-step) var(--motion-easing-step) both;
+}
+
+.flint-modal-enter {
+  animation: flint-modal-in 200ms var(--motion-easing-step) both;
+}
+
+.flint-scrim-enter {
+  animation: flint-scrim-in 160ms var(--motion-easing-step) both;
+}
+
+.flint-row-enter {
+  animation: flint-row-flash 420ms var(--motion-easing-step) both;
+}
+
+.flint-beacon {
+  animation: flint-beacon 1.6s var(--motion-easing-continuous) infinite;
+}
+
+.flint-edge-flow {
+  animation: flint-edge-flow 1.1s linear infinite;
+}
+
+.flint-loader {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 14px;
+}
+
+.flint-loader > span {
+  display: block;
+  width: 3px;
+  height: 12px;
+  background-color: currentColor;
+  animation: flint-loader-step 720ms var(--motion-easing-step) infinite;
+}
+
+.flint-loader > span:nth-child(2) {
+  animation-delay: 120ms;
+}
+
+.flint-loader > span:nth-child(3) {
+  animation-delay: 240ms;
+}
+
+.flint-row-interactive {
+  transition:
+    background-color var(--motion-duration-ui) var(--motion-easing-step),
+    border-color var(--motion-duration-ui) var(--motion-easing-step),
+    color var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.flint-row-interactive:hover {
+  background-color: var(--color-bg-muted);
+}
+
+.flint-chevron-shift {
+  transition:
+    transform var(--motion-duration-ui) var(--motion-easing-step),
+    color var(--motion-duration-ui) var(--motion-easing-step);
+}
+
+.group:hover .flint-chevron-shift {
+  transform: translateX(3px);
+  color: var(--color-text-default);
+}
+
+.flint-progress-fill {
+  transition: width 320ms var(--motion-easing-step), background-color 200ms var(--motion-easing-step);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

@@ -10,7 +10,6 @@ import {
 } from "react";
 import { select } from "d3-selection";
 import { zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from "d3-zoom";
-import { Maximize2, Minus, Plus } from "lucide-react";
 import {
   computeBowedEdgePath,
   computeFloatingBezierPath,
@@ -41,6 +40,7 @@ export interface GraphViewportEdge {
   layeredDirection?: LayoutDirection | null;
   label?: ReactNode;
   labelOpacity?: number;
+  animated?: boolean;
 }
 
 export interface GraphViewportHandle {
@@ -91,7 +91,6 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
     const gridRef = useRef<HTMLDivElement | null>(null);
     const worldRef = useRef<HTMLDivElement | null>(null);
 
-    // Direct DOM element registries for zero-React-re-render 60fps updates.
     const nodeElMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
     const edgePathMapRef = useRef<Map<string, SVGPathElement>>(new Map());
     const edgeLabelMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -105,7 +104,6 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
     const animFrameRef = useRef<number | null>(null);
     const zoomAnimFrameRef = useRef<number | null>(null);
 
-    // Keep latest props in refs so imperative DOM updaters always see fresh edge configs.
     const edgesRef = useRef(edges);
     edgesRef.current = edges;
     const nodesRef = useRef(nodes);
@@ -213,7 +211,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
           worldRef.current.style.transform = `translate3d(${t.x}px, ${t.y}px, 0) scale(${t.k})`;
         }
         if (gridRef.current) {
-          const step = Math.max(8, 22 * t.k);
+          const step = Math.max(8, 20 * t.k);
           gridRef.current.style.backgroundSize = `${step}px ${step}px`;
           gridRef.current.style.backgroundPosition = `${t.x}px ${t.y}px`;
         }
@@ -375,7 +373,6 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       [setPositions, fitToContent, focusNode],
     );
 
-    // Set up d3-zoom pan/zoom once on mount.
     useEffect(() => {
       const el = containerRef.current;
       if (!el) return;
@@ -406,7 +403,6 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       };
     }, [applyZoomTransformToDom]);
 
-    // Whenever React mounts/updates node or edge DOM elements, apply exact coordinates before paint.
     useLayoutEffect(() => {
       syncDomPositions();
     }, [nodes, edges, syncDomPositions]);
@@ -514,15 +510,16 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
             onPaneClick?.();
           }
         }}
-        className="relative h-full w-full cursor-grab select-none overflow-hidden bg-slate-950 active:cursor-grabbing"
+        className="relative h-full w-full cursor-grab select-none overflow-hidden bg-[var(--color-bg-sunken)] active:cursor-grabbing"
       >
-        {/* Synchronized Dot Grid */}
+        {/* Synchronized Flint Grid */}
         <div
           ref={gridRef}
           className="pointer-events-none absolute inset-0"
           style={{
-            backgroundImage: "radial-gradient(circle, #1e293b 1.15px, transparent 1.15px)",
-            backgroundSize: "22px 22px",
+            backgroundImage:
+              "radial-gradient(circle, var(--color-border-subtle) var(--space-pattern-dot), transparent var(--space-pattern-dot))",
+            backgroundSize: "var(--space-pattern-step) var(--space-pattern-step)",
           }}
         />
 
@@ -541,35 +538,56 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
               <marker
                 id="gv-arrow-hierarchy"
                 viewBox="0 0 10 10"
-                refX="8.5"
+                refX="8"
                 refY="5"
-                markerWidth="6.5"
-                markerHeight="6.5"
+                markerWidth="7"
+                markerHeight="7"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1.2 L 10 5 L 0 8.8 z" fill="#64748b" />
+                <polyline
+                  points="2,1.5 8,5 2,8.5"
+                  fill="none"
+                  stroke="var(--color-border-strong)"
+                  strokeWidth="1.75"
+                  strokeLinecap="square"
+                  strokeLinejoin="miter"
+                />
               </marker>
               <marker
                 id="gv-arrow-hierarchy-hi"
                 viewBox="0 0 10 10"
-                refX="8.5"
+                refX="8"
                 refY="5"
-                markerWidth="7"
-                markerHeight="7"
+                markerWidth="7.5"
+                markerHeight="7.5"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1.2 L 10 5 L 0 8.8 z" fill="#38bdf8" />
+                <polyline
+                  points="2,1.5 8,5 2,8.5"
+                  fill="none"
+                  stroke="var(--color-border-bright)"
+                  strokeWidth="2"
+                  strokeLinecap="square"
+                  strokeLinejoin="miter"
+                />
               </marker>
               <marker
                 id="gv-arrow-authority"
                 viewBox="0 0 10 10"
-                refX="8.5"
+                refX="8"
                 refY="5"
-                markerWidth="7"
-                markerHeight="7"
+                markerWidth="7.5"
+                markerHeight="7.5"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1.2 L 10 5 L 0 8.8 z" fill="#f59e0b" />
+                <polyline
+                  points="2,1.5 8,5 2,8.5"
+                  fill="none"
+                  stroke="var(--color-chart-2)"
+                  strokeWidth="1.75"
+                  strokeLinecap="square"
+                  strokeLinejoin="miter"
+                />
               </marker>
             </defs>
             {edges.map((edge) => (
@@ -583,9 +601,14 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
                 stroke={edge.stroke}
                 strokeWidth={edge.strokeWidth}
                 strokeDasharray={edge.strokeDasharray}
-                strokeLinecap="round"
+                strokeLinecap="square"
+                strokeLinejoin="miter"
                 opacity={edge.opacity}
                 markerEnd={edge.markerEndId ? `url(#${edge.markerEndId})` : undefined}
+                className={edge.animated ? "flint-edge-flow" : undefined}
+                style={{
+                  transition: "opacity 180ms cubic-bezier(0.2, 0, 0, 1), stroke 180ms cubic-bezier(0.2, 0, 0, 1)",
+                }}
               />
             ))}
           </svg>
@@ -610,7 +633,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
             </div>
           ))}
 
-          {/* HTML Edge Label Layer (above edges, below active dragged node) */}
+          {/* HTML Edge Label Layer */}
           {edges.map((edge) =>
             edge.label ? (
               <div
@@ -619,7 +642,10 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
                   if (el) edgeLabelMapRef.current.set(edge.id, el);
                   else edgeLabelMapRef.current.delete(edge.id);
                 }}
-                style={{ opacity: edge.labelOpacity ?? 1 }}
+                style={{
+                  opacity: edge.labelOpacity ?? 1,
+                  transition: "opacity 180ms cubic-bezier(0.2, 0, 0, 1)",
+                }}
                 className="pointer-events-none absolute left-0 top-0 z-10 will-change-transform"
               >
                 {edge.label}
@@ -631,31 +657,49 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         {/* Floating Zoom Controls (bottom-left) */}
         <div
           data-graph-control="zoom"
-          className="absolute bottom-3 left-3 z-20 flex flex-col overflow-hidden rounded-lg border border-slate-800 bg-slate-900/92 shadow-lg"
+          className="flint-overlay absolute bottom-4 left-4 z-20 flex flex-col"
         >
           <button
             type="button"
             onClick={() => zoomBy(1.25)}
-            className="flex h-7 w-7 items-center justify-center border-b border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+            className="flint-row-interactive flex h-8 w-8 items-center justify-center border-b-2 border-[var(--color-border-default)] font-mono text-[15px] text-[var(--color-text-default)]"
             title="Zoom in"
+            aria-label="Zoom in"
           >
-            <Plus className="h-3.5 w-3.5" />
+            +
           </button>
           <button
             type="button"
             onClick={() => zoomBy(0.8)}
-            className="flex h-7 w-7 items-center justify-center border-b border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+            className="flint-row-interactive flex h-8 w-8 items-center justify-center border-b-2 border-[var(--color-border-default)] font-mono text-[15px] text-[var(--color-text-default)]"
             title="Zoom out"
+            aria-label="Zoom out"
           >
-            <Minus className="h-3.5 w-3.5" />
+            −
           </button>
           <button
             type="button"
             onClick={() => fitToContent(220)}
-            className="flex h-7 w-7 items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+            className="flint-row-interactive flex h-8 w-8 items-center justify-center font-mono text-[11px] text-[var(--color-text-default)]"
             title="Fit view"
+            aria-label="Fit view"
           >
-            <Maximize2 className="h-3.5 w-3.5" />
+            <svg
+              viewBox="0 0 16 16"
+              width="14"
+              height="14"
+              aria-hidden="true"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="square"
+              strokeLinejoin="miter"
+            >
+              <polyline points="2,6 2,2 6,2" />
+              <polyline points="10,2 14,2 14,6" />
+              <polyline points="14,10 14,14 10,14" />
+              <polyline points="6,14 2,14 2,10" />
+            </svg>
           </button>
         </div>
 
@@ -663,7 +707,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         {showMinimap && nodes.length > 0 && (
           <div
             data-graph-control="minimap"
-            className="pointer-events-none absolute bottom-3 right-3 z-20 overflow-hidden rounded-lg border border-slate-800 bg-slate-950/92 shadow-lg"
+            className="flint-overlay pointer-events-none absolute bottom-4 right-4 z-20"
           >
             <svg width={MINIMAP_W} height={MINIMAP_H}>
               {nodes.map((n) => (
@@ -673,18 +717,18 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
                     if (el) minimapRectMapRef.current.set(n.id, el);
                     else minimapRectMapRef.current.delete(n.id);
                   }}
-                  rx={2}
+                  rx={0}
                   fill={n.minimapColor}
-                  fillOpacity={0.85}
+                  fillOpacity={0.9}
                 />
               ))}
               <rect
                 ref={minimapViewportRef}
-                fill="rgba(56, 189, 248, 0.08)"
-                stroke="#38bdf8"
-                strokeOpacity={0.55}
-                strokeWidth={1}
-                rx={2}
+                fill="var(--color-bg-active)"
+                stroke="var(--color-border-bright)"
+                strokeOpacity={0.85}
+                strokeWidth={1.5}
+                rx={0}
               />
             </svg>
           </div>

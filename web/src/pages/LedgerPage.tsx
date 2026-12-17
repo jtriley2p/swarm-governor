@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDownUp, Filter, Loader2, RotateCcw, Search } from "lucide-react";
 import { fetchEvents } from "../api/client";
 import { ALL_EVENT_KINDS, type AdminEventItem, type EventKind } from "../api/types";
 import { EventInspectorDrawer } from "../components/EventInspectorDrawer";
+import { FlintIcon, FlintLoader } from "../components/FlintIcon";
 import {
   formatEventKindBadge,
   formatUnixTs,
@@ -14,7 +14,7 @@ import {
 import { useGovernorStore } from "../store/useGovernorStore";
 
 const PAGE_SIZE = 200;
-const ROW_HEIGHT = 42;
+const ROW_HEIGHT = 54;
 
 function parseOptionalInt(raw: string): number | undefined {
   const trimmed = raw.trim();
@@ -112,7 +112,6 @@ export function LedgerPage() {
 
   const virtualItems = rowVirtualizer.getVirtualItems();
 
-  // Seamless infinite pagination as user scrolls near the end of loaded rows.
   useEffect(() => {
     const lastItem = virtualItems[virtualItems.length - 1];
     if (!lastItem) return;
@@ -140,20 +139,15 @@ export function LedgerPage() {
   );
 
   return (
-    <div className="flex h-[calc(100vh-116px)] min-h-[520px] flex-col gap-3">
+    <div className="flex h-[calc(100vh-148px)] min-h-[520px] flex-col gap-[var(--space-grid)]">
       {/* Filter Toolbar */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
-            <Filter className="h-3.5 w-3.5" />
-            <span>Filters</span>
-          </div>
-
+      <div className="flint-surface px-[var(--component-card-padding)] py-[var(--space-4)]">
+        <div className="flex flex-wrap items-center gap-[var(--space-3)]">
           <select
             aria-label="Filter by event kind"
             value={filters.kind}
             onChange={(e) => setLedgerFilters({ kind: e.target.value as EventKind | "" })}
-            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+            className="flint-select flint-input-mono"
           >
             <option value="">All kinds (17)</option>
             {ALL_EVENT_KINDS.map((k) => (
@@ -164,13 +158,18 @@ export function LedgerPage() {
           </select>
 
           <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+            <FlintIcon
+              role="search"
+              size={16}
+              className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--color-text-subtle)]"
+            />
             <input
               type="text"
               value={filters.author}
               onChange={(e) => setLedgerFilters({ author: e.target.value })}
-              placeholder="author (e.g. worker_1, server)"
-              className="w-52 rounded-lg border border-slate-700 bg-slate-950 py-1.5 pr-2.5 pl-8 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              placeholder="Author"
+              aria-label="Filter by author"
+              className="flint-input flint-input-mono w-48 !pl-9"
             />
           </div>
 
@@ -178,27 +177,30 @@ export function LedgerPage() {
             type="text"
             value={filters.proposalId}
             onChange={(e) => setLedgerFilters({ proposalId: e.target.value })}
-            placeholder="proposal_id (prop-12)"
-            className="w-40 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+            placeholder="Proposal ID"
+            aria-label="Filter by proposal ID"
+            className="flint-input flint-input-mono w-40"
           />
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-[var(--space-2)]">
             <input
               type="number"
               min={0}
               value={filters.fromSeq}
               onChange={(e) => setLedgerFilters({ fromSeq: e.target.value })}
-              placeholder="from_seq"
-              className="w-24 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              placeholder="From seq"
+              aria-label="From sequence"
+              className="flint-input flint-input-mono w-28"
             />
-            <span className="text-xs text-slate-600">..</span>
+            <span className="flint-code text-[var(--color-text-subtle)]">..</span>
             <input
               type="number"
               min={0}
               value={filters.toSeq}
               onChange={(e) => setLedgerFilters({ toSeq: e.target.value })}
-              placeholder="to_seq"
-              className="w-24 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              placeholder="To seq"
+              aria-label="To sequence"
+              className="flint-input flint-input-mono w-28"
             />
           </div>
 
@@ -207,10 +209,8 @@ export function LedgerPage() {
             onClick={() =>
               setLedgerFilters({ order: filters.order === "desc" ? "asc" : "desc" })
             }
-            className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-600 hover:text-slate-100"
-            title="Toggle chronological order"
+            className="flint-btn-secondary"
           >
-            <ArrowDownUp className="h-3.5 w-3.5" />
             {filters.order === "desc" ? "Newest first" : "Oldest first"}
           </button>
 
@@ -218,42 +218,40 @@ export function LedgerPage() {
             <button
               type="button"
               onClick={resetLedgerFilters}
-              className="flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              className="flint-btn-ghost"
             >
-              <RotateCcw className="h-3 w-3" />
               Reset
             </button>
           )}
 
-          <div className="ml-auto font-mono text-[11px] tabular-nums text-slate-400">
-            Showing {allEvents.length.toLocaleString()} loaded
-            {totalLedgerEvents > 0 ? ` / ${totalLedgerEvents.toLocaleString()} total` : ""}
+          <div className="flint-code ml-auto text-[var(--color-text-subtle)]">
+            {allEvents.length.toLocaleString()}
+            {totalLedgerEvents > 0 ? ` / ${totalLedgerEvents.toLocaleString()}` : ""}
           </div>
         </div>
       </div>
 
       {/* Virtualized Table Container */}
-      <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
+      <div className="flint-surface flex flex-1 flex-col overflow-hidden">
         {/* Table Column Header */}
-        <div className="grid grid-cols-[80px_92px_156px_170px_96px_1fr_118px] items-center gap-3 border-b border-slate-800 bg-slate-950/80 px-4 py-2 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+        <div className="flint-eyebrow grid grid-cols-[92px_104px_192px_192px_116px_1fr_132px] items-center gap-[var(--space-3)] border-b-2 border-[var(--color-border-subtle)] px-[var(--component-table-cell-padding-x)] py-[var(--component-table-cell-padding-y)] text-[var(--component-table-header-text)]">
           <div>Seq</div>
           <div>Time</div>
           <div>Kind</div>
           <div>Author</div>
           <div>Proposal</div>
           <div>Summary</div>
-          <div className="text-right">Event Hash</div>
+          <div className="text-right">Event hash</div>
         </div>
 
         {/* Scroll Viewport */}
         <div ref={scrollParentRef} className="flex-1 overflow-auto">
           {eventsQuery.isLoading ? (
-            <div className="flex items-center gap-2 p-6 text-xs text-slate-400">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              Loading ledger events...
+            <div className="p-[var(--component-card-padding)]">
+              <FlintLoader label="Loading ledger events" />
             </div>
           ) : allEvents.length === 0 ? (
-            <div className="p-10 text-center text-xs text-slate-500">
+            <div className="flint-small px-[var(--component-card-padding)] py-[var(--space-10)] text-[var(--color-text-subtle)]">
               No ledger events match the active filters.
             </div>
           ) : (
@@ -280,10 +278,9 @@ export function LedgerPage() {
                         height: `${virtualRow.size}px`,
                         transform: `translateY(${virtualRow.start}px)`,
                       }}
-                      className="flex items-center justify-center gap-2 border-b border-slate-800/50 text-xs text-slate-400"
+                      className="flex items-center justify-center border-b-2 border-[var(--color-border-subtle)]"
                     >
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Loading older events...
+                      <FlintLoader label="Loading older events" />
                     </div>
                   );
                 }
@@ -304,35 +301,29 @@ export function LedgerPage() {
                       height: `${virtualRow.size}px`,
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
-                    className={`grid grid-cols-[80px_92px_156px_170px_96px_1fr_118px] items-center gap-3 border-b border-slate-800/50 px-4 text-left text-xs transition ${
+                    className={`flint-row-interactive grid grid-cols-[92px_104px_192px_192px_116px_1fr_132px] items-center gap-[var(--space-3)] border-b-2 border-[var(--color-border-subtle)] px-[var(--component-table-cell-padding-x)] text-left focus-visible:outline-offset-[-4px] ${
                       isSelected
-                        ? "bg-sky-500/15 text-slate-100"
-                        : "hover:bg-slate-800/40 text-slate-300"
+                        ? "border-l-4 border-l-[var(--color-border-bright)] bg-[var(--color-bg-active)] text-[var(--color-text-default)]"
+                        : "text-[var(--color-text-muted)]"
                     }`}
                   >
-                    <div className="font-mono font-semibold tabular-nums text-slate-200">
-                      #{ev.seq}
-                    </div>
-                    <div className="font-mono text-[11px] tabular-nums text-slate-400">
+                    <div className="flint-code text-[var(--color-text-default)]">#{ev.seq}</div>
+                    <div className="flint-code text-[var(--color-text-subtle)]">
                       {formatUnixTs(ev.timestamp)}
                     </div>
                     <div>
-                      <span
-                        className={`inline-block rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium ${badge.className}`}
-                      >
-                        {badge.label}
-                      </span>
+                      <span className={badge.className}>{badge.label}</span>
                     </div>
-                    <div className="truncate font-mono text-[11px] text-slate-300">
+                    <div className="flint-code truncate text-[var(--color-text-default)]">
                       {ev.author}
                     </div>
-                    <div className="truncate font-mono text-[11px] text-sky-300">
+                    <div className="flint-code truncate text-[var(--color-text-muted)]">
                       {ev.proposal_id ?? "—"}
                     </div>
-                    <div className="truncate text-[11px] text-slate-400">
+                    <div className="flint-small truncate text-[var(--color-text-muted)]">
                       {summarizeEventPayload(ev)}
                     </div>
-                    <div className="text-right font-mono text-[11px] text-slate-500">
+                    <div className="flint-code text-right text-[var(--color-text-subtle)]">
                       {shortHash(ev.event_hash_hex, 6, 4)}
                     </div>
                   </button>

@@ -38,34 +38,23 @@ export function formatEventKindBadge(kind: EventKind): {
 } {
   switch (kind) {
     case "genesis":
-      return { label: "genesis", className: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30" };
     case "proposal":
-      return { label: "proposal", className: "bg-sky-500/15 text-sky-300 border-sky-500/30" };
-    case "vote":
-      return { label: "vote", className: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30" };
+      return { label: kind, className: "flint-badge flint-badge-bright" };
     case "checkpoint":
-      return { label: "checkpoint", className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" };
-    case "escalate":
-      return { label: "escalate", className: "bg-rose-500/20 text-rose-300 border-rose-500/40" };
-    case "expel":
-    case "emergency_pause":
-      return { label: kind, className: "bg-rose-500/15 text-rose-300 border-rose-500/30" };
     case "emergency_resume":
     case "lift_sanction":
     case "suspension_lifted":
     case "reset_strikes":
-      return { label: kind, className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" };
+      return { label: kind, className: "flint-badge flint-badge-success" };
+    case "escalate":
+    case "expel":
+    case "emergency_pause":
+      return { label: kind, className: "flint-badge flint-badge-danger" };
     case "juror_replaced":
     case "proposal_expired":
-      return { label: kind, className: "bg-amber-500/15 text-amber-300 border-amber-500/30" };
-    case "action_outcome":
-      return { label: "action_outcome", className: "bg-violet-500/15 text-violet-300 border-violet-500/30" };
-    case "human_graph_mutation":
-    case "register_agent":
-    case "rotate_agent_key":
-      return { label: kind, className: "bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/30" };
+      return { label: kind, className: "flint-badge flint-badge-warning" };
     default:
-      return { label: kind, className: "bg-slate-800 text-slate-300 border-slate-700" };
+      return { label: kind, className: "flint-badge" };
   }
 }
 

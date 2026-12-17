@@ -11,14 +11,21 @@ import ELK from "elkjs/lib/elk.bundled.js";
 import type { AuthorityEdgeSummary, GroupSummary, OrgSummaryResponse } from "../api/types";
 
 export const ALL_ACTIVE_GROUP_ID = "all_active";
-export const GROUP_NODE_WIDTH = 264;
-export const GROUP_NODE_HEIGHT = 128;
-export const ALL_ACTIVE_NODE_WIDTH = 264;
-export const ALL_ACTIVE_NODE_HEIGHT = 104;
+export const GROUP_NODE_WIDTH = 284;
+export const GROUP_NODE_HEIGHT = 148;
+export const ALL_ACTIVE_NODE_WIDTH = 284;
+export const ALL_ACTIVE_NODE_HEIGHT = 114;
 
 export type LayoutDirection = "TB" | "LR";
 export type LayoutMode = "force" | LayoutDirection;
+export type LayoutFocusEdge = "hierarchy" | "authority" | "isolation";
 export type AuthorityScopeFilter = "__all__" | "__unscoped__" | (string & {});
+
+export interface DagLayoutOptions {
+  focusEdge?: LayoutFocusEdge;
+  authorityOver?: AuthorityEdgeSummary[];
+  isolatedFrom?: [string, string][];
+}
 
 export interface IsolationAnalysis {
   selectedGroupId: string;
@@ -339,19 +346,129 @@ export function collectAvailableScopes(org: OrgSummaryResponse | undefined): str
 
 const elk = new ELK();
 
+function computeIsolationPartitionLayout(
+  sortedGroups: GroupSummary[],
+  validSubEdges: { child: string; parent: string }[],
+  isolatedFrom: [string, string][],
+  direction: LayoutDirection,
+): Map<string, PositionedGroupNode> {
+  const positions = new Map<string, PositionedGroupNode>();
+  if (sortedGroups.length === 0) return positions;
+
+  const groupIdSet = new Set(sortedGroups.map((g) => g.id));
+  const conflicts = new Map<string, Set<string>>();
+  for (const g of sortedGroups) conflicts.set(g.id, new Set());
+
+  const sortedIso = [...isolatedFrom]
+    .filter(([a, b]) => groupIdSet.has(a) && groupIdSet.has(b))
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+
+  for (const [a, b] of sortedIso) {
+    const descA = computeGroupDescendants(a, validSubEdges);
+    const descB = computeGroupDescendants(b, validSubEdges);
+    for (const ga of descA) {
+      for (const gb of descB) {
+        if (ga === gb) continue;
+        conflicts.get(ga)?.add(gb);
+        conflicts.get(gb)?.add(ga);
+      }
+    }
+  }
+
+  const conflicted = sortedGroups
+    .filter((g) => (conflicts.get(g.id)?.size ?? 0) > 0)
+    .sort(
+      (a, b) =>
+        (conflicts.get(b.id)?.size ?? 0) - (conflicts.get(a.id)?.size ?? 0) ||
+        a.id.localeCompare(b.id),
+    );
+  const neutral = sortedGroups
+    .filter((g) => (conflicts.get(g.id)?.size ?? 0) === 0)
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  const colorOf = new Map<string, number>();
+  const lanes: string[][] = [];
+
+  for (const g of conflicted) {
+    const used = new Set<number>();
+    for (const neighbor of conflicts.get(g.id) ?? []) {
+      const c = colorOf.get(neighbor);
+      if (c !== undefined) used.add(c);
+    }
+    let laneIdx = 0;
+    while (used.has(laneIdx)) laneIdx += 1;
+    colorOf.set(g.id, laneIdx);
+    if (!lanes[laneIdx]) lanes[laneIdx] = [];
+    lanes[laneIdx].push(g.id);
+  }
+
+  for (const lane of lanes) {
+    lane.sort((a, b) => a.localeCompare(b));
+  }
+  if (neutral.length > 0) {
+    lanes.push(neutral.map((g) => g.id));
+  }
+
+  const intraGapX = 56;
+  const intraGapY = 48;
+  const laneGapY = 148;
+  const laneGapX = 160;
+
+  if (direction === "TB") {
+    let cursorY = 24;
+    for (const lane of lanes) {
+      const totalW =
+        lane.length * GROUP_NODE_WIDTH + Math.max(0, lane.length - 1) * intraGapX;
+      let cursorX = Math.round(-totalW / 2);
+      for (const gid of lane) {
+        positions.set(gid, {
+          id: gid,
+          x: cursorX,
+          y: cursorY,
+          width: GROUP_NODE_WIDTH,
+          height: GROUP_NODE_HEIGHT,
+        });
+        cursorX += GROUP_NODE_WIDTH + intraGapX;
+      }
+      cursorY += GROUP_NODE_HEIGHT + laneGapY;
+    }
+  } else {
+    let cursorX = 24;
+    for (const lane of lanes) {
+      const totalH =
+        lane.length * GROUP_NODE_HEIGHT + Math.max(0, lane.length - 1) * intraGapY;
+      let cursorY = Math.round(-totalH / 2);
+      for (const gid of lane) {
+        positions.set(gid, {
+          id: gid,
+          x: cursorX,
+          y: cursorY,
+          width: GROUP_NODE_WIDTH,
+          height: GROUP_NODE_HEIGHT,
+        });
+        cursorY += GROUP_NODE_HEIGHT + intraGapY;
+      }
+      cursorX += GROUP_NODE_WIDTH + laneGapX;
+    }
+  }
+
+  return positions;
+}
+
 /**
- * Computes a deterministic layered DAG layout over `SubGroupOf` edges using ELK.
+ * Computes a deterministic layered DAG layout over the focused edge layer (`hierarchy`,
+ * `authority`, or conflict-partitioned `isolation` lanes).
  *
- * Hierarchy edges are oriented `parent -> child` in ELK so parent tiers sit cleanly
- * above (TB) or to the left of (LR) child subgroups. Nodes and edges are sorted by ID
- * before layout to guarantee stability across refreshes and future time-travel scrubs.
+ * Nodes and edges are sorted by ID before layout to guarantee stability across refreshes.
  */
 export async function computeOrgDagLayout(
   groups: GroupSummary[],
   subGroupOf: { child: string; parent: string }[],
   direction: LayoutDirection,
   includeAllActive: boolean,
+  options?: DagLayoutOptions,
 ): Promise<Map<string, PositionedGroupNode>> {
+  const focusEdge: LayoutFocusEdge = options?.focusEdge ?? "hierarchy";
   const sortedGroups = [...groups].sort((a, b) => a.id.localeCompare(b.id));
   const groupIdSet = new Set(sortedGroups.map((g) => g.id));
 
@@ -361,7 +478,52 @@ export async function computeOrgDagLayout(
 
   const positions = new Map<string, PositionedGroupNode>();
 
-  if (sortedGroups.length > 0) {
+  if (sortedGroups.length > 0 && focusEdge === "isolation") {
+    const partitioned = computeIsolationPartitionLayout(
+      sortedGroups,
+      validSubEdges,
+      options?.isolatedFrom ?? [],
+      direction,
+    );
+    for (const [id, pos] of partitioned.entries()) {
+      positions.set(id, pos);
+    }
+  } else if (sortedGroups.length > 0) {
+    let elkEdges: { id: string; sources: string[]; targets: string[] }[];
+
+    if (focusEdge === "authority") {
+      const seen = new Set<string>();
+      const validAuth = (options?.authorityOver ?? [])
+        .filter(
+          (e) =>
+            e.source.kind === "group" &&
+            groupIdSet.has(e.source.id) &&
+            groupIdSet.has(e.target) &&
+            e.source.id !== e.target,
+        )
+        .sort(
+          (a, b) =>
+            a.source.id.localeCompare(b.source.id) || a.target.localeCompare(b.target),
+        );
+      elkEdges = [];
+      for (const e of validAuth) {
+        const key = `${e.source.id}->${e.target}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        elkEdges.push({
+          id: `auth-${elkEdges.length}-${e.source.id}-${e.target}`,
+          sources: [e.source.id],
+          targets: [e.target],
+        });
+      }
+    } else {
+      elkEdges = validSubEdges.map((e, idx) => ({
+        id: `sg-${idx}-${e.parent}-${e.child}`,
+        sources: [e.parent],
+        targets: [e.child],
+      }));
+    }
+
     const graph = {
       id: "org-root",
       layoutOptions: {
@@ -373,7 +535,7 @@ export async function computeOrgDagLayout(
         "elk.layered.crossingMinimization.semiInteractive": "true",
         "elk.spacing.nodeNode": "64",
         "elk.spacing.componentComponent": "80",
-        "elk.layered.spacing.nodeNodeBetweenLayers": direction === "TB" ? "96" : "120",
+        "elk.layered.spacing.nodeNodeBetweenLayers": direction === "TB" ? "104" : "128",
         "elk.layered.spacing.edgeNodeBetweenLayers": "36",
         "elk.padding": "[top=24,left=24,bottom=24,right=24]",
       },
@@ -382,11 +544,7 @@ export async function computeOrgDagLayout(
         width: GROUP_NODE_WIDTH,
         height: GROUP_NODE_HEIGHT,
       })),
-      edges: validSubEdges.map((e, idx) => ({
-        id: `sg-${idx}-${e.parent}-${e.child}`,
-        sources: [e.parent],
-        targets: [e.child],
-      })),
+      edges: elkEdges,
     };
 
     const laidOut = await elk.layout(graph);
@@ -590,13 +748,27 @@ export function createLiveForceSimulation(
   authorityOver: AuthorityEdgeSummary[],
   isolatedFrom: [string, string][],
   includeAllActive: boolean,
+  focusEdge: LayoutFocusEdge = "hierarchy",
 ): LiveForceSimulation {
   const sortedGroups = [...groups].sort((a, b) => a.id.localeCompare(b.id));
   const groupIdSet = new Set(sortedGroups.map((g) => g.id));
 
+  const depthEdges =
+    focusEdge === "authority"
+      ? authorityOver
+          .filter(
+            (e) =>
+              e.source.kind === "group" &&
+              groupIdSet.has(e.source.id) &&
+              groupIdSet.has(e.target) &&
+              e.source.id !== e.target,
+          )
+          .map((e) => ({ parent: e.source.id, child: e.target }))
+      : subGroupOf;
+
   const depths = computeDagDepths(
     sortedGroups.map((g) => g.id),
-    subGroupOf,
+    depthEdges,
   );
 
   const n = sortedGroups.length;
@@ -667,7 +839,12 @@ export function createLiveForceSimulation(
         const nb = nodeById.get(gb);
         if (na && nb) {
           const isDirect = (ga === a && gb === b) || (ga === b && gb === a);
-          isolatedRepulsionPairs.push([na, nb, isDirect ? 520 : 440]);
+          const isoScale = focusEdge === "isolation" ? 1.28 : 1;
+          isolatedRepulsionPairs.push([
+            na,
+            nb,
+            Math.round((isDirect ? 520 : 440) * isoScale),
+          ]);
         }
       }
     }
@@ -691,7 +868,8 @@ export function createLiveForceSimulation(
         dist = Math.hypot(dx, dy);
       }
       if (dist < targetDist) {
-        const push = ((targetDist - dist) / targetDist) * 26 * Math.max(alpha, 0.12);
+        const isoForceGain = focusEdge === "isolation" ? 38 : 26;
+        const push = ((targetDist - dist) / targetDist) * isoForceGain * Math.max(alpha, 0.12);
         const ux = dx / dist;
         const uy = dy / dist;
         if (aPinned) {
@@ -716,13 +894,23 @@ export function createLiveForceSimulation(
       "link",
       forceLink<ForceGroupSimNode, ForceGroupSimLink>(simLinks)
         .id((d) => d.id)
-        .distance((l) => (l.kind === "subgroup" ? 245 : 310))
-        .strength((l) => (l.kind === "subgroup" ? 0.58 : 0.24)),
+        .distance((l) => {
+          if (focusEdge === "authority") return l.kind === "authority" ? 245 : 320;
+          if (focusEdge === "isolation") return 280;
+          return l.kind === "subgroup" ? 245 : 310;
+        })
+        .strength((l) => {
+          if (focusEdge === "authority") return l.kind === "authority" ? 0.62 : 0.16;
+          if (focusEdge === "isolation") return l.kind === "subgroup" ? 0.24 : 0.12;
+          return l.kind === "subgroup" ? 0.58 : 0.24;
+        }),
     )
     .force("charge", forceManyBody<ForceGroupSimNode>().strength(-1050).distanceMax(1000))
     .force(
       "depthY",
-      forceY<ForceGroupSimNode>((d) => (d.depth - avgDepth) * 185).strength(0.085),
+      forceY<ForceGroupSimNode>((d) => (d.depth - avgDepth) * 185).strength(
+        focusEdge === "isolation" ? 0.025 : 0.085,
+      ),
     )
     .force("center", forceCenter(0, 0).strength(0.04))
     .velocityDecay(0.42)
@@ -868,6 +1056,7 @@ export function computeForceOrgLayout(
   authorityOver: AuthorityEdgeSummary[],
   isolatedFrom: [string, string][],
   includeAllActive: boolean,
+  focusEdge: LayoutFocusEdge = "hierarchy",
 ): Map<string, PositionedGroupNode> {
   const sim = createLiveForceSimulation(
     groups,
@@ -875,6 +1064,7 @@ export function computeForceOrgLayout(
     authorityOver,
     isolatedFrom,
     includeAllActive,
+    focusEdge,
   );
   const pos = sim.getPositions();
   sim.stop();

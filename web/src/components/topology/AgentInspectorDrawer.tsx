@@ -1,24 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  BellRing,
-  Check,
-  Clock,
-  Copy,
-  ExternalLink,
-  FileText,
-  Flame,
-  KeyRound,
-  Layers,
-  Loader2,
-  ScrollText,
-  ShieldCheck,
-  Vote,
-  X,
-  Zap,
-} from "lucide-react";
 import { fetchAgentDetail } from "../../api/client";
 import { useUnixNow } from "../../hooks/useNow";
 import {
@@ -28,6 +9,7 @@ import {
   shortHash,
 } from "../../lib/format";
 import { useGovernorStore } from "../../store/useGovernorStore";
+import { FlintIcon, FlintLoader } from "../FlintIcon";
 
 interface AgentInspectorDrawerProps {
   agentId: string;
@@ -110,13 +92,13 @@ export function AgentInspectorDrawer({
   const statusBadge = (() => {
     switch (detail?.status) {
       case "active":
-        return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+        return "flint-badge flint-badge-success";
       case "suspended":
-        return "border-amber-500/45 bg-amber-500/15 text-amber-200";
+        return "flint-badge flint-badge-warning";
       case "expelled":
-        return "border-rose-500/45 bg-rose-500/15 text-rose-200";
+        return "flint-badge flint-badge-danger";
       default:
-        return "border-slate-700 bg-slate-800 text-slate-300";
+        return "flint-badge";
     }
   })();
 
@@ -133,53 +115,48 @@ export function AgentInspectorDrawer({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-40 flex justify-end bg-slate-950/55 backdrop-blur-[1px]"
+      className="flint-scrim flint-scrim-enter fixed inset-0 z-40 flex justify-end"
     >
-      <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-800 bg-slate-950 shadow-2xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Agent ${agentId}`}
+        className="flint-overlay flint-drawer-enter flex h-full w-full max-w-2xl flex-col border-y-0 border-r-0"
+      >
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-5 py-4">
+        <div className="flex items-start justify-between gap-[var(--space-3)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] py-[var(--component-card-header-padding-y)]">
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-[var(--space-2)]">
               {hasParentGroupDrawer && (
                 <button
                   type="button"
                   onClick={onClose}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+                  className="flint-btn-secondary flint-btn-sm"
                 >
-                  <ArrowLeft className="h-3 w-3" />
-                  Back to Group
+                  <FlintIcon role="left" size={16} />
+                  Group
                 </button>
               )}
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                Agent Inspector
-              </span>
-              {detail && (
-                <span
-                  className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${statusBadge}`}
-                >
-                  {detail.status}
-                </span>
-              )}
+              <span className="flint-eyebrow text-[var(--color-text-subtle)]">Agent</span>
+              {detail && <span className={statusBadge}>{detail.status}</span>}
               {detail && detail.strikes > 0 && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
-                  <Flame className="h-3 w-3" />
+                <span className="flint-badge flint-badge-warning">
                   {detail.strikes} {detail.strikes === 1 ? "strike" : "strikes"}
                 </span>
               )}
             </div>
 
-            <div className="mt-1.5 flex items-center gap-2">
-              <h2 className="truncate font-mono text-base font-semibold text-slate-100">
+            <div className="mt-[var(--space-2)] flex flex-wrap items-center gap-[var(--space-3)]">
+              <h2 className="flint-title truncate font-mono text-[var(--color-text-default)]">
                 {agentId}
               </h2>
               <button
                 type="button"
                 onClick={() => jumpToAgentLedger(agentId)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-sky-300 hover:border-sky-500/40 hover:bg-slate-800"
-                title="Filter Audit Ledger by this agent"
+                className="group flint-btn-secondary flint-btn-sm shrink-0"
               >
-                <ScrollText className="h-3 w-3" />
-                Ledger
+                Open ledger
+                <FlintIcon role="right" size={16} className="flint-chevron-shift" />
               </button>
             </div>
           </div>
@@ -187,114 +164,107 @@ export function AgentInspectorDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            className="flint-icon-btn"
             aria-label="Close agent inspector"
           >
-            <X className="h-4 w-4" />
+            <FlintIcon role="close" size={20} />
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 text-xs">
+        <div className="flex-1 overflow-y-auto">
           {detailQ.isLoading ? (
-            <div className="flex items-center justify-center gap-2 py-16 text-slate-400">
-              <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-              Loading agent profile...
+            <div className="p-[var(--component-card-padding)]">
+              <FlintLoader label="Loading agent" />
             </div>
           ) : detailQ.isError || !detail ? (
-            <div className="flex items-center gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 p-4 text-rose-200">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-              <span>
+            <div className="m-[var(--component-card-padding)] flex items-center gap-[var(--space-2)] border-2 border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)] p-[var(--space-4)]">
+              <FlintIcon role="error" size={16} className="text-[var(--color-status-danger)]" />
+              <span className="flint-small text-[var(--color-text-default)]">
                 {detailQ.error instanceof Error
                   ? detailQ.error.message
                   : "Unable to load agent details."}
               </span>
             </div>
           ) : (
-            <div className="space-y-5">
-              {/* Suspension Countdown Banner */}
+            <div className="divide-y-2 divide-[var(--color-border-default)]">
+              {/* Suspension Banner */}
               {detail.status === "suspended" && detail.suspended_until !== null && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-amber-100">
-                  <div className="flex items-center gap-2">
-                    <Clock className="h-4 w-4 text-amber-400" />
-                    <span>
+                <div className="flex flex-wrap items-center justify-between gap-[var(--space-3)] bg-[var(--color-status-warning-tint)] px-[var(--component-card-padding)] py-[var(--space-3)] text-[var(--color-status-warning)]">
+                  <div className="flex items-center gap-[var(--space-2)]">
+                    <FlintIcon role="clock" size={16} />
+                    <span className="flint-small text-[var(--color-text-default)]">
                       Suspended until{" "}
-                      <span className="font-mono font-semibold">
+                      <span className="flint-code">
                         {formatUnixDateTime(detail.suspended_until)}
                       </span>
                     </span>
                   </div>
-                  <span className="rounded bg-amber-950/80 px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-amber-200">
+                  <span className="flint-badge flint-badge-warning">
                     {detail.suspended_until > effectiveNow
-                      ? `lifts in ${formatCountdown(detail.suspended_until - effectiveNow)}`
-                      : "lifting pending scheduler tick"}
+                      ? `Lifts in ${formatCountdown(detail.suspended_until - effectiveNow)}`
+                      : "Pending tick"}
                   </span>
                 </div>
               )}
 
-              {/* Cryptographic Identity Card */}
-              <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-                <div className="mb-2.5 flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 font-semibold text-slate-200">
-                    <KeyRound className="h-3.5 w-3.5 text-sky-400" />
-                    Cryptographic Identity
-                  </div>
-                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-sky-300">
-                    <ShieldCheck className="h-3 w-3" />
-                    {detail.pubkey_alg} ({detail.pubkey_bytes_len} B)
+              {/* Cryptographic Identity */}
+              <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+                <div className="flex items-center justify-between gap-[var(--space-2)]">
+                  <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
+                    Cryptographic identity
+                  </h3>
+                  <span className="flint-badge flint-badge-bright">
+                    {detail.pubkey_alg} · {detail.pubkey_bytes_len} B
                   </span>
                 </div>
 
-                <div className="space-y-2 font-mono text-[11px]">
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/70 px-3 py-2">
+                <div className="flex flex-col gap-[var(--space-2)]">
+                  <div className="flint-sunken flex items-center justify-between gap-[var(--space-3)] px-[var(--space-3)] py-[var(--space-2)]">
                     <div className="min-w-0">
-                      <span className="text-[10px] text-slate-500">BLAKE3 Pubkey Hash: </span>
-                      <span className="text-slate-200">
+                      <div className="flint-eyebrow text-[var(--color-text-subtle)]">
+                        BLAKE3 pubkey hash
+                      </div>
+                      <div className="flint-code mt-0.5 text-[var(--color-text-default)]">
                         {shortHash(detail.pubkey_hash_hex, 16, 12)}
-                      </span>
+                      </div>
                     </div>
                     <button
                       type="button"
                       onClick={() => void copyText("pk_hash", detail.pubkey_hash_hex)}
-                      className="flex shrink-0 items-center gap-1 text-slate-400 hover:text-slate-100"
+                      className={`flint-btn-ghost flint-btn-sm shrink-0 ${
+                        copiedField === "pk_hash" ? "!text-[var(--color-status-success)]" : ""
+                      }`}
                     >
-                      {copiedField === "pk_hash" ? (
-                        <Check className="h-3 w-3 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
                       {copiedField === "pk_hash" ? "Copied" : "Copy"}
                     </button>
                   </div>
 
-                  <div className="rounded-lg border border-slate-800/80 bg-slate-950/70 px-3 py-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] text-slate-500">
-                        Raw Public Key Hex
+                  <div className="flint-sunken px-[var(--space-3)] py-[var(--space-2)]">
+                    <div className="flex items-center justify-between gap-[var(--space-2)]">
+                      <span className="flint-eyebrow text-[var(--color-text-subtle)]">
+                        Public key hex
                       </span>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-[var(--space-2)]">
                         <button
                           type="button"
                           onClick={() => setShowFullPubkey((v) => !v)}
-                          className="text-[10px] text-sky-400 hover:text-sky-300"
+                          className="flint-btn-ghost flint-btn-sm"
                         >
                           {showFullPubkey ? "Collapse" : "Expand"}
                         </button>
                         <button
                           type="button"
                           onClick={() => void copyText("pk_hex", detail.pubkey_hex)}
-                          className="flex items-center gap-1 text-slate-400 hover:text-slate-100"
+                          className={`flint-btn-ghost flint-btn-sm ${
+                            copiedField === "pk_hex" ? "!text-[var(--color-status-success)]" : ""
+                          }`}
                         >
-                          {copiedField === "pk_hex" ? (
-                            <Check className="h-3 w-3 text-emerald-400" />
-                          ) : (
-                            <Copy className="h-3 w-3" />
-                          )}
-                          Copy
+                          {copiedField === "pk_hex" ? "Copied" : "Copy"}
                         </button>
                       </div>
                     </div>
-                    <div className="mt-1 break-all text-slate-300">
+                    <div className="flint-code mt-1 break-all text-[var(--color-text-muted)]">
                       {showFullPubkey
                         ? detail.pubkey_hex
                         : shortHash(detail.pubkey_hex, 24, 16)}
@@ -303,42 +273,37 @@ export function AgentInspectorDrawer({
                 </div>
               </section>
 
-              {/* Group Memberships (Direct + Effective Transitive) */}
-              <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-                <div className="mb-2.5 flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 font-semibold text-slate-200">
-                    <Layers className="h-3.5 w-3.5 text-indigo-400" />
-                    Group Memberships
-                  </div>
-                  <span className="font-mono text-[10px] text-slate-400">
+              {/* Group Memberships */}
+              <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+                <div className="flex items-center justify-between">
+                  <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
+                    Group memberships
+                  </h3>
+                  <span className="flint-code text-[var(--color-text-subtle)]">
                     {detail.direct_groups.length} direct · {detail.effective_groups.length}{" "}
                     effective
                   </span>
                 </div>
 
                 {detail.effective_groups.length === 0 ? (
-                  <div className="text-slate-500">
-                    Not assigned to any concrete group (only virtual{" "}
-                    <span className="font-mono text-cyan-300">all_active</span> if active).
+                  <div className="flint-small text-[var(--color-text-subtle)]">
+                    No concrete group memberships.
                   </div>
                 ) : (
-                  <div className="space-y-2.5">
+                  <div className="flex flex-col gap-[var(--space-3)]">
                     <div>
-                      <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">
-                        Direct (MemberOf)
+                      <div className="flint-eyebrow mb-[var(--space-2)] text-[var(--color-text-subtle)]">
+                        Direct
                       </div>
-                      <div className="flex flex-wrap gap-1.5">
+                      <div className="flex flex-wrap gap-[var(--space-2)]">
                         {detail.direct_groups.map((gid) => (
                           <button
                             key={gid}
                             type="button"
                             onClick={() => handleGroupClick(gid)}
-                            className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 font-mono text-[11px] text-sky-200 hover:bg-sky-500/20"
+                            className="flint-badge flint-badge-bright hover:bg-[var(--color-bg-muted)]"
                           >
                             {gid}
-                            <span className="rounded bg-sky-500/20 px-1 text-[9px] uppercase text-sky-300">
-                              direct
-                            </span>
                           </button>
                         ))}
                       </div>
@@ -346,21 +311,18 @@ export function AgentInspectorDrawer({
 
                     {transitiveOnlyGroups.length > 0 && (
                       <div>
-                        <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">
-                          Inherited via SubGroupOf
+                        <div className="flint-eyebrow mb-[var(--space-2)] text-[var(--color-text-subtle)]">
+                          Inherited
                         </div>
-                        <div className="flex flex-wrap gap-1.5">
+                        <div className="flex flex-wrap gap-[var(--space-2)]">
                           {transitiveOnlyGroups.map((gid) => (
                             <button
                               key={gid}
                               type="button"
                               onClick={() => handleGroupClick(gid)}
-                              className="inline-flex items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/10 px-2 py-1 font-mono text-[11px] text-indigo-200 hover:bg-indigo-500/20"
+                              className="flint-badge hover:border-[var(--color-border-bright)] hover:text-[var(--color-text-default)]"
                             >
                               {gid}
-                              <span className="rounded bg-indigo-500/20 px-1 text-[9px] uppercase text-indigo-300">
-                                transitive
-                              </span>
                             </button>
                           ))}
                         </div>
@@ -370,35 +332,32 @@ export function AgentInspectorDrawer({
                 )}
               </section>
 
-              {/* AuthorityOver Edges (Direct Agent Overrides + Inherited Group Authority) */}
+              {/* AuthorityOver Edges */}
               {(detail.direct_authority_edges.length > 0 ||
                 detail.inherited_authority_edges.length > 0) && (
-                <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-                  <div className="mb-2.5 flex items-center gap-1.5 font-semibold text-slate-200">
-                    <Zap className="h-3.5 w-3.5 text-amber-400" />
-                    AuthorityOver Weights
-                  </div>
-                  <div className="space-y-1.5">
+                <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+                  <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
+                    Authority weights
+                  </h3>
+                  <div className="flex flex-col gap-[var(--space-2)]">
                     {detail.direct_authority_edges.map((edge, idx) => (
                       <div
                         key={`dir-auth-${edge.target}-${edge.scope ?? "any"}-${idx}`}
-                        className="flex items-center justify-between rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 font-mono text-[11px]"
+                        className="flint-sunken flex items-center justify-between gap-[var(--space-3)] border-l-2 border-[var(--color-status-warning)] px-[var(--space-3)] py-[var(--space-2)]"
                       >
-                        <div className="flex items-center gap-2">
-                          <span className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[9px] uppercase text-amber-200">
-                            direct agent
-                          </span>
+                        <div className="flex items-center gap-[var(--space-2)]">
+                          <span className="flint-badge flint-badge-warning">Direct</span>
                           <button
                             type="button"
                             onClick={() => handleGroupClick(edge.target)}
-                            className="text-slate-100 hover:text-sky-300"
+                            className="flint-code text-[var(--color-text-default)] underline-offset-4 hover:underline"
                           >
                             → {edge.target}
                           </button>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-amber-300">{edge.weight}×</span>
-                          <span className="text-[10px] text-slate-400">
+                        <div className="flint-code flex items-center gap-[var(--space-2)]">
+                          <span className="text-[var(--color-status-warning)]">{edge.weight}×</span>
+                          <span className="text-[var(--color-text-subtle)]">
                             {edge.scope ?? "any"}
                           </span>
                         </div>
@@ -407,23 +366,21 @@ export function AgentInspectorDrawer({
                     {detail.inherited_authority_edges.map((edge, idx) => (
                       <div
                         key={`inh-auth-${edge.source.id}-${edge.target}-${edge.scope ?? "any"}-${idx}`}
-                        className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5 font-mono text-[11px]"
+                        className="flint-sunken flex items-center justify-between gap-[var(--space-3)] px-[var(--space-3)] py-[var(--space-2)]"
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] uppercase text-slate-400">
-                            via {edge.source.id}
-                          </span>
+                        <div className="flex min-w-0 items-center gap-[var(--space-2)]">
+                          <span className="flint-badge">via {edge.source.id}</span>
                           <button
                             type="button"
                             onClick={() => handleGroupClick(edge.target)}
-                            className="truncate text-slate-200 hover:text-sky-300"
+                            className="flint-code truncate text-[var(--color-text-default)] underline-offset-4 hover:underline"
                           >
                             → {edge.target}
                           </button>
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <span className="font-semibold text-amber-300">{edge.weight}×</span>
-                          <span className="text-[10px] text-slate-400">
+                        <div className="flint-code flex shrink-0 items-center gap-[var(--space-2)]">
+                          <span className="text-[var(--color-status-warning)]">{edge.weight}×</span>
+                          <span className="text-[var(--color-text-subtle)]">
                             {edge.scope ?? "any"}
                           </span>
                         </div>
@@ -434,37 +391,38 @@ export function AgentInspectorDrawer({
               )}
 
               {/* Escalation Rate-Limit History */}
-              <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-                <div className="mb-2 flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 font-semibold text-slate-200">
-                    <BellRing className="h-3.5 w-3.5 text-rose-400" />
-                    Escalation Rate-Limit History
-                  </div>
-                  <span className="font-mono text-[11px] tabular-nums text-slate-300">
-                    {detail.escalation.count_in_window} / {detail.escalation.max_count} in{" "}
-                    {detail.escalation.window_secs}s window
+              <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+                <div className="flex items-center justify-between">
+                  <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
+                    Escalation history
+                  </h3>
+                  <span className="flint-code text-[var(--color-text-muted)]">
+                    {detail.escalation.count_in_window}/{detail.escalation.max_count} ·{" "}
+                    {detail.escalation.window_secs}s
                   </span>
                 </div>
 
-                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div className="h-2 w-full bg-[var(--color-bg-sunken)]">
                   <div
-                    className={`h-full transition-all ${
-                      escPct >= 100
-                        ? "bg-rose-500"
-                        : escPct >= 66
-                          ? "bg-amber-400"
-                          : "bg-sky-400"
-                    }`}
-                    style={{ width: `${escPct}%` }}
+                    className="flint-progress-fill h-full"
+                    style={{
+                      width: `${escPct}%`,
+                      backgroundColor:
+                        escPct >= 100
+                          ? "var(--color-status-danger)"
+                          : escPct >= 66
+                            ? "var(--color-status-warning)"
+                            : "var(--color-accent-default)",
+                    }}
                   />
                 </div>
 
                 {detail.escalation.all_timestamps.length === 0 ? (
-                  <div className="mt-2.5 text-slate-500">
-                    No escalations recorded for this agent.
+                  <div className="flint-small text-[var(--color-text-subtle)]">
+                    No escalations recorded.
                   </div>
                 ) : (
-                  <div className="mt-2.5 space-y-1">
+                  <div className="flex flex-col gap-[var(--space-1)]">
                     {[...detail.escalation.all_timestamps]
                       .reverse()
                       .slice(0, 10)
@@ -473,17 +431,17 @@ export function AgentInspectorDrawer({
                         return (
                           <div
                             key={`${ts}-${idx}`}
-                            className="flex items-center justify-between rounded bg-slate-950/70 px-2.5 py-1 font-mono text-[11px]"
+                            className="flint-sunken flex items-center justify-between px-[var(--space-3)] py-[var(--space-2)]"
                           >
-                            <span className="text-slate-300">{formatUnixDateTime(ts)}</span>
+                            <span className="flint-code text-[var(--color-text-default)]">
+                              {formatUnixDateTime(ts)}
+                            </span>
                             <span
-                              className={`rounded px-1.5 py-0.5 text-[9px] uppercase ${
-                                inWindow
-                                  ? "bg-rose-500/20 text-rose-200"
-                                  : "bg-slate-800 text-slate-500"
-                              }`}
+                              className={
+                                inWindow ? "flint-badge flint-badge-danger" : "flint-badge"
+                              }
                             >
-                              {inWindow ? "active window" : "expired"}
+                              {inWindow ? "Active window" : "Expired"}
                             </span>
                           </div>
                         );
@@ -493,155 +451,158 @@ export function AgentInspectorDrawer({
               </section>
 
               {/* Metadata KV */}
-              <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-                <div className="mb-2 font-semibold text-slate-200">
-                  Metadata ({metadataEntries.length})
+              <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
+                <div className="flex items-center justify-between">
+                  <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">Metadata</h3>
+                  <span className="flint-code text-[var(--color-text-subtle)]">
+                    {metadataEntries.length}
+                  </span>
                 </div>
                 {metadataEntries.length === 0 ? (
-                  <div className="text-slate-500">No metadata key-value pairs.</div>
+                  <div className="flint-small text-[var(--color-text-subtle)]">No metadata.</div>
                 ) : (
-                  <div className="overflow-hidden rounded-lg border border-slate-800">
-                    <table className="w-full text-left font-mono text-[11px]">
-                      <tbody className="divide-y divide-slate-800/80">
-                        {metadataEntries.map(([k, v]) => (
-                          <tr key={k} className="bg-slate-950/60">
-                            <td className="w-1/3 px-3 py-1.5 text-slate-400">{k}</td>
-                            <td className="px-3 py-1.5 text-slate-200 break-all">{v}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <table className="flint-sunken w-full text-left">
+                    <tbody className="divide-y-2 divide-[var(--color-border-subtle)]">
+                      {metadataEntries.map(([k, v]) => (
+                        <tr key={k}>
+                          <td className="flint-code w-1/3 px-[var(--space-3)] py-[var(--space-2)] text-[var(--color-text-subtle)]">
+                            {k}
+                          </td>
+                          <td className="flint-code break-all px-[var(--space-3)] py-[var(--space-2)] text-[var(--color-text-default)]">
+                            {v}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 )}
               </section>
 
               {/* Recent Proposals & Ballots */}
-              <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-                <div className="mb-3 flex items-center gap-1.5 border-b border-slate-800 pb-2">
+              <section className="flex flex-col gap-[var(--space-4)] p-[var(--component-card-padding)]">
+                <div className="flex items-center gap-[var(--space-1)] border-b-2 border-[var(--color-border-default)]">
                   <button
                     type="button"
+                    data-active={activityTab === "proposals"}
                     onClick={() => setActivityTab("proposals")}
-                    className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium ${
-                      activityTab === "proposals"
-                        ? "bg-slate-800 text-slate-100"
-                        : "text-slate-400 hover:text-slate-200"
-                    }`}
+                    className="flint-tab"
                   >
-                    <FileText className="h-3.5 w-3.5" />
-                    Authored Proposals ({detail.recent_proposals.length})
+                    <span>Proposals</span>
+                    <span className="flint-code text-[var(--color-text-subtle)]">
+                      {detail.recent_proposals.length}
+                    </span>
                   </button>
                   <button
                     type="button"
+                    data-active={activityTab === "ballots"}
                     onClick={() => setActivityTab("ballots")}
-                    className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium ${
-                      activityTab === "ballots"
-                        ? "bg-slate-800 text-slate-100"
-                        : "text-slate-400 hover:text-slate-200"
-                    }`}
+                    className="flint-tab"
                   >
-                    <Vote className="h-3.5 w-3.5" />
-                    Recent Ballots ({detail.recent_ballots.length})
+                    <span>Ballots</span>
+                    <span className="flint-code text-[var(--color-text-subtle)]">
+                      {detail.recent_ballots.length}
+                    </span>
                   </button>
                 </div>
 
-                {activityTab === "proposals" ? (
-                  detail.recent_proposals.length === 0 ? (
-                    <div className="py-4 text-center text-slate-500">
-                      No proposals authored by this agent.
+                <div key={activityTab} className="flint-view-enter">
+                  {activityTab === "proposals" ? (
+                    detail.recent_proposals.length === 0 ? (
+                      <div className="flint-small py-[var(--space-4)] text-[var(--color-text-subtle)]">
+                        No proposals authored.
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-[var(--space-2)]">
+                        {detail.recent_proposals.map((prop) => {
+                          const out = formatProposalOutcome(prop.outcome);
+                          return (
+                            <div
+                              key={prop.id}
+                              className="flint-sunken flex items-center justify-between gap-[var(--space-3)] px-[var(--space-3)] py-[var(--space-3)]"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-[var(--space-2)]">
+                                  <span className="flint-code text-[var(--color-text-default)]">
+                                    {prop.id}
+                                  </span>
+                                  <span className="flint-code text-[var(--color-text-muted)]">
+                                    {prop.action_type}
+                                  </span>
+                                </div>
+                                <div className="flint-code mt-0.5 text-[var(--color-text-subtle)]">
+                                  seq #{prop.created_seq} · {formatUnixDateTime(prop.created_at)}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-[var(--space-2)]">
+                                <span
+                                  className={
+                                    prop.status === "pending"
+                                      ? "flint-badge flint-badge-bright"
+                                      : out.isPassed
+                                        ? "flint-badge flint-badge-success"
+                                        : "flint-badge flint-badge-danger"
+                                  }
+                                >
+                                  {prop.status === "pending" ? "Pending" : out.label}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => jumpToProposalLedger(prop.id)}
+                                  className="flint-icon-btn"
+                                  aria-label={`Inspect ${prop.id}`}
+                                >
+                                  <FlintIcon role="right" size={16} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  ) : detail.recent_ballots.length === 0 ? (
+                    <div className="flint-small py-[var(--space-4)] text-[var(--color-text-subtle)]">
+                      No ballots cast.
                     </div>
                   ) : (
-                    <div className="space-y-2">
-                      {detail.recent_proposals.map((prop) => {
-                        const out = formatProposalOutcome(prop.outcome);
+                    <div className="flex flex-col gap-[var(--space-2)]">
+                      {detail.recent_ballots.map((b) => {
+                        const val = b.payload.value as Record<string, unknown> | undefined;
+                        const choice =
+                          val && "choice" in val
+                            ? String(val.choice)
+                            : JSON.stringify(val ?? "—");
+                        const reason =
+                          typeof b.payload.reason === "string" ? b.payload.reason : null;
                         return (
-                          <div
-                            key={prop.id}
-                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2"
+                          <button
+                            key={b.seq}
+                            type="button"
+                            onClick={() => jumpToSeqInspector(b.seq)}
+                            className="flint-sunken flint-row-interactive flex w-full items-center justify-between gap-[var(--space-3)] px-[var(--space-3)] py-[var(--space-3)] text-left"
                           >
                             <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="font-mono font-semibold text-sky-300">
-                                  {prop.id}
+                              <div className="flex items-center gap-[var(--space-2)]">
+                                <span className="flint-code text-[var(--color-text-default)]">
+                                  {b.proposal_id ?? `seq #${b.seq}`}
                                 </span>
-                                <span className="font-mono text-slate-200">
-                                  {prop.action_type}
-                                </span>
+                                <span className="flint-badge flint-badge-bright">{choice}</span>
                               </div>
-                              <div className="mt-0.5 font-mono text-[10px] text-slate-500">
-                                seq #{prop.created_seq} · {formatUnixDateTime(prop.created_at)}
-                              </div>
+                              {reason && (
+                                <div className="flint-small mt-1 truncate text-[var(--color-text-muted)]">
+                                  {reason}
+                                </div>
+                              )}
                             </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              <span
-                                className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ${
-                                  prop.status === "pending"
-                                    ? "bg-sky-500/15 text-sky-300"
-                                    : out.isPassed
-                                      ? "bg-emerald-500/15 text-emerald-300"
-                                      : "bg-rose-500/15 text-rose-300"
-                                }`}
-                              >
-                                {prop.status === "pending" ? "Pending" : out.label}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => jumpToProposalLedger(prop.id)}
-                                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
-                                title="Inspect proposal in Audit Ledger"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" />
-                              </button>
+                            <div className="flint-code shrink-0 text-right text-[var(--color-text-subtle)]">
+                              <div>#{b.seq}</div>
+                              <div>{formatUnixDateTime(b.timestamp)}</div>
                             </div>
-                          </div>
+                          </button>
                         );
                       })}
                     </div>
-                  )
-                ) : detail.recent_ballots.length === 0 ? (
-                  <div className="py-4 text-center text-slate-500">
-                    No ballots cast by this agent.
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {detail.recent_ballots.map((b) => {
-                      const val = b.payload.value as Record<string, unknown> | undefined;
-                      const choice =
-                        val && "choice" in val
-                          ? String(val.choice)
-                          : JSON.stringify(val ?? "—");
-                      const reason =
-                        typeof b.payload.reason === "string" ? b.payload.reason : null;
-                      return (
-                        <button
-                          key={b.seq}
-                          type="button"
-                          onClick={() => jumpToSeqInspector(b.seq)}
-                          className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-left hover:border-sky-500/40 hover:bg-slate-900"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 font-mono">
-                              <span className="text-sky-300">
-                                {b.proposal_id ?? `seq #${b.seq}`}
-                              </span>
-                              <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200">
-                                {choice}
-                              </span>
-                            </div>
-                            {reason && (
-                              <div className="mt-0.5 truncate text-[11px] text-slate-400">
-                                "{reason}"
-                              </div>
-                            )}
-                          </div>
-                          <div className="shrink-0 text-right font-mono text-[10px] text-slate-500">
-                            <div>seq #{b.seq}</div>
-                            <div>{formatUnixDateTime(b.timestamp)}</div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                  )}
+                </div>
               </section>
             </div>
           )}

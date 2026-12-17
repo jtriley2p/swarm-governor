@@ -185,6 +185,55 @@ describe("orgTopology graph semantics", () => {
     expect(lr.get("ops_division")!.x).toBeLessThan(lr.get("alpha_pod")!.x);
   });
 
+  it("supports edge-focused TB/LR layouts for authority and isolation", async () => {
+    const groups: GroupSummary[] = ALL_GROUPS.map((id) => ({
+      id,
+      kind: id.includes("jury")
+        ? "jury_pool"
+        : id.includes("council")
+          ? "council"
+          : id.includes("leads")
+            ? "role"
+            : "pod",
+      metadata: {},
+      direct_member_count: 2,
+      active_proposal_count: 0,
+      counts: { active: 2, suspended: 0, expelled: 0, total_strikes: 0 },
+    }));
+
+    const authority: AuthorityEdgeSummary[] = [
+      {
+        source: { kind: "group", id: "security_leads" },
+        target: "alpha_pod",
+        weight: "3.0",
+        weight_raw: 30_000,
+        scope: "security",
+      },
+      {
+        source: { kind: "group", id: "executive_council" },
+        target: "security_leads",
+        weight: "2.0",
+        weight_raw: 20_000,
+        scope: "ops",
+      },
+    ];
+
+    const authTb = await computeOrgDagLayout(groups, SUB_GROUP_OF, "TB", false, {
+      focusEdge: "authority",
+      authorityOver: authority,
+    });
+    expect(authTb.get("executive_council")!.y).toBeLessThan(authTb.get("security_leads")!.y);
+    expect(authTb.get("security_leads")!.y).toBeLessThan(authTb.get("alpha_pod")!.y);
+
+    const isoLr = await computeOrgDagLayout(groups, SUB_GROUP_OF, "LR", false, {
+      focusEdge: "isolation",
+      isolatedFrom: ISOLATED_FROM,
+    });
+    // Isolated clusters (`ops_division` + `alpha_pod` vs `independent_jury` + `sub_jury`) sit in separate columns.
+    expect(isoLr.get("ops_division")!.x).not.toBe(isoLr.get("independent_jury")!.x);
+    expect(isoLr.get("alpha_pod")!.x).not.toBe(isoLr.get("sub_jury")!.x);
+  });
+
   it("computes deterministic, non-overlapping semantic force layout with isolation separation", () => {
     const groups: GroupSummary[] = ALL_GROUPS.map((id) => ({
       id,
