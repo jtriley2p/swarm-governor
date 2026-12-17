@@ -1,6 +1,7 @@
 //! `governor-mcp` — Registry-driven MCP server, unified local PQC signer, persistent WAL ledger,
 //! YAML v2 constitution compiler, background scheduler, and action effect runtime for Swarm Governor.
 
+pub mod admin;
 pub mod client;
 pub mod config;
 pub mod dispatcher;
@@ -44,8 +45,9 @@ pub use keys::{
     session_auth_signing_bytes, verify_session_auth, verify_session_auth_with_engine,
 };
 pub use mcp::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, build_admin_router, build_agent_router,
-    handle_mcp_request, json_to_canonical_value,
+    AdminRouterConfig, JsonRpcError, JsonRpcRequest, JsonRpcResponse, build_admin_router,
+    build_admin_router_with_config, build_agent_router, handle_mcp_request,
+    json_to_canonical_value,
 };
 pub use projection::{
     AgentStatusProjection, AttributedBlockingReason, BlockingReasonsView, CompletedVoteReceipt,
@@ -55,11 +57,15 @@ pub use projection::{
 };
 pub use proxy::{run_stdio_bridge, run_stdio_proxy};
 pub use runtime::{
-    AdminCheckpointRecord, AgentLifecycleNotice, CommitResult, GovernorRuntime, SchedulerConfig,
-    SchedulerTickSummary, extract_raw_checkpoints, sortition_leaf_can_still_pass, unix_now_secs,
+    AdminCheckpointRecord, AdminStreamEvent, AgentLifecycleNotice, CommitResult, GovernorRuntime,
+    SchedulerConfig, SchedulerTickSummary, extract_raw_checkpoints, sortition_leaf_can_still_pass,
+    unix_now_secs,
 };
 pub use signer::MultiplexedSigner;
-pub use store::{EventStore, StoredHumanAlert, VerificationReport};
+pub use store::{
+    EventQuery, EventQueryResult, EventStore, StoredHumanAlert, VerificationReport,
+    extract_event_proposal_id,
+};
 
 /// Construct the stock [`GovernorEngine`] wired with all `governor-std` plugins and signature schemes.
 ///

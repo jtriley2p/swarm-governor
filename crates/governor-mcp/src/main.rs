@@ -11,10 +11,10 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use governor_core::{AgentId, KeyId};
 use governor_mcp::{
-    DispatcherConfig, EcdsaP384Seed, EventStore, EvidenceSource, FileKeyBackend, GovernorEngine,
-    GovernorRuntime, HandlerRegistry, HttpWebhookHandler, KeyBackend, McpError, McpResult,
-    MlDsa65Seed, MultiplexedSigner, ResearchManifest, SchedulerConfig, SigningClient,
-    SigningKeySeed, SlhDsaSeed, build_admin_router, build_agent_router,
+    AdminRouterConfig, DispatcherConfig, EcdsaP384Seed, EventStore, EvidenceSource, FileKeyBackend,
+    GovernorEngine, GovernorRuntime, HandlerRegistry, HttpWebhookHandler, KeyBackend, McpError,
+    McpResult, MlDsa65Seed, MultiplexedSigner, ResearchManifest, SchedulerConfig, SigningClient,
+    SigningKeySeed, SlhDsaSeed, build_admin_router_with_config, build_agent_router,
     default_constitution_template, default_engine, init_workspace, parse_server_pubkey,
     public_key_from_alg_and_bytes, run_stdio_proxy, unix_now_secs,
 };
@@ -59,6 +59,12 @@ struct ServeArgs {
     admin_bind: SocketAddr,
     #[arg(long, env = "GOVERNOR_ADMIN_TOKEN")]
     admin_token: Option<String>,
+    /// Allowed CORS origin(s) for admin API (repeatable or comma-separated, e.g. `http://localhost:5173`).
+    #[arg(long = "admin-cors-origin")]
+    admin_cors_origins: Vec<String>,
+    /// Optional path to built web UI directory (`web/dist`) served directly from the admin server.
+    #[arg(long)]
+    ui_dir: Option<PathBuf>,
     #[arg(long)]
     evidence_dir: Option<PathBuf>,
     #[arg(long)]
@@ -310,7 +316,12 @@ async fn run() -> McpResult<()> {
                 });
             }
 
-            run_server(runtime, serve.bind, serve.admin_bind, serve.admin_token).await
+            let admin_cfg = AdminRouterConfig {
+                admin_token: serve.admin_token,
+                cors_origins: serve.admin_cors_origins,
+                ui_dir: serve.ui_dir,
+            };
+            run_server(runtime, serve.bind, serve.admin_bind, admin_cfg).await
         }
         Commands::Serve {
             serve,
@@ -324,7 +335,12 @@ async fn run() -> McpResult<()> {
                 tick_interval: Duration::from_secs(1),
             };
             let runtime = build_runtime(default_engine(), &serve, scheduler_cfg)?;
-            run_server(runtime, serve.bind, serve.admin_bind, serve.admin_token).await
+            let admin_cfg = AdminRouterConfig {
+                admin_token: serve.admin_token,
+                cors_origins: serve.admin_cors_origins,
+                ui_dir: serve.ui_dir,
+            };
+            run_server(runtime, serve.bind, serve.admin_bind, admin_cfg).await
         }
         Commands::Proxy {
             agent,
@@ -503,9 +519,9 @@ async fn run_server(
     runtime: Arc<GovernorRuntime>,
     bind: SocketAddr,
     admin_bind: SocketAddr,
-    admin_token: Option<String>,
+    admin_cfg: AdminRouterConfig,
 ) -> McpResult<()> {
-    validate_admin_bind(admin_bind, admin_token.as_deref())?;
+    validate_admin_bind(admin_bind, admin_cfg.admin_token.as_deref())?;
 
     // Crash recovery: re-dispatch all remaining pending effects from replayed ledger.
     let recovered = runtime.spawn_pending_effect_recovery();
@@ -515,12 +531,18 @@ async fn run_server(
 
     let _scheduler = runtime.spawn_scheduler();
 
+    let ui_dir_log = admin_cfg.ui_dir.as_ref().map(|p| p.display().to_string());
     let agent_router = build_agent_router(Arc::clone(&runtime));
-    let admin_router = build_admin_router(Arc::clone(&runtime), admin_token);
+    let admin_router = build_admin_router_with_config(Arc::clone(&runtime), admin_cfg);
 
     let agent_listener = tokio::net::TcpListener::bind(bind).await?;
     let admin_listener = tokio::net::TcpListener::bind(admin_bind).await?;
-    info!(agent_bind = %bind, admin_bind = %admin_bind, "governor serve started");
+    info!(
+        agent_bind = %bind,
+        admin_bind = %admin_bind,
+        ui_dir = ?ui_dir_log,
+        "governor serve started"
+    );
 
     tokio::try_join!(
         async { axum::serve(agent_listener, agent_router).await.map_err(McpError::Io) },

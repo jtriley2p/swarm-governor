@@ -756,6 +756,7 @@ dependencies = [
  "blake3",
  "clap",
  "criterion",
+ "futures-core",
  "getrandom 0.4.4",
  "governor-core",
  "governor-std",

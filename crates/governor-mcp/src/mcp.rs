@@ -4,11 +4,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::extract::{FromRequestParts, Request, State as AxumState};
+use axum::extract::{FromRequestParts, State as AxumState};
 use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -16,7 +15,7 @@ use governor_core::payloads::{EscalatePayload, ProposalPayload, VotePayload};
 use governor_core::{
     ActionType, AgentId, BallotValue, CanonicalValue, DigestAlg, EventAuthor, EventKind,
     EvidenceRef, ParamType, ParamsSchema, ProposalId, SignedCommand, SubPolicyId, TypedParams,
-    TypedValue, from_cbor, to_canonical_cbor,
+    TypedValue, from_cbor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -24,7 +23,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::error::{McpError, McpResult};
 use crate::keys::{AgentCheckpointHeader, decode_hash32};
 use crate::projection::{build_agent_status_projection, visible_tools_for_agent};
-use crate::runtime::{GovernorRuntime, extract_raw_checkpoints, unix_now_secs};
+use crate::runtime::{GovernorRuntime, unix_now_secs};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const ERR_REHANDSHAKE_REQUIRED: i64 = -32001;
@@ -690,7 +689,7 @@ pub(crate) fn extract_bearer_header(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-fn extract_session_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_session_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("x-governor-session")
         .and_then(|h| h.to_str().ok())
@@ -698,7 +697,7 @@ fn extract_session_token(headers: &HeaderMap) -> Option<&str> {
         .or_else(|| extract_bearer_header(headers))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -875,184 +874,7 @@ async fn agent_mcp_endpoint(
 }
 
 // ---------------------------------------------------------------------------
-// Separate Human Operator / Auditor Admin Router (§6.2, §8)
+// Separate Human Operator / Auditor Admin Router (re-exported from `crate::admin`)
 // ---------------------------------------------------------------------------
 
-async fn admin_auth_middleware(
-    AxumState(expected_token): AxumState<Option<String>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if let Some(ref expected) = expected_token {
-        let authorized = extract_session_token(req.headers())
-            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
-        if !authorized {
-            return McpError::Auth("invalid or missing admin bearer token".into()).into_response();
-        }
-    }
-    next.run(req).await
-}
-
-/// Build the separate human operator / auditor HTTP router (`governor serve --admin-bind ...`).
-pub fn build_admin_router(runtime: Arc<GovernorRuntime>, admin_token: Option<String>) -> Router {
-    let normalized_token = admin_token.and_then(|t| {
-        let trimmed = t.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    });
-    Router::new()
-        .route("/admin/health", get(admin_health))
-        .route("/admin/events", get(admin_events))
-        .route("/admin/state", get(admin_state))
-        .route("/admin/checkpoints", get(admin_checkpoints))
-        .route("/admin/verify", get(admin_verify))
-        .route("/admin/alerts", get(admin_alerts))
-        .route("/admin/revocations", get(admin_revocations))
-        .route("/admin/command", post(admin_submit_command))
-        .layer(middleware::from_fn_with_state(
-            normalized_token,
-            admin_auth_middleware,
-        ))
-        .with_state(runtime)
-}
-
-async fn admin_health(AxumState(runtime): AxumState<Arc<GovernorRuntime>>) -> Json<JsonValue> {
-    let snap = runtime.state_snapshot();
-    let root = snap.state_root_hash().map(hex::encode).unwrap_or_default();
-    Json(json!({
-        "mode": snap.mode,
-        "last_seq": snap.last_seq,
-        "head_hash_hex": hex::encode(snap.head_hash.0),
-        "state_root_hash_hex": root,
-        "last_checkpoint_id": snap.last_checkpoint_id,
-        "agent_count": snap.org_graph.agents.len(),
-        "proposal_count": snap.proposal_count(),
-        "pending_effects_count": snap.pending_effects.len(),
-    }))
-}
-
-async fn admin_events(
-    AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-) -> McpResult<Json<JsonValue>> {
-    let events = runtime.store().load_all_events()?;
-    let items: Vec<JsonValue> = events
-        .iter()
-        .map(|ev| {
-            let cbor_hex = to_canonical_cbor(ev).map(hex::encode).unwrap_or_default();
-            json!({
-                "seq": ev.seq,
-                "prev_hash_hex": hex::encode(ev.prev_hash),
-                "timestamp": ev.timestamp,
-                "author": ev.command.author.to_string(),
-                "author_nonce": ev.command.author_nonce,
-                "kind": ev.command.kind,
-                "cbor_hex": cbor_hex,
-            })
-        })
-        .collect();
-    Ok(Json(json!({ "events": items })))
-}
-
-async fn admin_state(
-    AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-) -> McpResult<Json<JsonValue>> {
-    let snap = runtime.state_snapshot();
-    // Project `State` into JSON-safe maps (converting non-string map keys `EventAuthor` and
-    // `CommandId` into canonical string keys so `serde_json` succeeds on every initialized state).
-    let author_nonces: BTreeMap<String, u64> = snap
-        .author_nonces
-        .iter()
-        .map(|(author, &nonce)| (author.to_string(), nonce))
-        .collect();
-    let pending_effects: BTreeMap<String, &governor_core::PendingEffect> = snap
-        .pending_effects
-        .iter()
-        .map(|(cmd_id, eff)| (cmd_id.to_string(), eff))
-        .collect();
-    let resolved_proposals: BTreeMap<String, &governor_core::ProposalState> = snap
-        .resolved_proposals()
-        .map(|(pid, prop)| (pid.as_str().to_owned(), prop))
-        .collect();
-    let recent_checkpoints: Vec<String> = snap
-        .recent_checkpoints
-        .iter()
-        .map(|h| hex::encode(h.0))
-        .collect();
-    let module_state: BTreeMap<String, String> = snap
-        .module_state
-        .iter()
-        .map(|(k, v)| (k.clone(), hex::encode(v.as_slice())))
-        .collect();
-    let state_root_hash_hex = snap.state_root_hash().map(hex::encode).unwrap_or_default();
-
-    Ok(Json(json!({
-        "last_seq": snap.last_seq,
-        "head_hash_hex": hex::encode(snap.head_hash.0),
-        "state_root_hash_hex": state_root_hash_hex,
-        "last_timestamp": snap.last_timestamp,
-        "mode": snap.mode,
-        "paused_at": snap.paused_at,
-        "constitution": snap.constitution().ok(),
-        "constitution_hash_hex": snap.constitution_hash().map(hex::encode),
-        "org_graph": snap.org_graph,
-        "revoked_pubkeys": snap.revoked_pubkeys,
-        "author_nonces": author_nonces,
-        "recent_checkpoints": recent_checkpoints,
-        "last_checkpoint_id": snap.last_checkpoint_id,
-        "pending_proposals": snap.pending_proposals,
-        "resolved_proposals": resolved_proposals,
-        "resolved_proposals_digest_hex": hex::encode(snap.resolved_proposals_digest()),
-        "escalation_history": snap.escalation_history,
-        "pending_effects": pending_effects,
-        "module_state_cbor_hex": module_state,
-    })))
-}
-
-async fn admin_checkpoints(
-    AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-) -> McpResult<Json<JsonValue>> {
-    let events = runtime.store().load_all_events()?;
-    let cps = extract_raw_checkpoints(&events)?;
-    Ok(Json(json!({ "checkpoints": cps })))
-}
-
-async fn admin_verify(
-    AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-) -> McpResult<Json<crate::store::VerificationReport>> {
-    Ok(Json(runtime.store().verify_ledger(runtime.engine())?))
-}
-
-async fn admin_alerts(
-    AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-) -> McpResult<Json<JsonValue>> {
-    let alerts = runtime.store().list_alerts(100)?;
-    Ok(Json(json!({ "alerts": alerts })))
-}
-
-async fn admin_revocations(
-    AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-) -> McpResult<Json<JsonValue>> {
-    let receipts = runtime.store().list_revocation_receipts()?;
-    Ok(Json(json!({ "revocations": receipts })))
-}
-
-async fn admin_submit_command(
-    AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-    Json(req): Json<AdminCommandRequest>,
-) -> McpResult<Json<JsonValue>> {
-    let raw = hex::decode(&req.signed_command_cbor_hex)
-        .map_err(|e| McpError::Protocol(format!("invalid CBOR hex: {e}")))?;
-    let cmd: SignedCommand = from_cbor(&raw)
-        .map_err(|e| McpError::Protocol(format!("invalid SignedCommand: {e}")))?;
-    if !matches!(cmd.author, EventAuthor::HumanRoot(_)) {
-        return Err(McpError::Forbidden(
-            "admin/command endpoint only accepts HumanRoot-signed commands".into(),
-        ));
-    }
-    let commit = runtime.submit_signed_command(cmd, unix_now_secs()).await?;
-    Ok(Json(json!({
-        "accepted": true,
-        "seq": commit.event.seq,
-        "event_hash_hex": hex::encode(commit.event_hash),
-        "timestamp": commit.event.timestamp,
-    })))
-}
+pub use crate::admin::{AdminRouterConfig, build_admin_router, build_admin_router_with_config};

@@ -19,6 +19,7 @@ blake3 = "1.8"
 ciborium = "0.2"
 clap = { version = "4.5", features = ["derive", "env"] }
 criterion = { version = "0.8", features = ["html_reports"] }
+futures-core = "0.3"
 getrandom = "0.4"
 hex = "0.4"
 ml-dsa = "0.1"

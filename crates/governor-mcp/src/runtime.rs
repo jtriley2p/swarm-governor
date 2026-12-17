@@ -16,14 +16,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor_core::payloads::{
-    ActionOutcomePayload, JurorReplacedPayload, ProposalExpiredPayload, SuspensionLiftedPayload,
+    ActionOutcomePayload, EscalatePayload, JurorReplacedPayload, ProposalExpiredPayload,
+    SuspensionLiftedPayload,
 };
 use governor_core::{
-    ActionCommand, ActionSpec, AgentId, AgentStatus, CanonicalBytes, CheckpointBody, CommandId,
-    Effect, EvalContext, Event, EventAuthor, EventKind, GovernanceMode, GovernorEngine, Hash,
-    JurorReplacementReason, LeafState, PolicyOutcome, ProposalId, PublicKey, SignedCommand, State,
-    SubPolicyId, canonical_hash, event_hash, from_cbor, rank_sortition_candidates,
-    to_canonical_cbor,
+    ActionCommand, ActionOutcomeStatus, ActionSpec, ActionType, AgentId, AgentStatus,
+    CanonicalBytes, CheckpointBody, CommandId, Effect, EvalContext, Event, EventAuthor, EventKind,
+    GovernanceMode, GovernorEngine, Hash, JurorReplacementReason, LeafState, PolicyOutcome,
+    ProposalId, PublicKey, SignedCommand, State, SubPolicyId, canonical_hash, event_hash,
+    from_cbor, rank_sortition_candidates, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -38,7 +39,7 @@ use crate::keys::{
     AgentCheckpointHeader, DispatchProof, RevocationReceipt, SigningKeySeed, random_bytes,
     verify_session_auth_with_engine,
 };
-use crate::store::EventStore;
+use crate::store::{EventStore, StoredHumanAlert, extract_event_proposal_id};
 
 /// Current Unix epoch seconds.
 pub fn unix_now_secs() -> i64 {
@@ -54,6 +55,70 @@ pub fn unix_now_secs() -> i64 {
 pub enum AgentLifecycleNotice {
     Expelled { agent_id: AgentId, seq: u64 },
     KeyRotated { agent_id: AgentId, seq: u64 },
+}
+
+/// Lightweight real-time operational event broadcast over `GET /admin/stream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AdminStreamEvent {
+    EventCommitted {
+        seq: u64,
+        event_hash_hex: String,
+        timestamp: i64,
+        kind: EventKind,
+        author: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proposal_id: Option<ProposalId>,
+        mode: GovernanceMode,
+    },
+    Checkpoint {
+        seq: u64,
+        checkpoint_id: u64,
+        covers_seq: u64,
+        state_root_hash_hex: String,
+        timestamp: i64,
+    },
+    HumanAlert {
+        alert: StoredHumanAlert,
+    },
+    Revocation {
+        receipt: RevocationReceipt,
+    },
+    EffectStatus {
+        command_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proposal_id: Option<ProposalId>,
+        action_type: ActionType,
+        handler_id: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        resolving_seq: u64,
+        timestamp: i64,
+    },
+}
+
+impl AdminStreamEvent {
+    /// SSE `event:` type name for this admin notice.
+    pub const fn sse_event_name(&self) -> &'static str {
+        match self {
+            Self::EventCommitted { .. } => "event_committed",
+            Self::Checkpoint { .. } => "checkpoint",
+            Self::HumanAlert { .. } => "human_alert",
+            Self::Revocation { .. } => "revocation",
+            Self::EffectStatus { .. } => "effect_status",
+        }
+    }
+
+    /// Canonical ledger sequence number associated with durable events (used for SSE `id:` / `Last-Event-ID`).
+    pub const fn ledger_seq(&self) -> Option<u64> {
+        match self {
+            Self::EventCommitted { seq, .. } | Self::Checkpoint { seq, .. } => Some(*seq),
+            Self::HumanAlert { alert } => Some(alert.seq),
+            Self::Revocation { receipt } => Some(receipt.revoked_seq),
+            Self::EffectStatus { .. } => None,
+        }
+    }
 }
 
 /// Background scheduler configuration (§6.2, §9 #4).
@@ -316,6 +381,7 @@ pub struct GovernorRuntime {
     in_flight_dispatches: Mutex<BTreeSet<CommandId>>,
     pending_effect_state_roots: Mutex<BTreeMap<CommandId, Hash>>,
     lifecycle_tx: broadcast::Sender<AgentLifecycleNotice>,
+    admin_tx: broadcast::Sender<AdminStreamEvent>,
 }
 
 impl GovernorRuntime {
@@ -406,6 +472,7 @@ impl GovernorRuntime {
 
         let header = AgentCheckpointHeader::sign(last_cp_id, last_cp_hash, last_cp_ts, &server_op_key)?;
         let (lifecycle_tx, _) = broadcast::channel(256);
+        let (admin_tx, _) = broadcast::channel(4096);
 
         Ok(Arc::new(Self {
             engine,
@@ -428,6 +495,7 @@ impl GovernorRuntime {
             in_flight_dispatches: Mutex::new(BTreeSet::new()),
             pending_effect_state_roots: Mutex::new(recovered_roots),
             lifecycle_tx,
+            admin_tx,
         }))
     }
 
@@ -453,6 +521,17 @@ impl GovernorRuntime {
 
     pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<AgentLifecycleNotice> {
         self.lifecycle_tx.subscribe()
+    }
+
+    /// Subscribe to real-time admin operational notices (`EventCommitted`, `Checkpoint`,
+    /// `HumanAlert`, `Revocation`, `EffectStatus`).
+    pub fn subscribe_admin_events(&self) -> broadcast::Receiver<AdminStreamEvent> {
+        self.admin_tx.subscribe()
+    }
+
+    /// Snapshot of action `CommandId`s currently executing in the async effect dispatcher.
+    pub fn in_flight_command_ids(&self) -> BTreeSet<CommandId> {
+        self.in_flight_dispatches.lock().unwrap().clone()
     }
 
     pub fn active_session_count(&self, agent_id: &AgentId) -> usize {
@@ -578,10 +657,34 @@ impl GovernorRuntime {
             command: cmd,
             dispatch_proof: proof,
         };
+        let _ = self.admin_tx.send(AdminStreamEvent::EffectStatus {
+            command_id: cmd_id.to_string(),
+            proposal_id: dispatch.command.proposal_id.clone(),
+            action_type: dispatch.command.action_type.clone(),
+            handler_id: dispatch.command.handler_id.clone(),
+            status: "dispatching".into(),
+            detail: None,
+            resolving_seq: dispatch.command.resolving_seq,
+            timestamp: unix_now_secs(),
+        });
         let (status, detail) =
             dispatch_with_retry(&self.registry, &dispatch, self.dispatcher_cfg).await;
 
         let now = unix_now_secs();
+        let status_label = match status {
+            ActionOutcomeStatus::Succeeded => "succeeded",
+            ActionOutcomeStatus::PermanentFailure => "permanent_failure",
+        };
+        let _ = self.admin_tx.send(AdminStreamEvent::EffectStatus {
+            command_id: cmd_id.to_string(),
+            proposal_id: dispatch.command.proposal_id.clone(),
+            action_type: dispatch.command.action_type.clone(),
+            handler_id: dispatch.command.handler_id.clone(),
+            status: status_label.into(),
+            detail: detail.clone(),
+            resolving_seq: dispatch.command.resolving_seq,
+            timestamp: now,
+        });
         let outcome_payload = ActionOutcomePayload {
             command_id: cmd_id,
             status,
@@ -627,6 +730,7 @@ impl GovernorRuntime {
         let (next_state, effects) = self.engine.apply_event(&current, &event)?;
 
         // Prepare updated agent checkpoint header BEFORE WAL append so signing errors cannot diverge WAL/RAM.
+        let mut checkpoint_notice: Option<AdminStreamEvent> = None;
         let new_checkpoint = if event.command.kind == EventKind::Checkpoint {
             let body: CheckpointBody = from_cbor(event.command.payload.as_slice())?;
             let cp_hash = canonical_hash(&body)?;
@@ -636,6 +740,13 @@ impl GovernorRuntime {
                 event.timestamp,
                 &self.server_op_key,
             )?;
+            checkpoint_notice = Some(AdminStreamEvent::Checkpoint {
+                seq: event.seq,
+                checkpoint_id: body.checkpoint_id,
+                covers_seq: body.covers_seq,
+                state_root_hash_hex: hex::encode(body.state_root_hash),
+                timestamp: event.timestamp,
+            });
             Some(CheckpointState {
                 header,
                 checkpoint_event_seq: event.seq,
@@ -671,11 +782,50 @@ impl GovernorRuntime {
                 .is_some_and(|pa| pa.status.is_active() && !na.status.is_active())
         });
         let paused_now = next_state.mode == GovernanceMode::Paused;
+        let next_mode = next_state.mode;
 
         if let Some(cp_state) = new_checkpoint {
             *self.checkpoint.write().unwrap() = cp_state;
         }
         *self.state.write().unwrap() = Arc::new(next_state);
+
+        // Emit lightweight admin stream event for every committed ledger event.
+        let _ = self.admin_tx.send(AdminStreamEvent::EventCommitted {
+            seq: event.seq,
+            event_hash_hex: hex::encode(ev_hash),
+            timestamp: event.timestamp,
+            kind: event.command.kind,
+            author: event.command.author.to_string(),
+            proposal_id: extract_event_proposal_id(&event),
+            mode: next_mode,
+        });
+        if let Some(cp_event) = checkpoint_notice {
+            let _ = self.admin_tx.send(cp_event);
+        }
+
+        // Persist direct agent escalations into the human alert inbox as well so operators
+        // see both agent escalations and runtime operational alerts in one stream.
+        if event.command.kind == EventKind::Escalate
+            && let Ok(esc) = from_cbor::<EscalatePayload>(event.command.payload.as_slice())
+        {
+            let code = format!("escalation_{}", esc.severity.trim().to_ascii_lowercase());
+            let message = format!("[{}] {}", event.command.author, esc.summary);
+            if let Ok(alert_id) =
+                self.store
+                    .record_alert(&code, &message, None, event.seq, event.timestamp)
+            {
+                let _ = self.admin_tx.send(AdminStreamEvent::HumanAlert {
+                    alert: StoredHumanAlert {
+                        id: alert_id,
+                        code,
+                        message,
+                        proposal_id: None,
+                        seq: event.seq,
+                        created_at: event.timestamp,
+                    },
+                });
+            }
+        }
 
         // Handle immediate synchronous effects (session revocation, re-handshake, alerts).
         let mut to_dispatch = Vec::new();
@@ -700,6 +850,7 @@ impl GovernorRuntime {
                         &self.server_op_key,
                     ) {
                         let _ = self.store.record_revocation_receipt(&receipt);
+                        let _ = self.admin_tx.send(AdminStreamEvent::Revocation { receipt });
                     }
                     let _ = self.lifecycle_tx.send(AgentLifecycleNotice::Expelled {
                         agent_id: agent_id.clone(),
@@ -725,13 +876,24 @@ impl GovernorRuntime {
                     seq,
                 } => {
                     warn!(code, message, proposal_id = ?proposal_id, seq, "HUMAN ALERT recorded");
-                    let _ = self.store.record_alert(
+                    if let Ok(alert_id) = self.store.record_alert(
                         code,
                         message,
                         proposal_id.as_ref(),
                         *seq,
                         event.timestamp,
-                    );
+                    ) {
+                        let _ = self.admin_tx.send(AdminStreamEvent::HumanAlert {
+                            alert: StoredHumanAlert {
+                                id: alert_id,
+                                code: code.clone(),
+                                message: message.clone(),
+                                proposal_id: proposal_id.clone(),
+                                seq: *seq,
+                                created_at: event.timestamp,
+                            },
+                        });
+                    }
                 }
                 Effect::DispatchAction(action_cmd) => {
                     if let Some(root) = dispatch_state_root {
@@ -740,6 +902,16 @@ impl GovernorRuntime {
                             .unwrap()
                             .insert(action_cmd.command_id, root);
                     }
+                    let _ = self.admin_tx.send(AdminStreamEvent::EffectStatus {
+                        command_id: action_cmd.command_id.to_string(),
+                        proposal_id: action_cmd.proposal_id.clone(),
+                        action_type: action_cmd.action_type.clone(),
+                        handler_id: action_cmd.handler_id.clone(),
+                        status: "queued".into(),
+                        detail: None,
+                        resolving_seq: action_cmd.resolving_seq,
+                        timestamp: event.timestamp,
+                    });
                     if !paused_now {
                         to_dispatch.push(action_cmd.clone());
                     }
@@ -1034,13 +1206,24 @@ impl GovernorRuntime {
                             "Sortition reserve exhausted on proposal `{proposal_id}` leaf `{sub_policy_id}` and remaining active seats cannot reach quorum"
                         );
                         warn!("{msg}");
-                        let _ = self.store.record_alert(
+                        if let Ok(alert_id) = self.store.record_alert(
                             "sortition_reserve_exhausted",
                             &msg,
                             Some(&proposal_id),
                             seq,
                             now,
-                        );
+                        ) {
+                            let _ = self.admin_tx.send(AdminStreamEvent::HumanAlert {
+                                alert: StoredHumanAlert {
+                                    id: alert_id,
+                                    code: "sortition_reserve_exhausted".into(),
+                                    message: msg,
+                                    proposal_id: Some(proposal_id),
+                                    seq,
+                                    created_at: now,
+                                },
+                            });
+                        }
                     }
                     // Continue scanning so additional exhausted proposals can also raise alerts.
                 }
