@@ -236,6 +236,7 @@ pub struct GovernorRuntime {
     checkpoint: RwLock<CheckpointState>,
     scheduler_cfg: SchedulerConfig,
     latest_resolution: Mutex<u64>,
+    analytics: RwLock<analytics::Timeline>,
     exhausted_alerts_sent: Mutex<BTreeSet<(ProposalId, SubPolicyId)>>,
     in_flight_dispatches: Arc<Mutex<BTreeSet<CommandId>>>,
     pending_effect_state_roots: Mutex<BTreeMap<CommandId, Hash>>,
@@ -269,11 +270,17 @@ impl GovernorRuntime {
         // missing `human_alerts` / `revocation_receipts` rows lost in a prior crash.
         let mut state = State::uninitialized();
         let mut latest_resolution = 0;
+        let mut analytics = analytics::Timeline::default();
         let mut seq_to_root = BTreeMap::new();
         let mut all_event_effects: Vec<(&Event, Vec<Effect>)> = Vec::new();
         for (idx, ev) in events.iter().enumerate() {
             let (next, effects) = engine.apply_event(&state, ev)?;
-            if next.resolved_proposals_len() > state.resolved_proposals_len() {
+            let resolved = next.resolved_proposals_len() > state.resolved_proposals_len();
+            analytics.record(
+                ev.timestamp,
+                AnalyticsEvent::from_event(&state, ev, resolved),
+            );
+            if resolved {
                 latest_resolution = ev.seq;
             }
             state = next;
@@ -417,6 +424,7 @@ impl GovernorRuntime {
             }),
             scheduler_cfg,
             latest_resolution: Mutex::new(latest_resolution),
+            analytics: RwLock::new(analytics),
             exhausted_alerts_sent: Mutex::new(BTreeSet::new()),
             in_flight_dispatches: Arc::new(Mutex::new(BTreeSet::new())),
             pending_effect_state_roots: Mutex::new(recovered_roots),
@@ -479,7 +487,9 @@ impl GovernorRuntime {
     }
 }
 
+mod analytics;
 mod checkpoints;
+pub(crate) use analytics::{AnalyticsEvent, HISTORY_SECS};
 mod commit;
 mod dispatch;
 mod jurors;

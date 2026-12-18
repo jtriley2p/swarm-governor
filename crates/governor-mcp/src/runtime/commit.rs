@@ -158,6 +158,10 @@ impl GovernorRuntime {
                 }
             }
 
+            let resolved =
+                next_state.resolved_proposals_len() > current_for_blocking.resolved_proposals_len();
+            let analytics_entry =
+                AnalyticsEvent::from_event(&current_for_blocking, &event, resolved);
             // Durable atomic WAL append of event + alerts + revocation receipts BEFORE updating RAM.
             let (ev_hash, stored_alerts) =
                 store.append_event_atomic(&event, &pending_alerts, &pending_revocations)?;
@@ -172,6 +176,8 @@ impl GovernorRuntime {
                 dispatch_state_root,
                 stored_alerts,
                 pending_revocations,
+                analytics_entry,
+                resolved,
             )))
         })
         .await
@@ -187,13 +193,13 @@ impl GovernorRuntime {
             dispatch_state_root,
             stored_alerts,
             pending_revocations,
+            analytics_entry,
+            proposal_resolved,
         )) = prepared
         else {
             return Ok(None);
         };
 
-        let proposal_resolved =
-            next_state.resolved_proposals_len() > current.resolved_proposals_len();
         if proposal_resolved {
             *self.latest_resolution.lock().unwrap() = event.seq;
         }
@@ -212,7 +218,12 @@ impl GovernorRuntime {
         if let Some(cp_state) = new_checkpoint {
             *self.checkpoint.write().unwrap() = cp_state;
         }
-        *self.state.write().unwrap() = Arc::new(next_state);
+        // Publish the timeline and corresponding state together.
+        {
+            let mut timeline = self.analytics.write().unwrap();
+            timeline.record(event.timestamp, analytics_entry);
+            *self.state.write().unwrap() = Arc::new(next_state);
+        }
 
         // Emit lightweight admin stream event for every committed ledger event.
         let _ = self.admin_tx.send(AdminStreamEvent::EventCommitted {

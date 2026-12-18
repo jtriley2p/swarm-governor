@@ -1,5 +1,7 @@
 import type {
   AdminHealthResponse,
+  AnalyticsResponse,
+  AnalyticsWindow,
   AgentDetailResponse,
   AgentsResponse,
   AlertsResponse,
@@ -286,6 +288,7 @@ export function fetchAgentDetail(cfg: AdminClientConfig, agentId: string, signal
 }
 
 export interface FetchProposalsParams {
+  order?: "deadline";
   status?: "pending" | "resolved" | "all";
   action_type?: string;
   cursor?: string;
@@ -303,6 +306,7 @@ export function fetchProposals(
     {
       status: params.status,
       action_type: params.action_type,
+      order: params.order,
       cursor: params.cursor,
       limit: params.limit,
     },
@@ -352,9 +356,23 @@ export function fetchAlerts(cfg: AdminClientConfig, limit = 100, signal?: AbortS
 }
 
 export function fetchRevocations(cfg: AdminClientConfig, signal?: AbortSignal) {
-  return fetchAdminJson<RevocationsResponse>(cfg, "/admin/revocations", undefined, signal);
+  return fetchAdminJson<RevocationsResponse>(cfg, "/admin/revocations", { order: "desc" }, signal);
 }
 
 export function fetchCheckpoints(cfg: AdminClientConfig, signal?: AbortSignal) {
   return fetchAdminJson<CheckpointsResponse>(cfg, "/admin/checkpoints", undefined, signal);
+}
+
+export function fetchAnalytics(
+  cfg: AdminClientConfig,
+  window: AnalyticsWindow,
+  action: string,
+  signal?: AbortSignal,
+) {
+  return fetchAdminJson<AnalyticsResponse>(
+    cfg,
+    "/admin/analytics",
+    { window, action_type: action || undefined },
+    signal,
+  );
 }

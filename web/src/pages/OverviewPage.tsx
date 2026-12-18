@@ -1,6 +1,6 @@
 import { adminKey } from "../api/queries";
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   fetchAlerts,
   fetchEffects,
@@ -63,9 +63,23 @@ export function OverviewPage() {
     retry: false,
   });
 
-  const proposalsQ = useQuery({
+  const proposalsQ = useInfiniteQuery({
     queryKey: adminKey("proposals", adminBaseUrl, connectionEpoch, proposalFilter),
-    queryFn: ({ signal }) => fetchProposals(cfg, { status: proposalFilter, limit: 50 }, signal),
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ signal, pageParam }) => {
+      const page = await fetchProposals(
+        cfg,
+        {
+          status: proposalFilter,
+          limit: 50,
+          cursor: pageParam,
+          order: proposalFilter === "pending" ? "deadline" : undefined,
+        },
+        signal,
+      );
+      return { ...page, receivedAt: Date.now() };
+    },
+    getNextPageParam: (page) => page.next_cursor,
     retry: false,
   });
 
@@ -87,35 +101,79 @@ export function OverviewPage() {
     retry: false,
   });
 
+  const firstPage = proposalsQ.data?.pages[0];
   const clockOffset = useMemo(() => {
-    if (proposalsQ.data?.server_time && proposalsQ.dataUpdatedAt > 0) {
-      return computeClockOffsetSecs(proposalsQ.data.server_time, proposalsQ.dataUpdatedAt);
+    if (firstPage?.server_time && firstPage?.receivedAt > 0) {
+      return computeClockOffsetSecs(firstPage.server_time, firstPage?.receivedAt);
     }
     if (healthQ.data?.server_time && healthQ.dataUpdatedAt > 0) {
       return computeClockOffsetSecs(healthQ.data.server_time, healthQ.dataUpdatedAt);
     }
     return 0;
   }, [
-    proposalsQ.data?.server_time,
-    proposalsQ.dataUpdatedAt,
+    firstPage?.server_time,
+    firstPage?.receivedAt,
     healthQ.data?.server_time,
     healthQ.dataUpdatedAt,
   ]);
 
-  const effectiveNow = nowSecs + clockOffset;
+  const effectiveNow = firstPage?.paused_at ?? nowSecs + clockOffset;
 
   const health = healthQ.data;
   const org = orgQ.data;
-  const proposals = proposalsQ.data?.proposals ?? [];
+  const proposals = useMemo(() => {
+    // Stage transitions can move a proposal across a deadline cursor between requests.
+    const byId = new Map<string, ProposalSummary>();
+    for (const page of proposalsQ.data?.pages ?? []) {
+      for (const proposal of page.proposals) byId.set(proposal.id, proposal);
+    }
+    return Array.from(byId.values());
+  }, [proposalsQ.data]);
   const alerts = alertsQ.data?.alerts ?? [];
   const escLimit = alertsQ.data?.escalation_rate_limit;
-  const saturationEntries = Object.entries(alertsQ.data?.agent_saturation ?? {});
+  const alertNow =
+    nowSecs + computeClockOffsetSecs(alertsQ.data?.server_time, alertsQ.dataUpdatedAt);
+  const saturationEntries = Object.entries(alertsQ.data?.agent_saturation ?? {}).flatMap(
+    ([id, sat]) => {
+      const used = sat.recent_timestamps.filter((t) => t > alertNow - sat.window_secs).length;
+      return used ? [[id, { ...sat, used }] as const] : [];
+    },
+  );
   const pendingEffects = effectsQ.data?.pending_effects ?? [];
   const recentOutcomes = effectsQ.data?.recent_outcomes ?? [];
   const revocations = revocationsQ.data?.revocations ?? [];
 
   return (
     <div className="flex flex-col gap-[var(--space-section)]">
+      {(
+        [
+          ["Health", healthQ],
+          ["Organization", orgQ],
+          ["Effects", effectsQ],
+          ["Revocations", revocationsQ],
+          ["Alerts", alertsQ],
+        ] as const
+      ).map(
+        ([name, query]) =>
+          query.isError && (
+            <div
+              role="alert"
+              className="flint-surface flex items-center justify-between p-[var(--component-card-padding)]"
+              key={name}
+            >
+              <span>
+                {name} {query.data ? "refresh failed. Showing the last snapshot." : "unavailable."}
+              </span>
+              <button
+                type="button"
+                className="flint-btn-secondary"
+                onClick={() => void query.refetch()}
+              >
+                Retry
+              </button>
+            </div>
+          ),
+      )}
       {/* KPI Telemetry Strip */}
       <section className="grid grid-cols-1 gap-[var(--space-grid)] sm:grid-cols-2 xl:grid-cols-4">
         <KpiCard
@@ -165,7 +223,7 @@ export function OverviewPage() {
                 ? `${health.pending_effects_count} queued`
                 : "—"
           }
-          sub={`${revocationsQ.data ? revocations.length : "—"} revoked · ${alertsQ.data ? alerts.length : "—"} alerts`}
+          sub={`${revocationsQ.data?.total ?? "—"} revoked · ${alertsQ.data?.total ?? "—"} alerts`}
         />
       </section>
 
@@ -179,7 +237,7 @@ export function OverviewPage() {
               <div className="flex items-center gap-[var(--space-3)] py-[var(--component-card-header-padding-y)]">
                 <h2 className="flint-heading text-[var(--color-text-default)]">Proposals</h2>
                 <span className="flint-code text-[var(--color-text-subtle)]">
-                  {proposalsQ.data ? proposalsQ.data.total_matched : "—"}
+                  {firstPage ? `${proposals.length} / ${firstPage.total_matched}` : "—"}
                 </span>
               </div>
 
@@ -202,7 +260,7 @@ export function OverviewPage() {
               <div className="p-[var(--component-card-padding)]">
                 <FlintLoader label="Loading proposals" />
               </div>
-            ) : proposalsQ.isError ? (
+            ) : proposalsQ.isError && !proposalsQ.isFetchNextPageError ? (
               <div className="flex flex-wrap items-center justify-between gap-[var(--space-3)] px-[var(--component-card-padding)] py-[var(--space-6)]">
                 <div className="flex items-center gap-[var(--space-2)] text-[var(--color-status-danger)]">
                   <FlintIcon role="error" size={16} />
@@ -250,11 +308,28 @@ export function OverviewPage() {
                         key={prop.id}
                         proposal={prop}
                         nowSecs={effectiveNow}
+                        paused={firstPage?.paused_at != null}
                         onInspectLedger={() => jumpToProposalLedger(prop.id)}
                       />
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+            {proposalsQ.hasNextPage && (
+              <div className="flex justify-center p-[var(--component-card-padding)]">
+                <button
+                  type="button"
+                  className="flint-btn-secondary"
+                  disabled={proposalsQ.isFetching}
+                  onClick={() => void proposalsQ.fetchNextPage()}
+                >
+                  {proposalsQ.isFetchNextPageError
+                    ? "Retry next page"
+                    : proposalsQ.isFetchingNextPage
+                      ? "Loading…"
+                      : "Load more proposals"}
+                </button>
               </div>
             )}
           </section>
@@ -266,14 +341,18 @@ export function OverviewPage() {
               <div className="flex items-center justify-between border-b-2 border-[var(--color-border-subtle)] px-[var(--component-card-padding)] py-[var(--component-card-header-padding-y)]">
                 <h2 className="flint-heading text-[var(--color-text-default)]">Pending effects</h2>
                 <span className="flint-code text-[var(--color-text-subtle)]">
-                  {pendingEffects.length}
+                  {effectsQ.data ? pendingEffects.length : "—"}
                 </span>
               </div>
 
               <div className="divide-y-2 divide-[var(--color-border-subtle)]">
                 {pendingEffects.length === 0 ? (
                   <div className="flint-small px-[var(--component-card-padding)] py-[var(--space-6)] text-[var(--color-text-subtle)]">
-                    No pending effects.
+                    {effectsQ.data
+                      ? "No pending effects."
+                      : effectsQ.isError
+                        ? "Effects unavailable."
+                        : "Loading effects…"}
                   </div>
                 ) : (
                   pendingEffects.map((eff) => (
@@ -363,17 +442,21 @@ export function OverviewPage() {
               <div className="flex items-center justify-between border-b-2 border-[var(--color-border-subtle)] px-[var(--component-card-padding)] py-[var(--component-card-header-padding-y)]">
                 <h2 className="flint-heading text-[var(--color-text-default)]">Revocations</h2>
                 <span className="flint-code text-[var(--color-text-subtle)]">
-                  {revocations.length}
+                  {revocationsQ.data ? `${revocations.length} / ${revocationsQ.data.total}` : "—"}
                 </span>
               </div>
 
               <div className="max-h-72 divide-y-2 divide-[var(--color-border-subtle)] overflow-y-auto">
                 {revocations.length === 0 ? (
                   <div className="flint-small px-[var(--component-card-padding)] py-[var(--space-6)] text-[var(--color-text-subtle)]">
-                    No revoked agents.
+                    {revocationsQ.data
+                      ? "No revocations."
+                      : revocationsQ.isError
+                        ? "Revocations unavailable."
+                        : "Loading revocations…"}
                   </div>
                 ) : (
-                  [...revocations].reverse().map((rev) => (
+                  revocations.map((rev) => (
                     <div
                       key={`${rev.agent_id}-${rev.revoked_seq}`}
                       className="flint-row-interactive flex flex-col gap-[var(--space-1)] px-[var(--component-card-padding)] py-[var(--space-3)]"
@@ -486,7 +569,10 @@ export function OverviewPage() {
           <section id="escalation-inbox" className="flint-surface">
             <div className="flex items-center justify-between gap-[var(--space-2)] border-b-2 border-[var(--color-border-subtle)] px-[var(--component-card-padding)] py-[var(--component-card-header-padding-y)]">
               <div className="flex items-center gap-[var(--space-2)]">
-                <h2 className="flint-heading text-[var(--color-text-default)]">Escalations</h2>
+                <h2 className="flint-heading text-[var(--color-text-default)]">Alerts</h2>
+                <span className="flint-code text-[var(--color-text-subtle)]">
+                  {alertsQ.data ? `${alerts.length} / ${alertsQ.data.total}` : "—"}
+                </span>
                 {unreadAlertCount > 0 && (
                   <span className="flint-badge flint-badge-danger">{unreadAlertCount} new</span>
                 )}
@@ -516,7 +602,7 @@ export function OverviewPage() {
               </div>
               {saturationEntries.length === 0 ? (
                 <div className="flint-small text-[var(--color-text-subtle)]">
-                  No active escalations in window.
+                  {alertsQ.data ? "No active escalations in window." : "—"}
                 </div>
               ) : (
                 <div className="flex flex-col gap-[var(--space-3)]">
@@ -564,7 +650,11 @@ export function OverviewPage() {
             <div className="max-h-[420px] divide-y-2 divide-[var(--color-border-subtle)] overflow-y-auto">
               {alerts.length === 0 ? (
                 <div className="flint-small px-[var(--component-card-padding)] py-[var(--space-6)] text-[var(--color-text-subtle)]">
-                  No escalations recorded.
+                  {alertsQ.data
+                    ? "No alerts recorded."
+                    : alertsQ.isError
+                      ? "Alerts unavailable."
+                      : "Loading alerts…"}
                 </div>
               ) : (
                 alerts.map((alert) => {
@@ -709,15 +799,17 @@ function KpiCard({
 function ProposalRow({
   proposal,
   nowSecs,
+  paused,
   onInspectLedger,
 }: {
   proposal: ProposalSummary;
   nowSecs: number;
+  paused: boolean;
   onInspectLedger: () => void;
 }) {
   const isPending = proposal.status === "pending";
   const ttlRemaining = proposal.stage_expires_at - nowSecs;
-  const ttlUrgent = isPending && ttlRemaining <= 30;
+  const ttlUrgent = isPending && !paused && ttlRemaining <= 30;
   const outcomeInfo = !isPending ? formatProposalOutcome(proposal.outcome) : null;
 
   return (
@@ -752,11 +844,14 @@ function ProposalRow({
             className={`mt-[var(--space-2)] ${
               ttlUrgent ? "flint-badge flint-badge-danger" : "flint-badge"
             }`}
-            title={`Stage expires at unix ${proposal.stage_expires_at}`}
+            title={
+              paused ? "Stage timer paused" : `Stage expires at unix ${proposal.stage_expires_at}`
+            }
           >
             <FlintIcon role="clock" size={16} />
             <span className="tabular-nums">
-              {ttlRemaining > 0 ? formatCountdown(ttlRemaining) : "Expiring"}
+              {paused ? "Paused · " : ""}
+              {ttlRemaining > 0 || paused ? formatCountdown(ttlRemaining) : "Expiring"}
             </span>
           </div>
         ) : (
@@ -800,27 +895,36 @@ function ProposalRow({
                   <div className="flex flex-wrap gap-[var(--space-1)]">
                     {leaf.sortition.seated_jurors.map((juror) => {
                       const replaceIn = juror.replace_at - nowSecs;
+                      const awaiting =
+                        isPending &&
+                        leaf.stage_idx === proposal.active_stage &&
+                        leaf.outcome === "pending";
                       return (
                         <span
                           key={juror.agent_id}
                           className={
                             juror.has_voted
                               ? "flint-badge flint-badge-success"
-                              : isPending && replaceIn <= 15
+                              : awaiting && !paused && replaceIn <= 15
                                 ? "flint-badge flint-badge-warning"
                                 : "flint-badge"
                           }
                           title={
                             juror.has_voted
                               ? `${juror.agent_id} voted`
-                              : `Seated at unix ${juror.seat_assigned_at}; T_replace at ${juror.replace_at}`
+                              : paused
+                                ? "Replacement timer paused"
+                                : `Replacement at unix ${juror.replace_at}`
                           }
                         >
                           <span>{juror.agent_id}</span>
                           {juror.has_voted ? (
                             <span>Voted</span>
-                          ) : isPending ? (
-                            <span>T_rep {replaceIn > 0 ? formatCountdown(replaceIn) : "due"}</span>
+                          ) : awaiting ? (
+                            <span>
+                              {paused ? "Paused · " : "T_rep "}
+                              {replaceIn > 0 || paused ? formatCountdown(replaceIn) : "due"}
+                            </span>
                           ) : null}
                         </span>
                       );

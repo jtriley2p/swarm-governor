@@ -234,6 +234,7 @@ export interface ProposalSummary {
 }
 
 export interface ProposalsResponse extends CursorPage {
+  paused_at: number | null;
   proposals: ProposalSummary[];
   server_time: number;
 }
@@ -285,6 +286,7 @@ export interface AgentEscalationSaturation {
 }
 
 export interface AlertsResponse {
+  total: number;
   alerts: StoredHumanAlert[];
   escalation_rate_limit: EscalationRateLimit;
   agent_saturation: Record<string, AgentEscalationSaturation>;
@@ -325,6 +327,7 @@ export interface RevocationReceipt {
 }
 
 export interface RevocationsResponse {
+  total: number;
   revocations: RevocationReceipt[];
 }
 
@@ -397,3 +400,51 @@ export type AdminStreamMessage =
       resolving_seq: number;
       timestamp: number;
     };
+
+export type AnalyticsWindow = "1h" | "24h" | "7d";
+
+export interface DecisionBucket {
+  start: number;
+  opened: number;
+  resolved: number;
+  passed: number;
+  opened_ids: string[];
+  resolved_ids: string[];
+}
+
+export interface AnalyticsResponse {
+  last_seq: number;
+  server_time: number;
+  paused_at: number | null;
+  actions: string[];
+  bucket_secs: number;
+  buckets: DecisionBucket[];
+  pending: number;
+  failures: Record<string, number>;
+  p50_secs: number | null;
+  p95_secs: number | null;
+  participation: {
+    group: string;
+    seats: number;
+    ballots: number;
+    eligible_weight: string;
+    cast_weight: string;
+  }[];
+  attention: {
+    id: string;
+    action_type: string;
+    expires_at: number;
+    stage: number;
+    unvoted: number;
+    no_reserve: boolean;
+  }[];
+  jury: {
+    active: number;
+    unvoted: number;
+    no_reserve: number;
+    silent: number;
+    sanctioned: number;
+    response_p50_secs: number | null;
+    responses: number;
+  };
+}

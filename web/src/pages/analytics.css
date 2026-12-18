@@ -1,0 +1,169 @@
+.analytics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-section);
+  font: var(--text-small);
+}
+.analytics :is(section, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+.analytics .subtle {
+  color: var(--color-text-subtle);
+}
+.analytics-row,
+.analytics-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.analytics-row {
+  justify-content: space-between;
+}
+.analytics :is(header, [role="alert"]) {
+  padding: var(--component-card-header-padding-y) var(--component-card-padding);
+  border-bottom: var(--border-width-1) solid var(--color-border-subtle);
+}
+.analytics-stats,
+.analytics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.analytics-stat,
+.analytics-stack {
+  padding: var(--component-card-padding);
+  display: flex;
+  flex-direction: column;
+  gap: var(--component-card-gap);
+}
+.analytics-stat {
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.analytics-grid {
+  gap: var(--space-grid);
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (min-width: 64rem) {
+  .analytics-stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .analytics-stat + .analytics-stat {
+    border-left: var(--border-width-1) solid var(--color-border-subtle);
+  }
+  .analytics-grid {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  }
+}
+.analytics table {
+  width: 100%;
+  text-align: right;
+  white-space: nowrap;
+}
+.analytics :is(th, td) {
+  padding: var(--component-table-cell-padding-y) var(--component-table-cell-padding-x);
+  border-bottom: var(--border-width-1) solid var(--color-border-subtle);
+  font-weight: inherit;
+}
+.analytics :is(th, td):first-child {
+  text-align: left;
+}
+.analytics tbody tr:last-child td {
+  border-bottom: none;
+}
+.analytics tbody tr:hover {
+  background: var(--color-bg-muted);
+}
+.analytics-track {
+  height: var(--space-2);
+  margin-top: var(--space-2);
+  background: var(--color-bg-sunken);
+}
+.analytics-track div {
+  height: 100%;
+  background: var(--color-text-default);
+  transition: width var(--motion-transition-step);
+}
+.analytics .opened {
+  --series: var(--color-chart-1);
+}
+.analytics .resolved {
+  --series: var(--color-chart-2);
+}
+.analytics .series::before {
+  content: "";
+  display: inline-block;
+  background: var(--series);
+  width: var(--space-3);
+  height: var(--space-3);
+  margin-right: var(--space-2);
+}
+.flow-chart {
+  display: flex;
+  gap: var(--space-3);
+  height: calc(3 * var(--space-16));
+}
+.flow-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: right;
+}
+.flow-bars {
+  position: relative;
+  display: flex;
+  flex: 1;
+  border-block-start: 1px solid var(--color-border-subtle);
+  border-block-end: var(--border-width-1) solid var(--color-border-default);
+}
+.flow-bars::before {
+  content: "";
+  position: absolute;
+  inset: 50% 0 auto;
+  border-top: 1px solid var(--color-border-subtle);
+  pointer-events: none;
+}
+.flow-bars button {
+  display: flex;
+  position: relative;
+  align-items: flex-end;
+  justify-content: center;
+  flex: 1;
+  min-width: 0;
+  gap: var(--border-width-1);
+  transition: background-color var(--motion-transition-default);
+}
+.flow-bars button:hover {
+  background: var(--color-bg-muted);
+}
+.flow-bars button[aria-pressed="true"] {
+  background: var(--color-bg-active);
+}
+.flow-bars button[aria-pressed="true"]::after {
+  position: absolute;
+  content: "";
+  inset: auto 0 calc(-1 * var(--border-width-1));
+  border-bottom: var(--border-width-2) solid var(--color-border-bright);
+}
+.flow-bars button span {
+  background: var(--series);
+  width: 36%;
+  max-width: var(--space-6);
+  transition: height var(--motion-transition-step);
+}
+.flow-details {
+  background: var(--color-bg-sunken);
+  padding: var(--space-4);
+  display: grid;
+  gap: var(--space-3);
+}
+.flow-details .analytics-inline {
+  gap: var(--space-2);
+}
+@media (prefers-reduced-motion: reduce) {
+  .analytics * {
+    transition: none;
+  }
+}

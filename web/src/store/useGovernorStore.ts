@@ -88,7 +88,7 @@ function safeReadSession(key: string): string {
   }
 }
 
-export type ActiveTab = "overview" | "topology" | "ledger";
+export type ActiveTab = "analytics" | "overview" | "topology" | "ledger";
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "auth_error" | "error";
 
 export interface TopologyState {

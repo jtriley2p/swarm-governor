@@ -145,6 +145,7 @@ pub fn build_admin_router_with_config(
 
     let rest_routes = Router::new()
         .route("/admin/health", get(admin_health))
+        .route("/admin/analytics", get(analytics::admin_analytics))
         .route("/admin/org/summary", get(admin_org_summary))
         .route("/admin/agents", get(admin_agents))
         .route("/admin/agents/{agent_id}", get(admin_agent_detail))
@@ -529,6 +530,7 @@ async fn admin_submit_command(
 mod stream;
 use stream::*;
 
+mod analytics;
 mod health;
 use health::*;
 

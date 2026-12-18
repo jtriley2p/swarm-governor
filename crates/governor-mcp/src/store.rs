@@ -894,8 +894,13 @@ impl EventStore {
 
     /// List recent human alerts (newest first).
     pub fn list_alerts(&self, limit: usize) -> McpResult<Vec<StoredHumanAlert>> {
+        Ok(self.alert_page(limit)?.0)
+    }
+
+    pub(crate) fn alert_page(&self, limit: usize) -> McpResult<(Vec<StoredHumanAlert>, usize)> {
         let limit_i64 = usize_to_sql_i64(limit, "limit")?;
         let conn = self.conn.lock().unwrap();
+        let total = conn.query_row("SELECT COUNT(*) FROM human_alerts", [], |row| row.get(0))?;
         let mut stmt = conn.prepare(
             "SELECT id, code, message, proposal_id, seq, created_at
              FROM human_alerts
@@ -917,7 +922,7 @@ impl EventStore {
         for r in rows {
             out.push(r?);
         }
-        Ok(out)
+        Ok((out, total))
     }
 
     /// List human alerts strictly after `after_id` (oldest first, for composite SSE cursor catch-up).

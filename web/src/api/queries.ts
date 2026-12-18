@@ -1,5 +1,6 @@
 import type { AdminStreamMessage } from "./types";
 export type Resource =
+  | "analytics"
   | "health"
   | "events"
   | "eventDetail"
@@ -29,24 +30,14 @@ export function invalidations(msg: AdminStreamMessage): Resource[] {
     case "human_alert":
       return ["alerts", "health"];
     case "revocation":
-      return ["revocations", "orgSummary", "agents", "agentDetail"];
+      return ["revocations", "orgSummary", "agents", "agentDetail", "proposals", "analytics"];
     case "effect_status":
       return ["effects", "health"];
   }
 }
 export function committedQueryKeys(kind: string): Resource[] {
   const toInvalidate: Resource[] = ["health", "events"];
-  if (
-    kind === "proposal" ||
-    kind === "vote" ||
-    kind === "proposal_expired" ||
-    kind === "juror_replaced" ||
-    kind === "emergency_pause" ||
-    kind === "emergency_resume"
-  ) {
-    toInvalidate.push("proposals");
-  }
-  if (
+  const organizationChanged =
     kind === "proposal_expired" ||
     kind === "register_agent" ||
     kind === "expel" ||
@@ -56,11 +47,26 @@ export function committedQueryKeys(kind: string): Resource[] {
     kind === "human_graph_mutation" ||
     kind === "suspension_lifted" ||
     kind === "vote" ||
-    kind === "proposal"
+    kind === "proposal";
+  if (
+    organizationChanged ||
+    kind === "juror_replaced" ||
+    kind === "emergency_pause" ||
+    kind === "emergency_resume"
   ) {
+    toInvalidate.push("proposals", "analytics");
+  }
+  if (organizationChanged) {
     toInvalidate.push("orgSummary", "agents", "agentDetail");
   }
-  if (kind === "action_outcome" || kind === "escalate" || kind === "proposal") {
+  if (
+    kind === "action_outcome" ||
+    kind === "escalate" ||
+    kind === "proposal" ||
+    kind === "vote" ||
+    kind === "proposal_expired" ||
+    kind === "emergency_resume"
+  ) {
     toInvalidate.push("effects");
   }
   if (kind === "escalate") {

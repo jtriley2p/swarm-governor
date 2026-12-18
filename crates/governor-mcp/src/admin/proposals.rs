@@ -5,6 +5,7 @@ pub(super) struct ProposalsQuery {
     status: Option<String>,
     action_type: Option<String>,
     cursor: Option<String>,
+    order: Option<String>,
     limit: Option<usize>,
 }
 
@@ -204,25 +205,42 @@ pub(super) async fn admin_proposals(
         matching.retain(|p| p.action_type.as_str() == act);
     }
 
-    // Sort newest first (`created_seq DESC`) for Live Ops triage.
-    matching.sort_by_key(|a| std::cmp::Reverse(a.created_seq));
+    // Preserve newest-first pagination for existing clients. A deadline cursor also
+    // needs the creation sequence because many stages can expire in one second.
+    let deadlines =
+        status_filter.as_deref() == Some("pending") && query.order.as_deref() == Some("deadline");
+    let deadline_cursor = query.cursor.as_deref().and_then(|raw| {
+        let (time, seq) = raw.split_once(':')?;
+        Some((time.parse::<i64>().ok()?, seq.parse::<u64>().ok()?))
+    });
+    if deadlines {
+        matching.sort_by_key(|p| (p.stage_expires_at, p.created_seq));
+    } else {
+        matching.sort_by_key(|p| std::cmp::Reverse(p.created_seq));
+    }
 
     let total_matched = matching.len();
     let mut page: Vec<JsonValue> = Vec::with_capacity(limit.min(matching.len()));
     let mut has_more = false;
-    let mut last_seq: Option<u64> = None;
+    let mut next_cursor = None;
 
     for prop in matching {
-        if let Some(cur) = cursor_seq
-            && prop.created_seq >= cur
-        {
+        if deadlines {
+            if deadline_cursor.is_some_and(|cur| (prop.stage_expires_at, prop.created_seq) <= cur) {
+                continue;
+            }
+        } else if cursor_seq.is_some_and(|cur| prop.created_seq >= cur) {
             continue;
         }
         if page.len() >= limit {
             has_more = true;
             break;
         }
-        last_seq = Some(prop.created_seq);
+        next_cursor = Some(if deadlines {
+            format!("{}:{}", prop.stage_expires_at, prop.created_seq)
+        } else {
+            prop.created_seq.to_string()
+        });
         page.push(summarize_proposal(
             &snap,
             runtime.engine(),
@@ -234,8 +252,9 @@ pub(super) async fn admin_proposals(
     Json(json!({
         "proposals": page,
         "total_matched": total_matched,
-        "next_cursor": if has_more { last_seq.map(|s| s.to_string()) } else { None },
+        "next_cursor": if has_more { next_cursor } else { None },
         "has_more": has_more,
         "server_time": unix_now_secs(),
+        "paused_at": snap.paused_at,
     }))
 }

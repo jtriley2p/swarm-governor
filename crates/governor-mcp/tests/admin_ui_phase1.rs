@@ -565,6 +565,22 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
     assert_eq!(alerts_json["escalation_rate_limit"]["max_count"], 3);
     assert_eq!(alerts_json["agent_saturation"]["worker_1"]["used"], 1);
 
+    let report = admin_json(&admin_url, "analytics?window=24h&action_type=update_jobs").await;
+    let latest = report["buckets"].as_array().unwrap().last().unwrap();
+    assert_eq!(latest["opened"], 1);
+    assert_eq!(latest["resolved"], 1);
+    assert_eq!(latest["passed"], 1);
+    assert_eq!(latest["resolved_ids"][0], pid.as_str());
+    assert_eq!(report["p50_secs"], 3);
+    assert_eq!(report["jury"]["responses"], 2);
+    assert_eq!(report["jury"]["response_p50_secs"], 2);
+    assert_eq!(report["participation"][0]["cast_weight"], "2");
+    assert_eq!(report["participation"][0]["eligible_weight"], "2");
+    let empty = admin_json(&admin_url, "analytics?window=7d&action_type=absent").await;
+    assert!(empty["p50_secs"].is_null());
+    assert_eq!(empty["jury"]["responses"], 0);
+    assert_eq!(empty["participation"], serde_json::json!([]));
+
     // 9. Verify /admin/effects returns structured queue & outcomes
     let effects_json: JsonValue = client
         .get(format!("{admin_url}/admin/effects"))
@@ -904,4 +920,104 @@ async fn phase1_thousand_agent_org_summary_and_pagination_performance() {
     assert_eq!(page["total_matched"], 100);
     assert_eq!(page["agents"].as_array().unwrap().len(), 25);
     assert_eq!(page["has_more"], true);
+}
+
+async fn admin_json(base: &str, resource: &str) -> JsonValue {
+    reqwest::Client::new()
+        .get(format!("{base}/admin/{resource}"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn deadline_pagination_and_jury_analytics_survive_replay() {
+    let (_tmp, runtime, keys, url) = setup_workspace(None, vec![]).await;
+    let now = unix_now_secs();
+    let mut ids = Vec::new();
+    for value in [20, 21] {
+        let cmd = sign_agent_cmd(
+            &runtime,
+            &keys,
+            "worker_1",
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("update_jobs"),
+                params: TypedParams::from([
+                    ("key".into(), TypedValue::Enum("max_jobs".into())),
+                    ("u64_value".into(), TypedValue::U64(value)),
+                ]),
+                supersedes: None,
+            },
+        );
+        ids.push(ProposalId::from_seq(
+            runtime
+                .submit_signed_command(cmd, now)
+                .await
+                .unwrap()
+                .event
+                .seq,
+        ));
+    }
+    let path = "proposals?status=pending&order=deadline&limit=1";
+    let first = admin_json(&url, path).await;
+    assert_eq!(first["proposals"][0]["id"], ids[0].as_str());
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second = admin_json(&url, &format!("{path}&cursor={cursor}")).await;
+    assert_eq!(second["proposals"][0]["id"], ids[1].as_str());
+    assert_eq!(second["has_more"], false);
+    runtime.scheduler_tick(now + 46).await.unwrap();
+    let live = admin_json(&url, "analytics?window=1h").await;
+    assert_eq!(live["pending"], 2);
+    assert_eq!(live["jury"]["active"], 2);
+    assert_eq!(live["jury"]["silent"], 4);
+    assert_eq!(live["jury"]["no_reserve"], 2);
+    assert!(live["p95_secs"].is_null());
+    runtime.scheduler_tick(now + 301).await.unwrap();
+    let report = admin_json(&url, "analytics?window=1h").await;
+    assert_eq!(report["failures"]["no_quorum"], 2);
+    assert_eq!(report["p95_secs"], 301);
+    assert_eq!(report["pending"], 0);
+    assert_eq!(report["participation"][0]["seats"], 4);
+    assert_eq!(report["participation"][0]["ballots"], 0);
+    let replay = GovernorRuntime::open(
+        default_engine(),
+        runtime.store().clone(),
+        keys.get_server_operational_key().unwrap(),
+        keys.get_server_checkpoint_key().unwrap(),
+        Arc::new(HandlerRegistry::with_builtins(None, None)),
+        DispatcherConfig::default(),
+        SchedulerConfig::default(),
+        EvidenceSource::from_options(None, None).unwrap(),
+    )
+    .unwrap();
+    let router = build_admin_router_with_config(
+        replay,
+        AdminRouterConfig {
+            admin_token: Some(ADMIN_TOKEN.into()),
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let replayed = admin_json(&format!("http://{addr}"), "analytics?window=1h").await;
+    assert_eq!(report, replayed);
+    for i in 0..3 {
+        runtime
+            .store()
+            .record_alert("test", &format!("alert {i}"), None, 1, now)
+            .unwrap();
+    }
+    let alerts = admin_json(&url, "alerts?limit=1").await;
+    assert_eq!(alerts["alerts"].as_array().unwrap().len(), 1);
+    assert!(alerts["total"].as_u64().unwrap() >= 3);
 }

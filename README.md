@@ -116,13 +116,42 @@ Opening a writable ledger automatically adds the SQLite `staged_outcomes` table.
 ### Admin / Auditor HTTP API (`--admin-bind`, default `127.0.0.1:8788`)
 Set `--admin-token <token>` or `GOVERNOR_ADMIN_TOKEN` (required if binding non-loopback) and pass `Authorization: Bearer <token>`:
 - `GET /admin/health` — mode, head hash, state root, counts
+- `GET /admin/analytics?window=24h` — decision flow, outcomes, latency, participation and jury health
+- `GET /admin/proposals?status=pending&order=deadline` — soonest deadlines first. Pass `next_cursor` as `cursor` for the next page. Omitting `order` keeps newest-first ordering.
 - `GET /admin/events` — full ledger event stream (with canonical CBOR hex)
 - `GET /admin/state` — full unredacted state snapshot
 - `GET /admin/checkpoints` — raw checkpoint records (`SLH-DSA` or `ECDSA P-384` signed)
 - `GET /admin/verify` — run full ledger verification
-- `GET /admin/alerts` — recent human escalation alerts
-- `GET /admin/revocations` — expulsion revocation receipts
+- `GET /admin/alerts` — recent human alerts and total count
+- `GET /admin/revocations?order=desc` — newest revocation receipts and total count
 - `POST /admin/command` — submit a `HumanRoot`-signed command (`{"signed_command_cbor_hex": "..."}`)
+
+### Dashboard analytics
+
+Build with `(cd web && bun install --frozen-lockfile && bun run build)` and pass
+`--ui-dir web/dist` to `governor serve` or `governor up`. Open the admin origin and select
+**Analytics**. Choose a window and an action type, then select a chart interval to
+inspect the latest five proposals in each series in the audit ledger.
+
+The admin endpoint accepts `window=1h`, `24h` (default) or `7d` and an optional
+`action_type`. Intervals span five minutes, one hour or twelve hours respectively.
+They include the current second and use the later of server time and ledger time.
+The runtime rebuilds a seven-day in-memory index during replay. It leaves the
+ledger schema and signed state unchanged.
+
+- Openings use creation time. Decisions, failure codes and participation use final
+  resolution time. A stage expiry can advance a proposal. The pass rate counts
+  passed proposals divided by all resolved proposals in the window.
+- Decision p50 and p95 use nearest-rank elapsed wall time from creation, including
+  pauses and immediate decisions. An em dash indicates no observations.
+- Participation counts voting seats across all opened policy leaves of resolved
+  proposals. A voter assigned to two leaves contributes two seats. Weighted
+  turnout divides the sum of ballot weights by the sum of eligible weights.
+- Jury votes and replacements use their event timestamps. Response time measures
+  active seconds from seat assignment to voting. Pending proposals and open
+  juries reflect the current snapshot regardless of the time filter. The pending
+  list shows up to eight proposals, prioritizing juries with no eligible reserves,
+  then the nearest deadlines. An empty reserve alone does not establish quorum failure.
 
 ### Offline verification and keygen
 ```bash

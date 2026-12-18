@@ -5,6 +5,7 @@ import { ConnectionModal } from "./components/ConnectionModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FlintIcon, FlintLoader } from "./components/FlintIcon";
 import { HeaderStrip } from "./components/HeaderStrip";
+import { AnalyticsPage } from "./pages/AnalyticsPage";
 import { LedgerPage } from "./pages/LedgerPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { useGovernorStore } from "./store/useGovernorStore";
@@ -81,6 +82,8 @@ export function App() {
           <div key={activeTab} className="flint-view-enter">
             {activeTab === "overview" ? (
               <OverviewPage />
+            ) : activeTab === "analytics" ? (
+              <AnalyticsPage key={connectionEpoch} />
             ) : activeTab === "topology" ? (
               <Suspense
                 fallback={

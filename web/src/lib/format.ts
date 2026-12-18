@@ -168,8 +168,8 @@ export function formatProposalOutcome(outcome: unknown): {
       return { label: `Failed (${failed})`, isPassed: false };
     }
     if (failed && typeof failed === "object") {
-      const firstKey = Object.keys(failed)[0];
-      return { label: `Failed (${firstKey ?? "rejected"})`, isPassed: false };
+      const code = "code" in failed && typeof failed.code === "string" ? failed.code : "unknown";
+      return { label: `Failed (${code})`, isPassed: false };
     }
   }
   return { label: outcome ? JSON.stringify(outcome) : "Pending", isPassed: false };

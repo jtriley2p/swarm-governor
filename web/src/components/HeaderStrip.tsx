@@ -117,7 +117,7 @@ export function HeaderStrip() {
             </div>
           </div>
 
-          <nav className="flex items-center gap-[var(--space-1)]" aria-label="Primary">
+          <nav className="flex flex-wrap items-center gap-[var(--space-1)]" aria-label="Primary">
             <button
               type="button"
               data-active={activeTab === "overview"}
@@ -125,6 +125,14 @@ export function HeaderStrip() {
               className="flint-tab"
             >
               Overview
+            </button>
+            <button
+              type="button"
+              data-active={activeTab === "analytics"}
+              onClick={() => setActiveTab("analytics")}
+              className="flint-tab"
+            >
+              Analytics
             </button>
             <button
               type="button"
@@ -223,7 +231,7 @@ export function HeaderStrip() {
             <span>{streamMeta.label}</span>
           </button>
 
-          {/* Escalations Counter */}
+          {/* Alert counter */}
           <button
             type="button"
             onClick={() => requestOverviewScroll("escalation-inbox")}
@@ -232,7 +240,7 @@ export function HeaderStrip() {
                 ? "flint-badge flint-badge-danger h-9 px-[var(--space-3)] hover:border-[var(--color-border-bright)]"
                 : "flint-btn-secondary"
             }
-            title="Unread escalations"
+            title="Unread alerts"
           >
             {unreadAlertCount > 0 && <FlintIcon role="warning" size={16} />}
             <span className="flint-eyebrow">Alerts</span>

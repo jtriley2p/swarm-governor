@@ -297,7 +297,7 @@ pub(super) async fn admin_alerts(
 ) -> McpResult<Json<JsonValue>> {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let store = Arc::clone(runtime.store());
-    let alerts = tokio::task::spawn_blocking(move || store.list_alerts(limit))
+    let (alerts, total) = tokio::task::spawn_blocking(move || store.alert_page(limit))
         .await
         .map_err(|e| McpError::Storage(format!("alerts query task failed: {e}")))??;
     let snap = runtime.state_snapshot();
@@ -330,6 +330,7 @@ pub(super) async fn admin_alerts(
 
     Ok(Json(json!({
         "alerts": alerts,
+        "total": total,
         "escalation_rate_limit": esc_limit,
         "agent_saturation": agent_saturation,
         "server_time": now,

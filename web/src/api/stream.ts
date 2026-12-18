@@ -1,4 +1,4 @@
-import { invalidations, refreshKeys, type Resource } from "./queries";
+import { adminKey, invalidations, refreshKeys, type Resource } from "./queries";
 import { ALL_EVENT_KINDS } from "./types";
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -242,9 +242,26 @@ export function useAdminStream() {
     let refreshAll = false;
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
+    // Analytics aggregates the whole selected window. Batch it separately so
+    // bursts of votes don't continually cancel and restart the same report.
+    let analyticsTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleInvalidation = (keys: Resource[]) => {
       if (!keys.length) refreshAll = true;
-      for (const k of keys) pendingKeys.add(k);
+      for (const k of keys) {
+        if (k !== "analytics") {
+          pendingKeys.add(k);
+        } else if (analyticsTimer === null) {
+          analyticsTimer = setTimeout(() => {
+            analyticsTimer = null;
+            if (!disposed)
+              void queryClient.invalidateQueries(
+                { queryKey: adminKey("analytics", adminBaseUrl, connectionEpoch) },
+                { cancelRefetch: false },
+              );
+          }, 1000);
+        }
+      }
+      if (!refreshAll && !pendingKeys.size) return;
       if (flushTimer !== null) return;
       flushTimer = setTimeout(() => {
         flushTimer = null;
@@ -396,6 +413,7 @@ export function useAdminStream() {
       abortCtrl?.abort();
       if (retryTimer !== null) clearTimeout(retryTimer);
       if (flushTimer !== null) clearTimeout(flushTimer);
+      if (analyticsTimer !== null) clearTimeout(analyticsTimer);
     };
   }, [adminBaseUrl, adminToken, connectionEpoch, reconnectNonce, queryClient]);
 }
