@@ -284,7 +284,7 @@ fn find_next_juror_replacement(
 }
 
 /// Check whether a sortition leaf with exhausted reserves can still pass via its
-/// registered [`governor_core::VotingRulePlugin::can_still_pass`] (§4.3).
+/// registered [`governor_core::VotingRulePlugin::can_still_pass`].
 pub fn sortition_leaf_can_still_pass(
     state: &State,
     engine: &GovernorEngine,

@@ -1,11 +1,10 @@
-//! Pluggable Action Effect Dispatcher (§7.2, §9 #5):
-//! - Static deployment-time `HandlerRegistry` (never mutable by agents).
-//! - Wraps pure `ActionCommand`s with a `server_pubkey` (ML-DSA-65) signed `DispatchProof`.
-//! - Retries transient failures with enshrined bounded exponential backoff (default max 5 attempts).
-//! - Built-in idempotent handlers keyed by `command_id`:
-//!   - `builtin.escalate` (human escalation log/webhook)
-//!   - `builtin.sanction` (agent revocation/termination hook)
-//!   - `HttpWebhookHandler` (generic domain HTTP webhook handler)
+//! Pluggable action effect dispatcher and built-in idempotent handlers.
+//!
+//! Delivery is at-least-once via a static deployment-time [`HandlerRegistry`]. Outbox commands are
+//! wrapped in [`SignedActionDispatch`] with a server-signed [`DispatchProof`] and retried with
+//! bounded exponential backoff via [`dispatch_with_retry`]. Built-in handlers cover
+//! `builtin.escalate` ([`EscalateHandler`]), `builtin.sanction` ([`SanctionHandler`]), and
+//! generic external webhooks ([`HttpWebhookHandler`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -18,13 +17,15 @@ use tracing::{info, warn};
 
 use crate::keys::DispatchProof;
 
-/// Default enshrined maximum dispatch attempts (§7.2).
+/// Default maximum dispatch attempts before recording `PermanentFailure`.
 pub const DEFAULT_MAX_DISPATCH_ATTEMPTS: u32 = 5;
 
-/// Envelope delivered to external/built-in handlers at dispatch time (§7.2).
+/// Envelope delivered to external/built-in handlers at dispatch time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedActionDispatch {
+    /// Pure deterministic outbox command emitted by `governor-core`.
     pub command: ActionCommand,
+    /// Server operational signature binding `command` to its resolving `state_root_hash`.
     pub dispatch_proof: DispatchProof,
 }
 
@@ -49,6 +50,7 @@ impl std::fmt::Display for DispatchError {
 /// Statically registered action handler trait. Implementations MUST be idempotent keyed by `command.command_id`.
 #[async_trait]
 pub trait ActionHandler: Send + Sync {
+    /// Execute a signed outbox dispatch, returning optional status detail or a retry classification.
     async fn execute(
         &self,
         dispatch: &SignedActionDispatch,
@@ -58,7 +60,9 @@ pub trait ActionHandler: Send + Sync {
 /// Configuration for enshrined bounded exponential backoff retries.
 #[derive(Debug, Clone, Copy)]
 pub struct DispatcherConfig {
+    /// Maximum execution attempts per dispatch (`>= 1`).
     pub max_attempts: u32,
+    /// Base backoff delay doubled after each transient failure.
     pub initial_backoff: Duration,
 }
 
@@ -78,6 +82,7 @@ pub struct HandlerRegistry {
 }
 
 impl HandlerRegistry {
+    /// Create an empty handler registry.
     pub fn new() -> Self {
         Self::default()
     }
@@ -100,14 +105,17 @@ impl HandlerRegistry {
         reg
     }
 
+    /// Register or replace an [`ActionHandler`] under `handler_id`.
     pub fn register(&mut self, handler_id: impl Into<String>, handler: Arc<dyn ActionHandler>) {
         self.handlers.insert(handler_id.into(), handler);
     }
 
+    /// Look up the [`ActionHandler`] registered for `handler_id`.
     pub fn get(&self, handler_id: &str) -> Option<Arc<dyn ActionHandler>> {
         self.handlers.get(handler_id).cloned()
     }
 
+    /// Return all registered `handler_id`s in deterministic sorted order.
     pub fn handler_ids(&self) -> Vec<String> {
         self.handlers.keys().cloned().collect()
     }
@@ -342,6 +350,7 @@ impl ActionHandler for WebhookActionHandler {
 pub struct EscalateHandler(WebhookActionHandler);
 
 impl EscalateHandler {
+    /// Construct an escalation handler logging locally and optionally POSTing signed dispatches to `webhook_url`.
     pub fn new(webhook_url: Option<String>) -> Self {
         Self(WebhookActionHandler::new(
             Some("HUMAN ESCALATION dispatched"),
@@ -366,6 +375,7 @@ impl ActionHandler for EscalateHandler {
 pub struct SanctionHandler(WebhookActionHandler);
 
 impl SanctionHandler {
+    /// Construct a sanction handler logging locally and optionally POSTing signed dispatches to `webhook_url`.
     pub fn new(webhook_url: Option<String>) -> Self {
         Self(WebhookActionHandler::new(
             Some("SANCTION enforcement hook dispatched"),
@@ -386,10 +396,11 @@ impl ActionHandler for SanctionHandler {
     }
 }
 
-/// Generic idempotent HTTP webhook handler for external domain actions (`external.webhook_or_handler`).
+/// Generic idempotent HTTP webhook handler for external domain actions (`std.external_handler`).
 pub struct HttpWebhookHandler(WebhookActionHandler);
 
 impl HttpWebhookHandler {
+    /// Construct a redirect-disabled webhook handler targeting `url` with `X-Governor-Command-Id` idempotency.
     pub fn new(url: impl Into<String>) -> Self {
         Self(WebhookActionHandler::new(
             None,

@@ -1,4 +1,7 @@
 //! `std.register_agent` — agent-governed registration with non-`JuryPool` `allowed_groups` guardrail.
+//!
+//! Validates candidate keys against pinned signature schemes at proposal time and enforces
+//! `IsolatedFrom` and non-`JuryPool` group constraints; execution-time conflicts emit a `HumanAlert`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +14,7 @@ use governor_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Plugin identifier for [`RegisterAgentActionModule`] (`"std.register_agent"`).
 pub const ACTION_REGISTER_AGENT: &str = "std.register_agent";
 
 /// Per-action config for `std.register_agent`.
@@ -23,6 +27,7 @@ pub struct RegisterAgentActionConfig {
 }
 
 impl RegisterAgentActionConfig {
+    /// Encode a [`PluginSpec`] targeting [`ACTION_REGISTER_AGENT`].
     pub fn spec(allowed_groups: BTreeSet<GroupId>) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(ACTION_REGISTER_AGENT, &Self { allowed_groups })
     }

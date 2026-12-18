@@ -1,4 +1,9 @@
 //! Standard library [`governor_core::ProposalGuard`] implementations.
+//!
+//! Includes:
+//! - [`active_cap`] (`std.active_proposal_cap`) — caps concurrent `PENDING` proposals per proposer.
+//! - [`dedup`] (`std.dedup_key`) — blocks duplicate concurrent proposals over selected parameter fields.
+//! - [`cooldown`] (`std.cooldown_and_revisions`) — enforces post-failure cooldowns and `supersedes` revision waivers.
 
 pub mod active_cap;
 pub mod cooldown;

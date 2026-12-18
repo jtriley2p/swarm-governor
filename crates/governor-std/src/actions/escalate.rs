@@ -10,6 +10,7 @@ use governor_core::{
     from_canonical_cbor, to_canonical_cbor,
 };
 
+/// Plugin identifier for [`EscalateActionModule`] (`"std.escalate"`).
 pub const ACTION_ESCALATE: &str = "std.escalate";
 
 /// Optional proposal-routed human escalation [`ActionModule`].
@@ -17,6 +18,7 @@ pub const ACTION_ESCALATE: &str = "std.escalate";
 pub struct EscalateActionModule;
 
 impl EscalateActionModule {
+    /// Construct an empty [`PluginSpec`] referencing [`ACTION_ESCALATE`].
     pub fn action_spec() -> PluginSpec {
         PluginSpec::empty(ACTION_ESCALATE)
     }

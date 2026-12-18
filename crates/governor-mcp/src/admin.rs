@@ -1,8 +1,12 @@
-//! Human Operator / Auditor Admin HTTP router:
-//! - Streaming SSE event bus (`GET /admin/stream` with `Last-Event-ID` / `?after_seq=` catch-up)
-//! - Scale-safe paginated & summary endpoints (`/admin/org/summary`, `/admin/agents`,
-//!   `/admin/proposals`, `/admin/events`, `/admin/effects`, `/admin/alerts`)
-//! - Optional CORS allowlist (`--admin-cors-origin`) and built UI static hosting (`--ui-dir`).
+//! Human Operator / Auditor Admin HTTP router.
+//!
+//! Exposes a separate admin surface via [`build_admin_router`] and [`build_admin_router_with_config`]:
+//! - Real-time SSE stream (`GET /admin/stream`) with composite `Last-Event-ID` catch-up and resync signaling.
+//! - Paginated inspection endpoints (`/admin/health`, `/admin/org/summary`, `/admin/agents`,
+//!   `/admin/proposals`, `/admin/events`, `/admin/effects`, `/admin/state`, `/admin/checkpoints`,
+//!   `/admin/verify`, `/admin/alerts`, `/admin/revocations`) and `POST /admin/command` for `HumanRoot` commands.
+//! - Bearer-token auth, DNS-rebinding `Host` allowlist, optional CORS allowlist, security headers,
+//!   and optional static SPA UI hosting (`--ui-dir`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -60,8 +64,11 @@ fn is_within_escalation_window(ts: i64, now: i64, window_secs: u64) -> bool {
 /// Configuration options for the human operator / auditor admin HTTP router.
 #[derive(Clone, Default)]
 pub struct AdminRouterConfig {
+    /// Optional bearer token required on all `/admin/*` endpoints (compared in constant time).
     pub admin_token: Option<String>,
+    /// Explicit CORS origins allowed to call the admin API (wildcards `*` are ignored).
     pub cors_origins: Vec<String>,
+    /// Optional built web dashboard directory served as a fallback static SPA.
     pub ui_dir: Option<PathBuf>,
     /// Additional explicitly permitted `Host` header hostnames (beyond loopback defaults
     /// `localhost`, `127.0.0.1`, `::1`). Used to mitigate DNS rebinding attacks.

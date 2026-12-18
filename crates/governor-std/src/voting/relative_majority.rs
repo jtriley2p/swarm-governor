@@ -1,4 +1,8 @@
 //! `std.relative_majority` voting rule plugin.
+//!
+//! Accepts discrete `approve`, `reject`, and `abstain` ballots. Passes when quorum is met and
+//! `approve / (approve + reject)` satisfies `threshold` (strict `>` for `1/2`, inclusive `>=` for
+//! supermajorities). Supports both pass-side and fail-side early finalization.
 
 use std::collections::BTreeMap;
 
@@ -14,23 +18,29 @@ use super::{
     validate_majority_threshold,
 };
 
+/// Configuration for [`RelativeMajorityRule`] (`std.relative_majority`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelativeMajorityConfig {
+    /// Required share of `approve / (approve + reject)` (must be `>= 1/2`).
     pub threshold: Ratio,
+    /// Optional leaf-level participation quorum overriding `Constitution::default_quorum()`.
     #[serde(default)]
     pub quorum: Option<Ratio>,
 }
 
 impl RelativeMajorityConfig {
+    /// Construct a config with `threshold` and optional leaf `quorum`.
     pub fn new(threshold: Ratio, quorum: Option<Ratio>) -> Self {
         Self { threshold, quorum }
     }
 
+    /// Encode a [`PluginSpec`] targeting [`RULE_RELATIVE_MAJORITY`].
     pub fn spec(threshold: Ratio, quorum: Option<Ratio>) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(RULE_RELATIVE_MAJORITY, &Self { threshold, quorum })
     }
 
+    /// Validate that `threshold >= 1/2` and any `quorum` satisfies [`Ratio::validate`].
     pub fn validate(&self) -> Result<(), GovernorError> {
         validate_majority_threshold(RULE_RELATIVE_MAJORITY, self.threshold)?;
         if let Some(q) = self.quorum {

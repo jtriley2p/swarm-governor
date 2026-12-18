@@ -1,13 +1,9 @@
-//! Multiplexed host signer daemon (`governor signer`, §5.2):
-//! - Holds an in-memory ML-DSA-65 keypool (`InMemoryKeyBackend`) for tens to hundreds of agents.
-//! - Infers `agent_id` strictly from the transport boundary:
-//!   - Linux containers: per-agent Unix domain sockets (`{socket_dir}/{agent_id}.sock`).
-//!   - macOS / Docker Desktop / cross-VM fallback: localhost HTTP listener (`POST /mcp`)
-//!     with per-agent opaque local bearer token mapped strictly to `agent_id`.
-//! - Maintains a **dedicated upstream authenticated MCP session (`SigningClient`) per `agent_id`**.
-//! - Dynamically closes listeners/sessions and **zeroizes keys in RAM** on `Expel` revocation
-//!   (both via in-process lifecycle notices and reactively on `expelled: true` server responses),
-//!   and rotates keys + re-handshakes on `RotateAgentKey`.
+//! Multiplexed host signer daemon (`governor signer`).
+//!
+//! [`MultiplexedSigner`] holds an in-memory [`InMemoryKeyBackend`] for many agents, binds each
+//! caller's `AgentId` strictly at the transport boundary (per-agent Unix domain sockets or
+//! localhost HTTP bearer tokens), maintains a dedicated upstream [`SigningClient`] per agent, and
+//! immediately revokes listeners/sessions and zeroizes keys on `Expel` or reloads on key rotation.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -58,6 +54,8 @@ pub struct MultiplexedSigner {
 }
 
 impl MultiplexedSigner {
+    /// Construct a multiplexed signer targeting `server_url` with a pinned server verifying key
+    /// and shared in-RAM `keypool`.
     pub fn new(
         server_url: impl Into<String>,
         pinned_server_pubkey: PublicKey,
@@ -86,6 +84,7 @@ impl MultiplexedSigner {
         *self.socket_dir.write().unwrap() = Some(dir);
     }
 
+    /// Borrow the underlying in-memory keypool.
     pub fn keypool(&self) -> &Arc<InMemoryKeyBackend> {
         &self.keypool
     }
@@ -420,7 +419,7 @@ impl MultiplexedSigner {
 
     /// Handle `Expel` revocation immediately: close socket listener, remove socket file,
     /// invalidate bearer token and upstream session, **zeroize key in RAM**, and remove/zeroize
-    /// the agent's on-disk key file if an on-disk keys directory is configured (§5.2).
+    /// the agent's on-disk key file if an on-disk keys directory is configured.
     pub fn revoke_and_zeroize_agent(&self, agent_id: &AgentId) -> McpResult<bool> {
         let removed_agent = self.agents.write().unwrap().remove(agent_id);
         let key_removed = self.keypool.remove_and_zeroize_agent_key(agent_id)?;

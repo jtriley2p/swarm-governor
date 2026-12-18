@@ -1,4 +1,10 @@
-//! Standard library of built-in [`VotingRulePlugin`] implementations.
+//! Standard library [`governor_core::VotingRulePlugin`] implementations and shared [`WeightedTally`].
+//!
+//! Includes:
+//! - [`relative_majority`] (`std.relative_majority`) — majority/supermajority over cast `approve`/`reject`.
+//! - [`absolute_threshold`] (`std.absolute_threshold`) — `approve` weight vs. total eligible weight.
+//! - [`consensus`] (`std.consensus`) — `support`/`stand_aside`/`block` with optional quorum & `min_support`.
+//! - [`sociocracy`] (`std.sociocracy`) — lazy-consensus `consent`/`paramount_objection`.
 
 pub mod absolute_threshold;
 pub mod consensus;
@@ -18,15 +24,24 @@ pub use consensus::{ConsensusConfig, ConsensusRule};
 pub use relative_majority::{RelativeMajorityConfig, RelativeMajorityRule};
 pub use sociocracy::{SociocracyConfig, SociocracyRule};
 
+/// Plugin identifier for [`RelativeMajorityRule`] (`"std.relative_majority"`).
 pub const RULE_RELATIVE_MAJORITY: &str = "std.relative_majority";
+/// Plugin identifier for [`AbsoluteThresholdRule`] (`"std.absolute_threshold"`).
 pub const RULE_ABSOLUTE_THRESHOLD: &str = "std.absolute_threshold";
+/// Plugin identifier for [`ConsensusRule`] (`"std.consensus"`).
 pub const RULE_CONSENSUS: &str = "std.consensus";
+/// Plugin identifier for [`SociocracyRule`] (`"std.sociocracy"`).
 pub const RULE_SOCIOCRACY: &str = "std.sociocracy";
 
+/// Block-driven failure code emitted by [`ConsensusRule`] on a `block` ballot.
 pub const FAILURE_BLOCK: &str = "block";
+/// Block-driven failure code emitted by [`SociocracyRule`] on a `paramount_objection` ballot.
 pub const FAILURE_PARAMOUNT_OBJECTION: &str = "paramount_objection";
+/// Non-blocking failure code when approval weight fails to meet the rule's threshold.
 pub const FAILURE_THRESHOLD_NOT_MET: &str = "threshold_not_met";
+/// Non-blocking failure code when cast weight fails to meet the rule's quorum.
 pub const FAILURE_NO_QUORUM: &str = "no_quorum";
+/// Non-blocking failure code when [`ConsensusRule`] `support` weight fails to meet `min_support`.
 pub const FAILURE_INSUFFICIENT_SUPPORT: &str = "insufficient_support";
 
 /// Shared exact integer tally accumulator for all four standard voting rules
@@ -46,6 +61,7 @@ pub struct WeightedTally {
 }
 
 impl WeightedTally {
+    /// Initialize a zeroed tally for a leaf with total snapshotted `eligible_weight`.
     pub const fn new(eligible_weight: u128) -> Self {
         Self {
             block_count: 0,
@@ -56,6 +72,7 @@ impl WeightedTally {
         }
     }
 
+    /// Initialize a zeroed tally by checked-summing all voter weights in `weights`.
     pub fn from_weights(weights: &BTreeMap<AgentId, Weight>) -> Result<Self, GovernorError> {
         let mut eligible_weight: u128 = 0;
         for w in weights.values() {
@@ -66,20 +83,24 @@ impl WeightedTally {
         Ok(Self::new(eligible_weight))
     }
 
+    /// Encode this tally into canonical CBOR bytes.
     pub fn to_bytes(&self) -> Result<CanonicalBytes, GovernorError> {
         Ok(CanonicalBytes(to_canonical_cbor(self)?))
     }
 
+    /// Decode a canonical CBOR tally produced by [`Self::to_bytes`].
     pub fn from_bytes(bytes: &CanonicalBytes) -> Result<Self, GovernorError> {
         from_canonical_cbor(bytes.as_slice())
     }
 
+    /// Remaining uncast eligible weight (`eligible_weight - cast_weight`).
     pub fn uncast_weight(&self) -> Result<u128, GovernorError> {
         self.eligible_weight
             .checked_sub(self.cast_weight)
             .ok_or(GovernorError::ArithmeticOverflow)
     }
 
+    /// Checked-add `w` to `cast_weight`, failing if it would exceed `eligible_weight`.
     pub fn add_cast(&mut self, w: u128) -> Result<(), GovernorError> {
         self.cast_weight = self
             .cast_weight
@@ -91,6 +112,7 @@ impl WeightedTally {
         Ok(())
     }
 
+    /// Checked-add `w` to `approve_weight`.
     pub fn add_approve(&mut self, w: u128) -> Result<(), GovernorError> {
         self.approve_weight = self
             .approve_weight
@@ -99,6 +121,7 @@ impl WeightedTally {
         Ok(())
     }
 
+    /// Checked-add `w` to `reject_weight`.
     pub fn add_reject(&mut self, w: u128) -> Result<(), GovernorError> {
         self.reject_weight = self
             .reject_weight
@@ -107,6 +130,7 @@ impl WeightedTally {
         Ok(())
     }
 
+    /// Increment `block_count` by 1 with overflow checking.
     pub fn add_block(&mut self) -> Result<(), GovernorError> {
         self.block_count = self
             .block_count

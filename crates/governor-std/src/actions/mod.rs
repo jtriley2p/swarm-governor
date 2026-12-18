@@ -1,4 +1,11 @@
 //! Standard library [`governor_core::ActionModule`] implementations.
+//!
+//! Includes:
+//! - [`sanction`] (`std.sanction`) — graduated sanctions (`admonish`, `suspend`, `expel`) with strike auto-expulsion.
+//! - [`register_agent`] (`std.register_agent`) — agent-governed registration restricted to non-`JuryPool` allowlists.
+//! - [`escalate`] (`std.escalate`) — proposal-routed human escalations sharing the kernel rate limit.
+//! - [`typed_kv`] (`std.typed_kv`) — schema-bounded operational key-value store with provenance tracking.
+//! - [`external`] (`std.external_handler`) — emits `Effect::DispatchAction` for static external webhooks/handlers.
 
 pub mod escalate;
 pub mod external;

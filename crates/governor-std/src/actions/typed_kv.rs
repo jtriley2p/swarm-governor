@@ -1,7 +1,8 @@
 //! `std.typed_kv` — constitutionally declared, schema-bounded operational key-value store.
 //!
-//! Replaces hardcoded `OperationalParams` (`banned_keywords`, `operational_rules`,
-//! `default_proposal_ttl_secs`, etc.) with a generic, typed, bounded KV module.
+//! Declares typed keys (`u64`, `bool`, `string`, `string_list`) and bounds in genesis config,
+//! restricts mutations per action via `allowed_keys`, and tracks per-key/per-list-item proposal
+//! provenance so `auditor_only` and `IsolatedFrom` values stay redacted in agent projections.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,26 +13,36 @@ use governor_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Plugin identifier for [`TypedKvActionModule`] (`"std.typed_kv"`).
 pub const ACTION_TYPED_KV: &str = "std.typed_kv";
 
 /// Supported typed key schemas inside `std.typed_kv`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypedKvKeyType {
+    /// Unsigned 64-bit integer with optional inclusive `[min, max]` bounds.
     U64 {
+        /// Optional inclusive lower bound.
         #[serde(default)]
         min: Option<u64>,
+        /// Optional inclusive upper bound.
         #[serde(default)]
         max: Option<u64>,
     },
+    /// Boolean flag.
     Bool,
+    /// UTF-8 string bounded by `max_bytes` (or `PayloadCaps::max_summary_bytes`).
     String {
+        /// Optional byte-length cap override.
         #[serde(default)]
         max_bytes: Option<usize>,
     },
+    /// Set-like list of non-empty strings mutated via `add`, `remove`, or `clear`.
     StringList {
+        /// Optional maximum element count override.
         #[serde(default)]
         max_items: Option<usize>,
+        /// Optional per-element byte-length cap override.
         #[serde(default)]
         max_item_bytes: Option<usize>,
     },
@@ -41,13 +52,18 @@ pub enum TypedKvKeyType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TypedKvValue {
+    /// Unsigned 64-bit integer value.
     U64(u64),
+    /// Boolean value.
     Bool(bool),
+    /// UTF-8 string value.
     String(String),
+    /// Ordered list of unique non-empty strings.
     StringList(Vec<String>),
 }
 
 impl TypedKvValue {
+    /// Convert this typed KV value into a float-free [`CanonicalValue`].
     pub fn to_canonical_value(&self) -> CanonicalValue {
         match self {
             Self::U64(v) => CanonicalValue::Int(i128::from(*v)),
@@ -59,6 +75,7 @@ impl TypedKvValue {
         }
     }
 
+    /// Return the inner `u64` if this is [`TypedKvValue::U64`].
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::U64(v) => Some(*v),
@@ -66,6 +83,7 @@ impl TypedKvValue {
         }
     }
 
+    /// Return the inner `bool` if this is [`TypedKvValue::Bool`].
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
@@ -73,6 +91,7 @@ impl TypedKvValue {
         }
     }
 
+    /// Return the inner string slice if this is [`TypedKvValue::String`].
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
@@ -80,6 +99,7 @@ impl TypedKvValue {
         }
     }
 
+    /// Return the inner slice if this is [`TypedKvValue::StringList`].
     pub fn as_string_list(&self) -> Option<&[String]> {
         match self {
             Self::StringList(v) => Some(v.as_slice()),
@@ -92,8 +112,10 @@ impl TypedKvValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypedKvKeySpec {
+    /// Declared value type and optional bounds.
     #[serde(rename = "type")]
     pub ty: TypedKvKeyType,
+    /// Genesis initial value (validated against `ty` and constitutional `PayloadCaps`).
     pub initial: TypedKvValue,
 }
 
@@ -101,10 +123,12 @@ pub struct TypedKvKeySpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypedKvGenesisConfig {
+    /// Declared keys mapped to their schema and initial value.
     pub keys: BTreeMap<String, TypedKvKeySpec>,
 }
 
 impl TypedKvGenesisConfig {
+    /// Encode this genesis config as canonical CBOR bytes.
     pub fn to_bytes(&self) -> Result<CanonicalBytes, GovernorError> {
         Ok(CanonicalBytes(to_canonical_cbor(self)?))
     }
@@ -144,6 +168,7 @@ impl TypedKvGenesisConfig {
         Ok(())
     }
 
+    /// Validate structure and all initial values against explicit bounds and `caps`.
     pub fn validate(&self, caps: &PayloadCaps) -> Result<(), GovernorError> {
         self.validate_structure()?;
         for (name, spec) in &self.keys {
@@ -157,10 +182,12 @@ impl TypedKvGenesisConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypedKvActionConfig {
+    /// Non-empty subset of genesis keys that this action is authorized to mutate.
     pub allowed_keys: BTreeSet<String>,
 }
 
 impl TypedKvActionConfig {
+    /// Encode a [`PluginSpec`] targeting [`ACTION_TYPED_KV`].
     pub fn spec(allowed_keys: BTreeSet<String>) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(ACTION_TYPED_KV, &Self { allowed_keys })
     }
@@ -169,7 +196,9 @@ impl TypedKvActionConfig {
 /// Persistent state stored under `State.module_state["std.typed_kv"]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedKvState {
+    /// Immutable key schemas initialized from genesis config.
     pub schema: BTreeMap<String, TypedKvKeyType>,
+    /// Current runtime values keyed by key name.
     pub values: BTreeMap<String, TypedKvValue>,
     /// Originating proposal ID for the latest mutation of each key (omitted for genesis defaults).
     #[serde(default)]

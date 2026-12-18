@@ -1,9 +1,13 @@
-//! Cryptographic key management (`KeyBackend` trait, `FileKeyBackend`, `InMemoryKeyBackend`),
-//! `ML-DSA-65`, `SLH-DSA-SHA2-128s`, and `ECDSA P-384` signing helpers, and runtime cryptographic envelopes:
-//! - Session auth challenge-response (`governor.session_auth.v1`)
-//! - Agent-scoped checkpoint header (`governor.agent_checkpoint.v1`)
-//! - Action dispatch proof (`governor.dispatch_proof.v1`)
-//! - Expel revocation receipt (`governor.revocation_receipt.v1`)
+//! Host-side key management, zeroizing signing seeds, and protocol cryptographic envelopes.
+//!
+//! Abstracts storage behind [`KeyBackend`] ([`FileKeyBackend`] with `0600` atomic writes and
+//! [`InMemoryKeyBackend`] with explicit zeroization), supports `ML-DSA-65` ([`MlDsa65Seed`]),
+//! `SLH-DSA-SHA2-128s` ([`SlhDsaSeed`]), and `ECDSA P-384` ([`EcdsaP384Seed`]) via
+//! [`SigningKeySeed`], and defines domain-separated signing envelopes:
+//! - Session auth challenge-response ([`SESSION_AUTH_DOMAIN`])
+//! - Agent checkpoint header ([`AgentCheckpointHeader`])
+//! - Action dispatch proof ([`DispatchProof`])
+//! - Expel revocation receipt ([`RevocationReceipt`])
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -28,9 +32,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{McpError, McpResult};
 
+/// Domain separator for agent MCP session authentication signatures.
 pub const SESSION_AUTH_DOMAIN: &str = "governor.session_auth.v1";
+/// Domain separator for compact server-signed [`AgentCheckpointHeader`]s.
 pub const AGENT_CHECKPOINT_DOMAIN: &str = "governor.agent_checkpoint.v1";
+/// Domain separator for server-signed [`DispatchProof`]s attached to outbox commands.
 pub const DISPATCH_PROOF_DOMAIN: &str = "governor.dispatch_proof.v1";
+/// Domain separator for server-signed [`RevocationReceipt`]s emitted on `Expel`.
 pub const REVOCATION_RECEIPT_DOMAIN: &str = "governor.revocation_receipt.v1";
 
 /// Fill a buffer using the OS CSPRNG (`getrandom`).
@@ -47,24 +55,29 @@ pub struct MlDsa65Seed {
 }
 
 impl MlDsa65Seed {
+    /// Generate a fresh random 32-byte seed using the OS CSPRNG.
     pub fn generate() -> McpResult<Self> {
         Ok(Self {
             seed: random_bytes::<32>()?,
         })
     }
 
+    /// Construct from an existing 32-byte seed.
     pub fn from_bytes(seed: [u8; 32]) -> Self {
         Self { seed }
     }
 
+    /// Borrow the raw 32-byte seed.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.seed
     }
 
+    /// Derive the expanded ML-DSA-65 signing key from this seed.
     pub fn signing_key(&self) -> MlSigningKey<MlDsa65> {
         MlSigningKey::<MlDsa65>::from_seed(&Seed::from(self.seed))
     }
 
+    /// Derive the tagged [`PublicKey`] (`ml-dsa-65`).
     pub fn public_key(&self) -> PublicKey {
         PublicKey::new(
             ALG_ML_DSA_65,
@@ -72,10 +85,12 @@ impl MlDsa65Seed {
         )
     }
 
+    /// Sign arbitrary message bytes with ML-DSA-65.
     pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
         self.signing_key().sign(msg).encode().to_vec()
     }
 
+    /// Sign `cmd` in place over [`command_signing_bytes`].
     pub fn sign_command(&self, cmd: &mut SignedCommand) -> McpResult<()> {
         let msg = command_signing_bytes(cmd)?;
         cmd.author_sig = Signature::new(ALG_ML_DSA_65, self.sign_raw(&msg));
@@ -92,6 +107,7 @@ pub struct SlhDsaSeed {
 }
 
 impl SlhDsaSeed {
+    /// Generate a fresh random 48-byte seed triple using the OS CSPRNG.
     pub fn generate() -> McpResult<Self> {
         Ok(Self {
             sk_seed: random_bytes::<16>()?,
@@ -100,6 +116,7 @@ impl SlhDsaSeed {
         })
     }
 
+    /// Construct from explicit `(sk_seed, sk_prf, pk_seed)` 16-byte components.
     pub fn from_parts(sk_seed: [u8; 16], sk_prf: [u8; 16], pk_seed: [u8; 16]) -> Self {
         Self {
             sk_seed,
@@ -108,6 +125,7 @@ impl SlhDsaSeed {
         }
     }
 
+    /// Serialize the seed triple as `sk_seed || sk_prf || pk_seed` (48 bytes).
     pub fn to_bytes(&self) -> [u8; 48] {
         let mut out = [0u8; 48];
         out[0..16].copy_from_slice(&self.sk_seed);
@@ -116,6 +134,7 @@ impl SlhDsaSeed {
         out
     }
 
+    /// Deserialize from a 48-byte `sk_seed || sk_prf || pk_seed` slice.
     pub fn from_bytes(bytes: &[u8]) -> McpResult<Self> {
         if bytes.len() != 48 {
             return Err(McpError::Key(format!(
@@ -136,18 +155,22 @@ impl SlhDsaSeed {
         })
     }
 
+    /// Derive the expanded SLH-DSA-SHA2-128s signing key.
     pub fn signing_key(&self) -> SlhSigningKey<Sha2_128s> {
         SlhSigningKey::<Sha2_128s>::slh_keygen_internal(&self.sk_seed, &self.sk_prf, &self.pk_seed)
     }
 
+    /// Derive the tagged [`PublicKey`] (`slh-dsa-sha2-128s`).
     pub fn public_key(&self) -> PublicKey {
         PublicKey::new(ALG_SLH_DSA, self.signing_key().verifying_key().to_vec())
     }
 
+    /// Sign arbitrary message bytes with SLH-DSA-SHA2-128s.
     pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
         self.signing_key().sign(msg).to_vec()
     }
 
+    /// Sign `cmd` in place over [`command_signing_bytes`].
     pub fn sign_command(&self, cmd: &mut SignedCommand) -> McpResult<()> {
         let msg = command_signing_bytes(cmd)?;
         cmd.author_sig = Signature::new(ALG_SLH_DSA, self.sign_raw(&msg));
@@ -173,6 +196,7 @@ impl EcdsaP384Seed {
         }
     }
 
+    /// Validate and construct from a 48-byte big-endian private scalar in `[1, n - 1]`.
     pub fn from_bytes(bytes: &[u8]) -> McpResult<Self> {
         if bytes.len() != 48 {
             return Err(McpError::Key(format!(
@@ -188,10 +212,12 @@ impl EcdsaP384Seed {
         Ok(Self { scalar })
     }
 
+    /// Borrow the raw 48-byte private scalar.
     pub fn as_bytes(&self) -> &[u8; 48] {
         &self.scalar
     }
 
+    /// Derive the `p384` ECDSA signing key.
     pub fn signing_key(&self) -> P384SigningKey {
         P384SigningKey::from_slice(&self.scalar)
             .expect("EcdsaP384Seed scalar validated at construction")
@@ -216,6 +242,7 @@ impl EcdsaP384Seed {
         sig.normalize_s().to_bytes().to_vec()
     }
 
+    /// Sign `cmd` in place over [`command_signing_bytes`].
     pub fn sign_command(&self, cmd: &mut SignedCommand) -> McpResult<()> {
         let msg = command_signing_bytes(cmd)?;
         cmd.author_sig = Signature::new(ALG_ECDSA_P384, self.sign_raw(&msg));
@@ -226,8 +253,11 @@ impl EcdsaP384Seed {
 /// Algorithm-tagged zeroizing signing key seed supporting ML-DSA-65, SLH-DSA, and ECDSA P-384.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub enum SigningKeySeed {
+    /// Post-quantum operational key (`Agent` / `ServerOperational`).
     MlDsa65(MlDsa65Seed),
+    /// Post-quantum long-lived root/checkpoint key (`HumanRoot` / `ServerCheckpoint`).
     SlhDsa(SlhDsaSeed),
+    /// Lightweight NIST P-384 ECDSA key (permitted for all key roles).
     EcdsaP384(EcdsaP384Seed),
 }
 
@@ -250,6 +280,7 @@ impl From<EcdsaP384Seed> for SigningKeySeed {
 }
 
 impl SigningKeySeed {
+    /// Canonical algorithm identifier for this seed variant.
     pub fn alg_name(&self) -> &'static str {
         match self {
             Self::MlDsa65(_) => ALG_ML_DSA_65,
@@ -258,14 +289,17 @@ impl SigningKeySeed {
         }
     }
 
+    /// Returns `true` if this algorithm is permitted for `Agent` and `ServerOperational` roles.
     pub fn is_operational_alg(&self) -> bool {
         matches!(self, Self::MlDsa65(_) | Self::EcdsaP384(_))
     }
 
+    /// Returns `true` if this algorithm is permitted for `HumanRoot` and `ServerCheckpoint` roles.
     pub fn is_root_or_checkpoint_alg(&self) -> bool {
         matches!(self, Self::SlhDsa(_) | Self::EcdsaP384(_))
     }
 
+    /// Derive the tagged [`PublicKey`] corresponding to this seed.
     pub fn public_key(&self) -> PublicKey {
         match self {
             Self::MlDsa65(s) => s.public_key(),
@@ -274,6 +308,7 @@ impl SigningKeySeed {
         }
     }
 
+    /// Sign arbitrary message bytes using this seed's algorithm.
     pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
         match self {
             Self::MlDsa65(s) => s.sign_raw(msg),
@@ -282,6 +317,7 @@ impl SigningKeySeed {
         }
     }
 
+    /// Sign `cmd` in place over [`command_signing_bytes`].
     pub fn sign_command(&self, cmd: &mut SignedCommand) -> McpResult<()> {
         match self {
             Self::MlDsa65(s) => s.sign_command(cmd),
@@ -363,18 +399,28 @@ pub fn format_server_pubkey_file(pk: &PublicKey) -> String {
 
 /// Pluggable host-side key storage backend (abstracts file store, in-memory pool, or future KMS/HSM).
 pub trait KeyBackend: Send + Sync {
+    /// Load the operational signing seed for `agent_id`.
     fn get_agent_key(&self, agent_id: &AgentId) -> McpResult<SigningKeySeed>;
+    /// Store or replace the operational signing seed for `agent_id`.
     fn set_agent_key(&self, agent_id: &AgentId, seed: SigningKeySeed) -> McpResult<()>;
+    /// Remove and zeroize the signing seed for `agent_id`, returning `true` if one existed.
     fn remove_and_zeroize_agent_key(&self, agent_id: &AgentId) -> McpResult<bool>;
+    /// Return all agent IDs currently stored in this backend in sorted order.
     fn list_agents(&self) -> McpResult<Vec<AgentId>>;
 
+    /// Load the server operational signing seed (`server_pubkey`).
     fn get_server_operational_key(&self) -> McpResult<SigningKeySeed>;
+    /// Store or replace the server operational signing seed.
     fn set_server_operational_key(&self, seed: SigningKeySeed) -> McpResult<()>;
 
+    /// Load the server checkpoint signing seed (`server_checkpoint_pubkey`).
     fn get_server_checkpoint_key(&self) -> McpResult<SigningKeySeed>;
+    /// Store or replace the server checkpoint signing seed.
     fn set_server_checkpoint_key(&self, seed: SigningKeySeed) -> McpResult<()>;
 
+    /// Load the `HumanRoot` signing seed for `key_id`.
     fn get_human_root_key(&self, key_id: &KeyId) -> McpResult<SigningKeySeed>;
+    /// Store or replace the `HumanRoot` signing seed for `key_id`.
     fn set_human_root_key(&self, key_id: &KeyId, seed: SigningKeySeed) -> McpResult<()>;
 }
 
@@ -388,6 +434,7 @@ pub struct InMemoryKeyBackend {
 }
 
 impl InMemoryKeyBackend {
+    /// Create an empty in-memory keypool.
     pub fn new() -> Self {
         Self::default()
     }
@@ -570,6 +617,7 @@ pub struct FileKeyBackend {
 }
 
 impl FileKeyBackend {
+    /// Initialize (creating `0700` `agents/` and `roots/` subdirectories on Unix) a file key store at `root_dir`.
     pub fn new(root_dir: impl Into<PathBuf>) -> McpResult<Self> {
         let root_dir = root_dir.into();
         for dir in [&root_dir, &root_dir.join("agents"), &root_dir.join("roots")] {
@@ -598,6 +646,7 @@ impl FileKeyBackend {
         Self::read_root_or_checkpoint_seed(&path, "human root key").map(Some)
     }
 
+    /// Borrow the root directory path of this key store.
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
     }
@@ -978,7 +1027,7 @@ pub fn verify_session_auth(
     )
 }
 
-/// Verify an agent session-auth signature using the [`SignatureScheme`]s registered on `engine`.
+/// Verify an agent session-auth signature using the [`governor_core::SignatureScheme`]s registered on `engine`.
 pub fn verify_session_auth_with_engine(
     engine: &GovernorEngine,
     agent_id: &AgentId,
@@ -997,12 +1046,16 @@ pub fn verify_session_auth_with_engine(
     )
 }
 
-/// Compact agent-scoped checkpoint header (§6.2) — omits `covers_seq` and raw `seq`!
+/// Compact agent-scoped checkpoint header — intentionally omits `covers_seq` and raw ledger `seq`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCheckpointHeader {
+    /// Monotonic checkpoint identifier (`0` for Genesis bootstrap, `1..` thereafter).
     pub checkpoint_id: u64,
+    /// Lowercase hex 32-byte checkpoint hash bound into outgoing `SignedCommand.recent_checkpoint`.
     pub checkpoint_hash_hex: String,
+    /// Unix timestamp (seconds) of the checkpoint event.
     pub timestamp: i64,
+    /// Hex-encoded server operational signature over [`AGENT_CHECKPOINT_DOMAIN`].
     pub signature_hex: String,
 }
 
@@ -1028,6 +1081,7 @@ impl AgentCheckpointHeader {
         }
     }
 
+    /// Sign a compact agent checkpoint header using the server operational key.
     pub fn sign(
         checkpoint_id: u64,
         checkpoint_hash: Hash,
@@ -1046,6 +1100,7 @@ impl AgentCheckpointHeader {
         })
     }
 
+    /// Decode `checkpoint_hash_hex` into its raw 32-byte [`type@Hash`].
     pub fn checkpoint_hash(&self) -> McpResult<Hash> {
         decode_hash32(&self.checkpoint_hash_hex)
     }
@@ -1062,7 +1117,7 @@ impl AgentCheckpointHeader {
         )
     }
 
-    /// Verify locally against `server_pubkey` using the [`SignatureScheme`]s registered on `engine`.
+    /// Verify locally against `server_pubkey` using the [`governor_core::SignatureScheme`]s registered on `engine`.
     pub fn verify_with(&self, server_pubkey: &PublicKey, engine: &GovernorEngine) -> McpResult<()> {
         let hash = self.checkpoint_hash()?;
         verify_cbor_operational(
@@ -1105,10 +1160,12 @@ impl AgentCheckpointHeader {
     }
 }
 
-/// Server-signed proof attached to an emitted `ActionCommand` at dispatch time (§7.2).
+/// Server-signed proof attached to an emitted `ActionCommand` at dispatch time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchProof {
+    /// Hex-encoded `state_root_hash` captured at `command.resolving_seq`.
     pub state_root_hash_hex: String,
+    /// Hex-encoded server operational signature over [`DISPATCH_PROOF_DOMAIN`].
     pub signature_hex: String,
 }
 
@@ -1139,6 +1196,7 @@ impl DispatchProof {
         }
     }
 
+    /// Sign a dispatch proof binding `cmd` and its resolving `state_root_hash` with `server_op_key`.
     pub fn sign(
         cmd: &governor_core::ActionCommand,
         state_root_hash: Hash,
@@ -1152,6 +1210,7 @@ impl DispatchProof {
         })
     }
 
+    /// Verify this proof against `cmd` and `server_pubkey` using standard schemes from `governor-std`.
     pub fn verify(
         &self,
         cmd: &governor_core::ActionCommand,
@@ -1167,6 +1226,7 @@ impl DispatchProof {
         )
     }
 
+    /// Verify this proof against `cmd` and `server_pubkey` using schemes registered on `engine`.
     pub fn verify_with(
         &self,
         cmd: &governor_core::ActionCommand,
@@ -1184,14 +1244,20 @@ impl DispatchProof {
     }
 }
 
-/// Optional server-signed revocation receipt / CRL entry emitted on `Expel` (§5.3).
+/// Server-signed revocation receipt / CRL entry emitted on `Expel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationReceipt {
+    /// Permanently expelled agent identifier.
     pub agent_id: AgentId,
+    /// Algorithm identifier of the revoked public key.
     pub pubkey_alg: String,
+    /// Hex-encoded bytes of the revoked public key.
     pub pubkey_hex: String,
+    /// Ledger sequence number of the expelling event.
     pub revoked_seq: u64,
+    /// Unix timestamp (seconds) of the expelling event.
     pub timestamp: i64,
+    /// Hex-encoded server operational signature over [`REVOCATION_RECEIPT_DOMAIN`].
     pub signature_hex: String,
 }
 
@@ -1205,6 +1271,7 @@ struct RevocationReceiptInput<'a> {
 }
 
 impl RevocationReceipt {
+    /// Sign a revocation receipt binding `(agent_id, pubkey, revoked_seq, timestamp)` with `server_op_key`.
     pub fn sign(
         agent_id: AgentId,
         pubkey: &PublicKey,
@@ -1232,6 +1299,7 @@ impl RevocationReceipt {
         })
     }
 
+    /// Verify this receipt against `server_pubkey` using standard schemes from `governor-std`.
     pub fn verify(&self, server_pubkey: &PublicKey) -> McpResult<()> {
         let pk_bytes = hex::decode(&self.pubkey_hex)
             .map_err(|e| McpError::Auth(format!("invalid revocation pubkey_hex: {e}")))?;
@@ -1251,6 +1319,7 @@ impl RevocationReceipt {
         )
     }
 
+    /// Verify this receipt against `server_pubkey` using schemes registered on `engine`.
     pub fn verify_with(&self, server_pubkey: &PublicKey, engine: &GovernorEngine) -> McpResult<()> {
         let pk_bytes = hex::decode(&self.pubkey_hex)
             .map_err(|e| McpError::Auth(format!("invalid revocation pubkey_hex: {e}")))?;

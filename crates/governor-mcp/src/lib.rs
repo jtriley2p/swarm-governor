@@ -1,5 +1,22 @@
-//! `governor-mcp` — Registry-driven MCP server, unified local PQC signer, persistent WAL ledger,
-//! YAML v2 constitution compiler, background scheduler, and action effect runtime for Swarm Governor.
+//! Authenticated MCP governance server, local signing proxy/daemon, persistent SQLite WAL ledger,
+//! YAML v2 constitution compiler, background scheduler, and action effect dispatcher for Swarm Governor.
+//!
+//! Agents never handle private keys, nonces, or raw ledger metadata; host-side signers
+//! ([`proxy`] or [`signer`]) bind transport identity via [`SigningClient`], authenticate with
+//! challenge-response signatures, sign mutations, and verify server checkpoints locally.
+//!
+//! # Modules
+//! - [`runtime`] — [`GovernorRuntime`] commit pipeline, sessions, scheduler, checkpoints, and dispatch recovery.
+//! - [`store`] — Append-only SQLite WAL [`EventStore`], staged outcomes, alerts, revocations, and verification.
+//! - [`keys`] — [`KeyBackend`] implementations, zeroizing key seeds, and signed protocol envelopes.
+//! - [`config`] — Float-free YAML v2 constitution compiler and workspace bootstrapper (`governor init`).
+//! - [`mcp`] — Agent-facing MCP JSON-RPC 2.0 handlers, auth endpoints, and wire schemas.
+//! - [`admin`] — Separate Human/Auditor HTTP API, SSE event stream, and optional static UI hosting.
+//! - [`projection`] — Secret-ballot, `auditor_only`, and `IsolatedFrom` agent status redaction and prompt framing.
+//! - [`evidence`] — Confined, digest-verified read-only evidence retrieval (`gov_fetch_evidence`).
+//! - [`dispatcher`] — Static [`HandlerRegistry`], retry backoff, and signed webhook dispatch.
+//! - [`client`], [`proxy`], [`signer`] — Host-side [`SigningClient`], stdio proxy, and multiplexed signer daemon.
+//! - [`error`] — Unified [`McpError`] and [`McpResult`].
 
 pub mod admin;
 pub mod client;

@@ -1,4 +1,7 @@
 //! `std.dedup_key` — prevents concurrent `PENDING` proposals with identical selected param values.
+//!
+//! Computes a canonical BLAKE3 key over `(action_type, selected_fields)` and tracks active keys in
+//! `State.module_state["guard.std.dedup_key"]`, releasing each key when its proposal resolves.
 
 use std::collections::BTreeMap;
 
@@ -10,6 +13,7 @@ use governor_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Plugin identifier for [`DedupKeyGuard`] (`"std.dedup_key"`).
 pub const GUARD_DEDUP_KEY: &str = "std.dedup_key";
 const STATE_KEY: &str = "guard.std.dedup_key";
 
@@ -17,10 +21,12 @@ const STATE_KEY: &str = "guard.std.dedup_key";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DedupKeyConfig {
+    /// Ordered list of `params_schema` field names hashed into the deduplication key.
     pub fields: Vec<String>,
 }
 
 impl DedupKeyConfig {
+    /// Encode a [`PluginSpec`] targeting [`GUARD_DEDUP_KEY`].
     pub fn spec(fields: Vec<String>) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(GUARD_DEDUP_KEY, &Self { fields })
     }
@@ -29,6 +35,7 @@ impl DedupKeyConfig {
 /// Persistent active-dedup-key map stored in `State.module_state["guard.std.dedup_key"]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DedupGuardState {
+    /// Currently active deduplication hashes mapped to their owning `PENDING` proposal ID.
     pub active_keys: BTreeMap<HashBytes, ProposalId>,
 }
 
@@ -64,6 +71,7 @@ pub fn compute_effective_dedup_key(
 pub struct DedupKeyGuard;
 
 impl DedupKeyGuard {
+    /// Read the current [`DedupGuardState`] from `State.module_state`.
     pub fn read_state(state: &State) -> Result<DedupGuardState, GovernorError> {
         match state.module_state_entry(STATE_KEY) {
             Some(bytes) => from_canonical_cbor(bytes.as_slice()),

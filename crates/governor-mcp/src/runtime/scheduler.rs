@@ -135,9 +135,14 @@ pub(super) fn stale_candidate(error: &McpError) -> bool {
 /// Summary of actions taken during a single `scheduler_tick`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerTickSummary {
+    /// Unexpected non-stale commit, evaluation, or alert failures encountered during the tick.
     pub failures: usize,
+    /// Number of expired agent suspensions lifted (`SuspensionLifted`).
     pub suspensions_lifted: usize,
+    /// Number of silent or sanctioned sortition jurors replaced (`JurorReplaced`).
     pub jurors_replaced: usize,
+    /// Number of expired proposal stages finalized (`ProposalExpired`).
     pub proposals_expired: usize,
+    /// Number of ledger checkpoints committed (`Checkpoint`).
     pub checkpoints_emitted: usize,
 }

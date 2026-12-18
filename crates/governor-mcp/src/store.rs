@@ -1,5 +1,10 @@
-//! Persistent append-only SQLite WAL event store, audit alert/CRL persistence,
-//! crash-recovery replay, and full linear hash-chain verification (`governor verify`).
+//! Persistent append-only SQLite WAL ledger ([`EventStore`]), audit tables, and offline verification.
+//!
+//! Stores canonical CBOR events in `events` alongside atomic side tables (`human_alerts`,
+//! `revocation_receipts`, and `staged_outcomes` for crash-safe action dispatch), supports
+//! read-only inspection via [`EventStore::open_read_only`], filtered pagination via
+//! [`EventStore::query_events`], and full chain/column/signature auditing via
+//! [`EventStore::verify_ledger`].
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -57,57 +62,87 @@ pub fn extract_event_proposal_id(event: &Event) -> Option<ProposalId> {
 /// Filter & pagination parameters for `EventStore::query_events`.
 #[derive(Debug, Clone, Default)]
 pub struct EventQuery {
+    /// Optional inclusive lower bound on `events.seq`.
     pub from_seq: Option<u64>,
+    /// Optional inclusive upper bound on `events.seq`.
     pub to_seq: Option<u64>,
+    /// Optional exact `EventKind` snake_case filter.
     pub kind: Option<String>,
+    /// Optional case-insensitive substring match against `events.author` (ignored if `author_exact` is set).
     pub author: Option<String>,
     /// Exact SQL `author = ?` match (uses `idx_events_author` and avoids substring collisions).
     pub author_exact: Option<String>,
+    /// Optional exact `ProposalId` filter (uses `idx_events_proposal_id` when available).
     pub proposal_id: Option<String>,
+    /// Page size (clamped to `1..=1000`).
     pub limit: usize,
+    /// When `true`, orders results newest-first (`seq DESC`); otherwise ascending (`seq ASC`).
     pub descending: bool,
 }
 
 /// Single page of filtered ledger events with total count and pagination flag.
 #[derive(Debug, Clone)]
 pub struct EventQueryResult {
+    /// Matched `(Event, event_hash)` pairs for this page.
     pub events: Vec<(Event, Hash)>,
+    /// Total number of events currently persisted in `events`.
     pub total_ledger_events: usize,
+    /// `true` if additional matching events exist beyond this page.
     pub has_more: bool,
 }
 
 /// Input record for inserting a `human_alerts` row atomically alongside a committed ledger event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewHumanAlert {
+    /// Machine-readable alert code.
     pub code: String,
+    /// Human-readable alert message.
     pub message: String,
+    /// Related proposal ID, if any.
     pub proposal_id: Option<ProposalId>,
+    /// Associated ledger sequence number.
     pub seq: u64,
+    /// Unix timestamp (seconds) when the alert was raised.
     pub created_at: i64,
 }
 
 /// Persisted operational alert raised for human operators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredHumanAlert {
+    /// Auto-incrementing SQLite row ID (used for SSE alert cursoring).
     pub id: i64,
+    /// Machine-readable alert code.
     pub code: String,
+    /// Human-readable alert message.
     pub message: String,
+    /// Related proposal ID, if any.
     pub proposal_id: Option<ProposalId>,
+    /// Associated ledger sequence number.
     pub seq: u64,
+    /// Unix timestamp (seconds) when the alert was raised.
     pub created_at: i64,
 }
 
 /// Summary produced by full linear hash-chain verification (`governor verify`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationReport {
+    /// Always `true` when [`EventStore::verify_ledger`] returns `Ok`.
     pub verified: bool,
+    /// Total number of verified events from Genesis `#0`.
     pub event_count: usize,
+    /// Sequence number of the verified chain tip.
     pub last_seq: u64,
+    /// Hex-encoded `event_hash` of the chain tip.
     pub head_hash_hex: String,
+    /// Hex-encoded deterministic [`State::state_root_hash`] at the chain tip.
     pub state_root_hash_hex: String,
+    /// Highest committed checkpoint ID in the verified ledger.
     pub last_checkpoint_id: u64,
+    /// Number of agents in `OrgGraph` after replay.
     pub agent_count: usize,
+    /// Total proposals (pending + archived) after replay.
     pub proposal_count: usize,
+    /// Unacknowledged outbox effects remaining after replay.
     pub pending_effects_count: usize,
 }
 

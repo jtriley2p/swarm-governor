@@ -1,5 +1,9 @@
 //! `std.sanction` — graduated sanctions (`admonish`, `suspend`, `expel`), strike auto-expulsion,
 //! and unconditional `target_agent` voter exclusion.
+//!
+//! Persists up to [`MAX_SANCTION_RECORDS`] recent [`SanctionRecord`] entries in
+//! `State.module_state["std.sanction"]` and emits `builtin.sanction` outbox commands (plus
+//! `Effect::RevokeAgent` on direct or strike-triggered expulsion).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,8 +15,11 @@ use governor_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Plugin identifier for [`SanctionActionModule`] (`"std.sanction"`).
 pub const ACTION_SANCTION: &str = "std.sanction";
+/// Default auto-expulsion strike threshold (`Some(3)`).
 pub const DEFAULT_MAX_STRIKES: Option<u32> = Some(3);
+/// Default inclusive `(min_secs, max_secs)` bounds on `suspend` duration (`(60, 86_400)`).
 pub const DEFAULT_SUSPEND_DURATION_BOUNDS: (u64, u64) = (60, 86_400);
 /// Maximum number of recent sanction audit records retained in `State.module_state["std.sanction"]`
 /// (full history remains permanently in the append-only event ledger).
@@ -30,12 +37,16 @@ const fn default_suspend_bounds() -> (u64, u64) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SanctionMode {
+    /// Record a formal warning and increment strikes (auto-expels if `max_strikes` reached).
     Admonish,
+    /// Increment strikes and suspend the agent for `duration_secs` (auto-expels if `max_strikes` reached).
     Suspend,
+    /// Permanently expel the agent and revoke its verifying key.
     Expel,
 }
 
 impl SanctionMode {
+    /// Parse a snake_case sanction mode string (`"admonish"`, `"suspend"`, `"expel"`).
     pub fn from_str_variant(s: &str) -> Result<Self, GovernorError> {
         match s {
             "admonish" => Ok(Self::Admonish),
@@ -47,6 +58,7 @@ impl SanctionMode {
         }
     }
 
+    /// Return the canonical snake_case mode name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Admonish => "admonish",
@@ -78,6 +90,7 @@ impl Default for SanctionGenesisConfig {
 }
 
 impl SanctionGenesisConfig {
+    /// Validate that `max_strikes` is `None` or `>= 1` and `0 < min <= max <= i64::MAX`.
     pub fn validate(&self) -> Result<(), GovernorError> {
         if let Some(0) = self.max_strikes {
             return Err(GovernorError::InvalidPluginConfig {
@@ -95,6 +108,7 @@ impl SanctionGenesisConfig {
         Ok(())
     }
 
+    /// Encode this genesis config as canonical CBOR bytes.
     pub fn to_bytes(&self) -> Result<CanonicalBytes, GovernorError> {
         Ok(CanonicalBytes(to_canonical_cbor(self)?))
     }
@@ -103,20 +117,30 @@ impl SanctionGenesisConfig {
 /// Public audit record of an applied graduated sanction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SanctionRecord {
+    /// Originating passed sanction proposal ID.
     pub proposal_id: ProposalId,
+    /// Sanctioned agent identifier.
     pub target_agent: AgentId,
+    /// Sanction mode requested by the proposal.
     pub mode: SanctionMode,
+    /// Suspension duration in seconds (`Some` only for [`SanctionMode::Suspend`]).
     pub duration_secs: Option<u64>,
+    /// Target agent's cumulative strike count after applying this sanction.
     pub strikes_after: u32,
+    /// `true` iff reaching `max_strikes` escalated an admonish/suspend into permanent expulsion.
     pub auto_expelled: bool,
+    /// Unix timestamp (seconds) when the sanction was applied.
     pub applied_at: i64,
+    /// Ledger sequence number of the resolving event (stripped from agent-facing projections).
     pub applied_seq: u64,
 }
 
 /// Persistent state stored under `State.module_state["std.sanction"]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SanctionModuleState {
+    /// Immutable genesis configuration active for this deployment.
     pub config: SanctionGenesisConfig,
+    /// Rolling audit window of recent applied sanctions (capped at [`MAX_SANCTION_RECORDS`]).
     pub records: Vec<SanctionRecord>,
 }
 

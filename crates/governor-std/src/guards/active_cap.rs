@@ -1,4 +1,6 @@
 //! `std.active_proposal_cap` — limits concurrent `PENDING` proposals per agent.
+//!
+//! Ignores `Policy::Immediate` actions (which never enter `pending_proposals`).
 
 use governor_core::{
     ActionSpec, ActionType, CanonicalBytes, CanonicalValue, Constitution, GovernorError,
@@ -7,7 +9,9 @@ use governor_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Plugin identifier for [`ActiveProposalCapGuard`] (`"std.active_proposal_cap"`).
 pub const GUARD_ACTIVE_PROPOSAL_CAP: &str = "std.active_proposal_cap";
+/// Default maximum concurrent `PENDING` proposals per agent (`5`).
 pub const DEFAULT_MAX_ACTIVE_PROPOSALS: u32 = 5;
 
 const fn default_max_active() -> u32 {
@@ -18,6 +22,7 @@ const fn default_max_active() -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveProposalCapConfig {
+    /// Maximum concurrent `PENDING` proposals permitted per proposer (must be `>= 1`).
     #[serde(default = "default_max_active")]
     pub max_active: u32,
 }
@@ -31,10 +36,12 @@ impl Default for ActiveProposalCapConfig {
 }
 
 impl ActiveProposalCapConfig {
+    /// Encode a [`PluginSpec`] targeting [`GUARD_ACTIVE_PROPOSAL_CAP`].
     pub fn spec(max_active: u32) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(GUARD_ACTIVE_PROPOSAL_CAP, &Self { max_active })
     }
 
+    /// Validate that `max_active >= 1`.
     pub fn validate(&self) -> Result<(), GovernorError> {
         if self.max_active == 0 {
             return Err(GovernorError::InvalidPluginConfig {

@@ -1,11 +1,14 @@
-//! `governor-std` — Standard library of deterministic governance plugins built on `governor-core`.
+//! Standard library of pure, deterministic governance plugins built on [`governor_core`].
 //!
-//! Includes:
-//! - **Signature schemes:** `ml-dsa-65` & `slh-dsa-sha2-128s` (feature `pqc`), `ecdsa-p384` (feature `ecdsa-p384`)
-//! - **Voting rules:** `std.relative_majority`, `std.absolute_threshold`, `std.consensus`, `std.sociocracy`
-//! - **Weight resolvers:** `std.authority_over` ([`AuthorityOverWeightResolver`]), plus `UniformWeightResolver`
-//! - **Action modules:** `std.sanction`, `std.register_agent`, `std.escalate`, `std.typed_kv`, `std.external_handler`
-//! - **Proposal guards:** `std.active_proposal_cap`, `std.dedup_key`, `std.cooldown_and_revisions`
+//! Wire all built-in plugins into a [`GovernorEngine`] via [`standard_engine`] or customize from
+//! [`standard_builder`], [`register_std`], [`register_std_plugins`], and [`register_std_signatures`].
+//!
+//! # Modules
+//! - [`signatures`] — `ml-dsa-65` & `slh-dsa-sha2-128s` (`pqc` feature), `ecdsa-p384` (`ecdsa-p384` feature).
+//! - [`weights`] — `std.authority_over` ([`AuthorityOverWeightResolver`]) and [`UniformWeightResolver`].
+//! - [`voting`] — `std.relative_majority`, `std.absolute_threshold`, `std.consensus`, `std.sociocracy`.
+//! - [`actions`] — `std.sanction`, `std.register_agent`, `std.escalate`, `std.typed_kv`, `std.external_handler`.
+//! - [`guards`] — `std.active_proposal_cap`, `std.dedup_key`, `std.cooldown_and_revisions`.
 
 pub mod actions;
 pub mod guards;

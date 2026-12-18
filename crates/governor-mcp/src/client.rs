@@ -1,10 +1,10 @@
-//! Unified host-side `SigningClient` shared by `governor proxy` and `governor signer` (§5.2, §6.2):
-//! - ML-DSA-65 challenge-response MCP session authentication
-//! - Per-agent serialized sequential nonce management + startup `last_nonce` recovery
-//! - Local ML-DSA-65 verification of `AgentCheckpointHeader` against the pinned `server_pubkey`
-//! - `recent_checkpoint` replay binding and canonical `SignedCommand` wrapping on mutations
-//! - Automatic folding of locally verified `governor_health` into `gov_status` responses
-//! - Automatic key reload & session re-handshake on `RotateAgentKey`
+//! Host-side [`SigningClient`] shared by `governor proxy` and `governor signer`.
+//!
+//! Manages one authenticated upstream MCP session per `AgentId`: performs cryptographic
+//! challenge-response handshakes, serializes sequential nonces with startup/error recovery,
+//! verifies piggybacked [`AgentCheckpointHeader`]s monotonically against the pinned server key,
+//! wraps mutation tool calls in canonical `SignedCommand` envelopes, and folds verified
+//! `governor_health` into `gov_status` responses.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -102,6 +102,8 @@ pub struct SigningClient {
 }
 
 impl SigningClient {
+    /// Construct a signing client for `agent_id` talking to `server_url`, pinning
+    /// `pinned_server_pubkey` for checkpoint and revocation-receipt verification.
     pub fn new(
         agent_id: AgentId,
         server_url: impl Into<String>,
@@ -135,6 +137,7 @@ impl SigningClient {
         self
     }
 
+    /// Borrow the bound [`AgentId`] for this signing client.
     pub fn agent_id(&self) -> &AgentId {
         &self.agent_id
     }

@@ -1,10 +1,9 @@
-//! Sequestered read-only evidence retrieval (`gov_fetch_evidence`, §7.3 & §8):
-//! - Strictly gated to currently eligible/seated `Active` voters on a `PENDING` proposal.
-//! - Confinement: canonical path-traversal & symlink guard for `--evidence-dir`,
-//!   SSRF-safe prefix & no-redirect confinement for `--evidence-base-url`.
-//! - Hard `max_evidence_bytes` size cap (rejects oversized blobs; never silently truncates).
-//! - Exact `BLAKE3` or `SHA-256` digest verification against `EvidenceRef.digest`.
-//! - Wraps untrusted URI, label, and fetched bytes in explicit untrusted-data framing.
+//! Sequestered read-only evidence retrieval (`gov_fetch_evidence`).
+//!
+//! [`EvidenceSource::fetch_for_voter`] enforces live voter eligibility on a `PENDING` proposal,
+//! strict path/URL confinement (TOCTOU-safe `openat(O_NOFOLLOW)` on Unix; prefix-confined,
+//! redirect-disabled HTTP), hard `max_evidence_bytes` limits without truncation, exact
+//! `BLAKE3`/`SHA-256` digest verification, and untrusted-data prompt framing.
 
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
@@ -25,18 +24,31 @@ use crate::projection::UntrustedText;
 /// Configured read-only evidence source for `governor serve`.
 #[derive(Debug, Clone)]
 pub enum EvidenceSource {
+    /// Evidence fetching disabled (`gov_fetch_evidence` is hidden from tools).
     None,
+    /// Confined local directory (`--evidence-dir`), canonicalized at startup.
     Directory(PathBuf),
-    HttpBaseUrl { base: Url, client: reqwest::Client },
+    /// Confined HTTP(S) prefix (`--evidence-base-url`) with redirects disabled.
+    HttpBaseUrl {
+        /// Normalized base URL ending with `/`.
+        base: Url,
+        /// Redirect-disabled HTTP client.
+        client: reqwest::Client,
+    },
 }
 
 /// Untrusted content body returned by `gov_fetch_evidence`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UntrustedEvidenceContent {
+    /// Always `true`, marking the payload as untrusted data.
     pub untrusted: bool,
+    /// Prompt-injection warning advising callers to treat content strictly as data.
     pub warning: String,
+    /// Content encoding (`"utf-8"` or `"base64"` for binary blobs).
     pub encoding: String,
+    /// Content wrapped inside escaped `<<<UNTRUSTED_EVIDENCE_DATA ...>>>` delimiters.
     pub delimited: String,
+    /// Raw UTF-8 text or standard base64-encoded bytes.
     pub content: String,
 }
 
@@ -78,18 +90,29 @@ pub fn sanitize_media_type(media_type: Option<&str>) -> Option<String> {
 /// from untrusted evidence fields and content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceFetchResponse {
+    /// Proposal to which the fetched `EvidenceRef` belongs.
     pub proposal_id: ProposalId,
+    /// Digest algorithm verified against the fetched bytes.
     pub digest_alg: DigestAlg,
+    /// Lowercase 64-char hex representation of the verified digest.
     pub digest_hex: String,
+    /// Always `true` on success, confirming cryptographic digest equality.
     pub digest_verified: bool,
+    /// Sanitized RFC 6838 MIME `type/subtype`, or `None` if absent/invalid.
     pub media_type: Option<String>,
+    /// Exact byte length of the verified artifact.
     pub byte_len: usize,
+    /// Framed untrusted URI from the proposal's `EvidenceRef`.
     pub untrusted_uri: UntrustedText,
+    /// Framed optional untrusted label from the proposal's `EvidenceRef`.
     pub untrusted_label: Option<UntrustedText>,
+    /// Framed digest-verified artifact content.
     pub untrusted_content: UntrustedEvidenceContent,
 }
 
 impl EvidenceSource {
+    /// Construct an [`EvidenceSource`] from mutually exclusive CLI options, canonicalizing
+    /// directories or validating HTTP(S) base URLs.
     pub fn from_options(
         evidence_dir: Option<PathBuf>,
         evidence_base_url: Option<String>,
@@ -147,6 +170,7 @@ impl EvidenceSource {
         }
     }
 
+    /// Returns `true` if a local directory or HTTP(S) base URL is configured.
     pub fn is_configured(&self) -> bool {
         !matches!(self, Self::None)
     }

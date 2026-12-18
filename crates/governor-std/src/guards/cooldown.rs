@@ -1,5 +1,9 @@
-//! `std.cooldown_and_revisions` — post-failure cooldown + `supersedes` revision waiver
-//! on `block_driven` failures.
+//! `std.cooldown_and_revisions` — post-failure cooldowns and `supersedes` revision waivers.
+//!
+//! Tracks per-`(proposer, action_type, dedup_key)` cooldowns in
+//! `State.module_state["guard.std.cooldown_and_revisions"]`. Non-blocking failures enforce strict
+//! unwaivable cooldowns; `block_driven` failures allow materially modified `supersedes` revisions
+//! within `revision_window_secs` and `max_revisions` without repeating ancestor `params_hash`es.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,11 +16,15 @@ use serde::{Deserialize, Serialize};
 
 use super::dedup::compute_effective_dedup_key;
 
+/// Plugin identifier for [`CooldownAndRevisionsGuard`] (`"std.cooldown_and_revisions"`).
 pub const GUARD_COOLDOWN_AND_REVISIONS: &str = "std.cooldown_and_revisions";
 const STATE_KEY: &str = "guard.std.cooldown_and_revisions";
 
+/// Default post-failure cooldown in seconds (`300s`).
 pub const DEFAULT_COOLDOWN_SECS: u64 = 300;
+/// Default maximum `supersedes` revision depth (`3`).
 pub const DEFAULT_MAX_REVISIONS: u32 = 3;
+/// Default post-failure window in seconds during which `supersedes` is accepted (`900s`).
 pub const DEFAULT_REVISION_WINDOW_SECS: u64 = 900;
 
 const fn default_cooldown_secs() -> u64 {
@@ -55,6 +63,7 @@ impl Default for CooldownAndRevisionsConfig {
 }
 
 impl CooldownAndRevisionsConfig {
+    /// Encode a [`PluginSpec`] targeting [`GUARD_COOLDOWN_AND_REVISIONS`].
     pub fn spec(
         cooldown_secs: u64,
         max_revisions: u32,
@@ -70,6 +79,7 @@ impl CooldownAndRevisionsConfig {
         )
     }
 
+    /// Validate that `cooldown_secs` and `revision_window_secs` fit within `i64::MAX`.
     pub fn validate(&self) -> Result<(), GovernorError> {
         if self.cooldown_secs > i64::MAX as u64 {
             return Err(GovernorError::InvalidPluginConfig {
@@ -90,35 +100,46 @@ impl CooldownAndRevisionsConfig {
 /// Key for tracking per-proposer post-failure cooldowns.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CooldownKey {
+    /// Proposing agent identifier.
     pub proposer: AgentId,
+    /// Action type that failed.
     pub action_type: ActionType,
+    /// Optional effective `std.dedup_key` hash scoping the cooldown.
     pub dedup_key: Option<HashBytes>,
 }
 
 /// Recorded active post-failure cooldown for a `(proposer, action_type, dedup_key)` tuple.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CooldownEntry {
+    /// Unix timestamp (seconds) until which non-waived resubmissions are rejected.
     pub until: i64,
+    /// Failed proposal ID that triggered this cooldown.
     pub source_proposal: ProposalId,
+    /// `true` iff `source_proposal` failed due to blocking/objection ballots.
     pub block_driven: bool,
 }
 
 /// Recorded active non-blocking post-failure cooldown (never waivable via `supersedes`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonBlockingCooldownEntry {
+    /// Unix timestamp (seconds) until which all resubmissions are rejected.
     pub until: i64,
+    /// Non-blocking failed proposal ID that triggered this cooldown.
     pub source_proposal: ProposalId,
 }
 
 /// Persistent state stored in `State.module_state["guard.std.cooldown_and_revisions"]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CooldownGuardState {
+    /// Active block-driven failure cooldowns (waivable by superseding `source_proposal`).
     pub failure_cooldowns: BTreeMap<CooldownKey, CooldownEntry>,
     /// Separate non-blocking failure cooldowns so a concurrent `block_driven` failure or
     /// superseding revision can never overwrite, shorten, or clear a non-blocking cooldown.
     #[serde(default)]
     pub non_blocking_cooldowns: BTreeMap<CooldownKey, NonBlockingCooldownEntry>,
+    /// Maps each already-superseded proposal ID to its direct superseding revision.
     pub superseded_by: BTreeMap<ProposalId, ProposalId>,
+    /// Tracks 1-based revision chain depth per superseding proposal ID.
     pub revision_depths: BTreeMap<ProposalId, u32>,
 }
 
@@ -127,6 +148,7 @@ pub struct CooldownGuardState {
 pub struct CooldownAndRevisionsGuard;
 
 impl CooldownAndRevisionsGuard {
+    /// Read the current [`CooldownGuardState`] from `State.module_state`.
     pub fn read_state(state: &State) -> Result<CooldownGuardState, GovernorError> {
         match state.module_state_entry(STATE_KEY) {
             Some(bytes) => from_canonical_cbor(bytes.as_slice()),

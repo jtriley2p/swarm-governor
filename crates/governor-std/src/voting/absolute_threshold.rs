@@ -1,4 +1,8 @@
 //! `std.absolute_threshold` voting rule plugin.
+//!
+//! Accepts discrete `approve`, `reject`, and `abstain` ballots. Passes when
+//! `approve / eligible_weight` satisfies `threshold` (strict `>` for `1/2`, inclusive `>=` above),
+//! treating both non-votes and `reject`/`abstain` as non-approving weight.
 
 use std::collections::BTreeMap;
 
@@ -13,21 +17,26 @@ use super::{
     FAILURE_THRESHOLD_NOT_MET, RULE_ABSOLUTE_THRESHOLD, WeightedTally, validate_majority_threshold,
 };
 
+/// Configuration for [`AbsoluteThresholdRule`] (`std.absolute_threshold`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AbsoluteThresholdConfig {
+    /// Required share of `approve_weight / eligible_weight` (must be `>= 1/2`).
     pub threshold: Ratio,
 }
 
 impl AbsoluteThresholdConfig {
+    /// Construct a config with the given absolute `threshold`.
     pub fn new(threshold: Ratio) -> Self {
         Self { threshold }
     }
 
+    /// Encode a [`PluginSpec`] targeting [`RULE_ABSOLUTE_THRESHOLD`].
     pub fn spec(threshold: Ratio) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(RULE_ABSOLUTE_THRESHOLD, &Self { threshold })
     }
 
+    /// Validate that `threshold >= 1/2` and satisfies [`Ratio::validate`].
     pub fn validate(&self) -> Result<(), GovernorError> {
         validate_majority_threshold(RULE_ABSOLUTE_THRESHOLD, self.threshold)
     }

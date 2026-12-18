@@ -1,5 +1,9 @@
-//! MCP JSON-RPC 2.0 protocol surface, role-filtered tools, session-to-author binding,
-//! and separate Agent MCP vs. Human/Auditor Admin HTTP routers (§5.2, §6.2, §7.3, §8).
+//! Agent-facing MCP JSON-RPC 2.0 protocol surface, auth handshake endpoints, and payload parsers.
+//!
+//! [`build_agent_router`] serves `/auth/challenge`, `/auth/verify`, `/agent/checkpoint`,
+//! `/agent/nonce`, and `/mcp` with strict session-to-author binding and checkpoint piggybacking.
+//! [`handle_mcp_request`] dispatches role-filtered tools (`gov_status`, `gov_propose`, `gov_vote`,
+//! `gov_fetch_evidence`, `gov_escalate`), and re-exports [`build_admin_router`] from [`crate::admin`].
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -26,9 +30,13 @@ use crate::keys::{AgentCheckpointHeader, decode_hash32};
 use crate::projection::{build_agent_status_projection, visible_tools_for_agent};
 use crate::runtime::{GovernorRuntime, unix_now_secs};
 
+/// MCP protocol revision advertised in `initialize` responses.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// JSON-RPC error code signaling that the agent's key rotated and a fresh handshake is required.
 pub const ERR_REHANDSHAKE_REQUIRED: i64 = -32001;
+/// JSON-RPC error code signaling missing, expired, or invalid authentication.
 pub const ERR_AUTH_REQUIRED: i64 = -32002;
+/// JSON-RPC error code signaling denied authorization or permanent agent expulsion.
 pub const ERR_FORBIDDEN: i64 = -32003;
 /// Compact base64-CBOR signed `AgentCheckpointHeader` piggybacked on `POST /mcp` responses
 /// whenever the client's known checkpoint ID is absent or behind the server's latest checkpoint.
@@ -40,35 +48,50 @@ pub const HEADER_CHECKPOINT_ID: &str = "x-governor-checkpoint-id";
 // JSON-RPC 2.0 & Auth Wire Types
 // ---------------------------------------------------------------------------
 
+/// Inbound JSON-RPC 2.0 request envelope for MCP calls.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
+    /// JSON-RPC version string (expected `"2.0"`).
     pub jsonrpc: String,
+    /// Request correlation identifier (`None` for notifications).
     #[serde(default)]
     pub id: Option<JsonValue>,
+    /// RPC method name (e.g. `"initialize"`, `"tools/list"`, `"tools/call"`).
     pub method: String,
+    /// Optional method parameters object.
     #[serde(default)]
     pub params: Option<JsonValue>,
 }
 
+/// JSON-RPC 2.0 error object attached to failed [`JsonRpcResponse`]s.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcError {
+    /// Standard or custom (`ERR_*`) JSON-RPC error code.
     pub code: i64,
+    /// Human-readable error message.
     pub message: String,
+    /// Optional structured metadata (e.g. `rehandshake_required`, `expelled`, `revocation_receipt`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<JsonValue>,
 }
 
+/// Outbound JSON-RPC 2.0 response envelope for MCP calls.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcResponse {
+    /// JSON-RPC version string (`"2.0"`).
     pub jsonrpc: String,
+    /// Echoed request correlation identifier (or `null`).
     pub id: JsonValue,
+    /// Success result payload (`Some` iff `error` is `None`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<JsonValue>,
+    /// Failure error object (`Some` iff `result` is `None`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<JsonRpcError>,
 }
 
 impl JsonRpcResponse {
+    /// Build a successful JSON-RPC 2.0 response for `id`.
     pub fn ok(id: JsonValue, result: JsonValue) -> Self {
         Self {
             jsonrpc: "2.0".into(),
@@ -78,6 +101,7 @@ impl JsonRpcResponse {
         }
     }
 
+    /// Build a JSON-RPC 2.0 error response for `id`.
     pub fn err(
         id: JsonValue,
         code: i64,
@@ -107,42 +131,63 @@ impl JsonRpcResponse {
     }
 }
 
+/// Request body for `POST /auth/challenge`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChallengeRequest {
+    /// Claimed agent identifier initiating a session handshake.
     pub agent_id: AgentId,
 }
 
+/// Response body from `POST /auth/challenge`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChallengeResponse {
+    /// Opaque one-time challenge handle returned on `/auth/verify`.
     pub challenge_id: String,
+    /// 64-char hex random 32-byte challenge nonce to sign under `SESSION_AUTH_DOMAIN`.
     pub challenge_hex: String,
+    /// Unix timestamp (seconds) after which the challenge expires.
     pub expires_at: i64,
 }
 
+/// Request body for `POST /auth/verify`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyRequest {
+    /// Agent identifier matching the issued challenge.
     pub agent_id: AgentId,
+    /// Opaque challenge handle from [`ChallengeResponse::challenge_id`].
     pub challenge_id: String,
+    /// Hex-encoded signature over [`crate::session_auth_signing_bytes`].
     pub signature_hex: String,
 }
 
+/// Response body from `POST /auth/verify` upon successful cryptographic handshake.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyResponse {
+    /// Opaque bearer token bound to `agent_id` for subsequent `/mcp` calls.
     pub session_token: String,
+    /// Authenticated agent identifier.
     pub agent_id: AgentId,
+    /// Agent's last committed sequential `author_nonce` for replay recovery.
     pub last_nonce: u64,
+    /// Initial server-signed compact checkpoint header for local verification.
     pub agent_checkpoint: AgentCheckpointHeader,
+    /// Constitutional `ParamsSchema` map for actions this agent is allowed to propose.
     pub actions: BTreeMap<String, ParamsSchema>,
 }
 
+/// Response body from `GET /agent/nonce`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NonceResponse {
+    /// Authenticated agent identifier.
     pub agent_id: AgentId,
+    /// Last committed `author_nonce` recorded in ledger state.
     pub last_nonce: u64,
 }
 
+/// Request body for `POST /admin/command` submitting a `HumanRoot`-signed envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminCommandRequest {
+    /// Hex-encoded canonical CBOR `SignedCommand` authored by a `HumanRoot` key.
     pub signed_command_cbor_hex: String,
 }
 
@@ -289,6 +334,7 @@ pub fn json_to_typed_params(
     Ok(out)
 }
 
+/// Parse a JSON object into a core [`EvidenceRef`], validating its 64-char hex digest.
 pub fn parse_evidence_ref_json(v: &JsonValue) -> McpResult<EvidenceRef> {
     let raw: RawEvidenceRef = serde_json::from_value(v.clone())
         .map_err(|e| McpError::Protocol(format!("invalid EvidenceRef: {e}")))?;

@@ -1,20 +1,14 @@
-//! Writers acquire commit_lock before taking short-lived state or session locks.
-//! Never hold those locks while waiting for commit_lock. Once acquired, a detached
-//! task owns persistence and publication, then releases the lock before follow-ups.
-//! Handler I/O runs separately. Restart reuses staged outcomes and retries unstaged
-//! commands with the same ID, so handlers must deduplicate even after remote success.
+//! Live governance runtime ([`GovernorRuntime`]), serialized commit pipeline, session manager,
+//! background scheduler, checkpoint emitter, and crash-safe action dispatch recovery.
 //!
-//! Core Phase 2 runtime (`GovernorRuntime`):
-//! - Serializes `ingest` -> durable SQLite WAL persist -> `apply_event` -> effect handling.
-//! - Crash recovery replays the ledger and records staged results before retrying pending work.
-//! - Authenticated per-agent MCP session manager (ML-DSA-65 challenge-response handshake,
-//!   immediate session termination on `Expel`, forced re-handshake on `RotateAgentKey`).
-//! - Background scheduler (`tick(now)` + loop):
-//!   - Proposal TTL expiry (`ProposalExpired`)
-//!   - Sortition juror replacement (`JurorReplaced` for `SilentTimeout` and immediate `VoterSanctioned`,
-//!     plus human alert on reserve exhaustion when quorum becomes unreachable)
-//!   - Temporary suspension expiry (`SuspensionLifted`)
-//!   - Periodic & post-resolution SLH-DSA `Checkpoint` events + compact ML-DSA-65 `AgentCheckpointHeader`
+//! # Concurrency & Durability Invariants
+//! - Writers acquire `commit_lock` before taking short-lived `state` or `sessions` locks; never
+//!   hold `state` or `sessions` locks while awaiting `commit_lock`.
+//! - Once `commit_lock` is acquired, a detached task owns `ingest` -> atomic SQLite WAL append ->
+//!   RAM publication and releases `commit_lock` before follow-ups (juror swaps, checkpoints) so
+//!   caller cancellation cannot desync SQLite and RAM.
+//! - Handler I/O runs outside `commit_lock` with at-least-once delivery; crash recovery commits
+//!   persisted `staged_outcomes` before retrying unstaged commands under their original `CommandId`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
@@ -72,47 +66,86 @@ fn truncate_utf8_detail(s: String, max_bytes: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AgentLifecycleNotice {
-    Expelled { agent_id: AgentId, seq: u64 },
-    KeyRotated { agent_id: AgentId, seq: u64 },
+    /// Agent was permanently expelled; signers should sever listeners and zeroize its key.
+    Expelled {
+        /// Expelled agent identifier.
+        agent_id: AgentId,
+        /// Ledger sequence number of the expelling event.
+        seq: u64,
+    },
+    /// Agent's key was rotated; signers should reload the new key and re-handshake.
+    KeyRotated {
+        /// Rotated agent identifier.
+        agent_id: AgentId,
+        /// Ledger sequence number of the rotation event.
+        seq: u64,
+    },
 }
 
 /// Lightweight real-time operational event broadcast over `GET /admin/stream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AdminStreamEvent {
+    /// A new ledger event was durably committed.
     EventCommitted {
+        /// Committed ledger sequence number.
         seq: u64,
+        /// Hex-encoded `event_hash`.
         event_hash_hex: String,
+        /// Event timestamp (Unix seconds).
         timestamp: i64,
+        /// Committed event kind.
         kind: EventKind,
+        /// Formatted author principal string.
         author: String,
+        /// Associated proposal ID, if any.
         #[serde(skip_serializing_if = "Option::is_none")]
         proposal_id: Option<ProposalId>,
+        /// Resulting governance mode after applying this event.
         mode: GovernanceMode,
     },
+    /// A signed `EventKind::Checkpoint` was committed.
     Checkpoint {
+        /// Ledger sequence number of the checkpoint event.
         seq: u64,
+        /// Sequential checkpoint identifier.
         checkpoint_id: u64,
+        /// Highest ledger sequence number covered by this checkpoint.
         covers_seq: u64,
+        /// Hex-encoded `state_root_hash` committed by the checkpoint.
         state_root_hash_hex: String,
+        /// Checkpoint timestamp (Unix seconds).
         timestamp: i64,
     },
+    /// A human operational alert was persisted.
     HumanAlert {
+        /// Persisted alert row (including SQLite `id` for SSE cursoring).
         alert: StoredHumanAlert,
     },
+    /// A server-signed `Expel` revocation receipt was persisted.
     Revocation {
+        /// Signed revocation receipt.
         receipt: RevocationReceipt,
     },
+    /// Ephemeral lifecycle status update for an outbox `ActionCommand` (`queued`, `dispatching`, `succeeded`, `permanent_failure`).
     EffectStatus {
+        /// Hex `CommandId` of the outbox command.
         command_id: String,
+        /// Originating proposal ID, if any.
         #[serde(skip_serializing_if = "Option::is_none")]
         proposal_id: Option<ProposalId>,
+        /// Constitutional action type.
         action_type: ActionType,
+        /// Target handler identifier in `HandlerRegistry`.
         handler_id: String,
+        /// Dispatch lifecycle label.
         status: String,
+        /// Optional truncated handler response or error detail.
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// Ledger sequence number of the resolving event.
         resolving_seq: u64,
+        /// Unix timestamp (seconds) of this status transition.
         timestamp: i64,
     },
 }
@@ -140,7 +173,7 @@ impl AdminStreamEvent {
     }
 }
 
-/// Background scheduler configuration (§6.2, §9 #4).
+/// Background scheduler configuration (checkpoint cadence and polling interval).
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
     /// Emit a periodic SLH-DSA `Checkpoint` after this many non-checkpoint events.
@@ -164,8 +197,11 @@ impl Default for SchedulerConfig {
 /// Result of committing a `SignedCommand` into the persistent ledger.
 #[derive(Debug, Clone)]
 pub struct CommitResult {
+    /// Sequenced event durably appended to SQLite.
     pub event: Event,
+    /// Deterministic `event_hash` of `event`.
     pub event_hash: Hash,
+    /// Pure effects emitted by `apply_event` for this transition.
     pub effects: Vec<Effect>,
 }
 
@@ -389,26 +425,32 @@ impl GovernorRuntime {
         }))
     }
 
+    /// Borrow the configured [`GovernorEngine`].
     pub fn engine(&self) -> &Arc<GovernorEngine> {
         &self.engine
     }
 
+    /// Borrow the persistent [`EventStore`].
     pub fn store(&self) -> &Arc<EventStore> {
         &self.store
     }
 
+    /// Return a cheap `Arc` snapshot of the current in-memory [`State`].
     pub fn state_snapshot(&self) -> Arc<State> {
         Arc::clone(&self.state.read().unwrap())
     }
 
+    /// Borrow the configured read-only [`EvidenceSource`].
     pub fn evidence_source(&self) -> &EvidenceSource {
         &self.evidence_source
     }
 
+    /// Return the latest server-signed compact [`AgentCheckpointHeader`].
     pub fn agent_checkpoint_header(&self) -> AgentCheckpointHeader {
         self.checkpoint.read().unwrap().header.clone()
     }
 
+    /// Subscribe to live `Expel` and `RotateAgentKey` notices (used by in-process `governor signer`).
     pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<AgentLifecycleNotice> {
         self.lifecycle_tx.subscribe()
     }
@@ -424,6 +466,7 @@ impl GovernorRuntime {
         self.in_flight_dispatches.lock().unwrap().clone()
     }
 
+    /// Look up the latest persisted server-signed [`RevocationReceipt`] for `agent_id`, logging and returning `None` on storage errors.
     pub fn latest_revocation_receipt_for_agent(
         &self,
         agent_id: &AgentId,

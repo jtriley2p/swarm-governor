@@ -82,7 +82,7 @@ impl GovernorRuntime {
         Ok(outcome.map(|o| o.result))
     }
 
-    /// Author and commit a `Server`-signed SLH-DSA `Checkpoint` event (§6.2).
+    /// Author and commit a `Server`-signed `Checkpoint` event.
     pub async fn emit_checkpoint(self: &Arc<Self>, now: i64) -> McpResult<CommitResult> {
         let cp_key = Arc::clone(&self.server_cp_key);
         let outcome = self
@@ -116,14 +116,23 @@ pub fn extract_raw_checkpoints(events: &[Event]) -> McpResult<Vec<AdminCheckpoin
     Ok(out)
 }
 
+/// Auditor-facing view of a committed `EventKind::Checkpoint` record returned by `/admin/checkpoints`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminCheckpointRecord {
+    /// Ledger sequence number of the checkpoint event itself.
     pub seq: u64,
+    /// Checkpoint event timestamp (Unix seconds).
     pub timestamp: i64,
+    /// Sequential checkpoint identifier (`1..`).
     pub checkpoint_id: u64,
+    /// Highest ledger sequence number covered by this checkpoint.
     pub covers_seq: u64,
+    /// Hex-encoded `event_hash` at `covers_seq`.
     pub covers_head_hash_hex: String,
+    /// Hex-encoded deterministic `state_root_hash` at `covers_seq`.
     pub state_root_hash_hex: String,
+    /// Hex-encoded canonical hash of `CheckpointBody` (used for `recent_checkpoint` binding).
     pub checkpoint_hash_hex: String,
+    /// Hex-encoded `event_hash` of the checkpoint event.
     pub event_hash_hex: String,
 }

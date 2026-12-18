@@ -1,6 +1,10 @@
-//! Registry-driven YAML v2 `constitution.yaml` compiler (float-free `CanonicalValue` boundary,
-//! exact `Weight`/`Ratio` parsing, automatic `plugin_manifest` pinning) and zero-ceremony
-//! workspace bootstrapper (`governor init` / `governor up`).
+//! Registry-driven YAML v2 `constitution.yaml` compiler and workspace bootstrapper (`governor init`).
+//!
+//! Converts YAML strictly into float-free [`CanonicalValue`] via [`yaml_to_canonical_value`],
+//! delegates plugin configs to registered [`GovernorEngine`] plugins in [`parse_constitution_yaml`],
+//! auto-mints missing keypairs for the selected [`SignatureSuite`], signs Genesis `#0`, and writes
+//! `.governor/` artifacts (`ledger.db`, `keys/`, `server_pubkey.hex`, `mcp.json`,
+//! `research_manifest.json`) via [`init_workspace`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -63,25 +67,39 @@ fn default_server_pubkey_alg() -> String {
 /// Output summary produced by `init_workspace` (`governor init`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InitSummary {
+    /// Root workspace directory (e.g. `.governor`).
     pub data_dir: PathBuf,
+    /// Path to the initialized SQLite WAL ledger (`ledger.db`).
     pub ledger_path: PathBuf,
+    /// Path to the restricted host-side key directory (`keys/`).
     pub keys_dir: PathBuf,
+    /// Path to the pinned server operational public key file (`server_pubkey.hex`).
     pub server_pubkey_path: PathBuf,
+    /// Path to the generated `stdio` MCP client config (`mcp.json`).
     pub mcp_json_path: PathBuf,
+    /// Path to the `0600`-restricted multiplexed signer manifest (`research_manifest.json`).
     pub research_manifest_path: PathBuf,
+    /// Hex-encoded `event_hash` of Genesis Event `#0`.
     pub genesis_event_hash_hex: String,
+    /// Canonical algorithm identifier of the server operational public key.
     #[serde(default = "default_server_pubkey_alg")]
     pub server_pubkey_alg: String,
+    /// Hex-encoded bytes of the server operational public key.
     pub server_pubkey_hex: String,
+    /// All human root key IDs configured in Genesis `#0`.
     pub human_root_ids: Vec<KeyId>,
+    /// All agent IDs configured in Genesis `#0`.
     pub agent_ids: Vec<AgentId>,
 }
 
 /// Research-mode manifest entry mapping an agent to its socket path & opaque bearer token.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ResearchAgentEntry {
+    /// Bound agent identifier.
     pub agent_id: AgentId,
+    /// Per-agent Unix domain socket path created by `governor signer`.
     pub socket_path: PathBuf,
+    /// Opaque localhost HTTP bearer token (redacted in `Debug`, zeroized on drop).
     pub bearer_token: String,
 }
 
@@ -105,12 +123,18 @@ impl Drop for ResearchAgentEntry {
 /// Research-mode manifest written by `governor init` for `governor signer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResearchManifest {
+    /// Upstream agent MCP server URL.
     pub server_url: String,
+    /// Canonical algorithm identifier of the pinned server operational key.
     #[serde(default = "default_server_pubkey_alg")]
     pub server_pubkey_alg: String,
+    /// Hex-encoded bytes of the pinned server operational key.
     pub server_pubkey_hex: String,
+    /// Localhost HTTP endpoint exposed by `governor signer`.
     pub signer_http_url: String,
+    /// Confinement directory for per-agent Unix domain sockets.
     pub socket_dir: PathBuf,
+    /// Per-agent socket and bearer-token entries.
     pub agents: Vec<ResearchAgentEntry>,
 }
 

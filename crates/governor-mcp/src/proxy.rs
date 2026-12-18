@@ -1,6 +1,8 @@
-//! Single-agent `stdio` MCP proxy (`governor proxy --agent <id>`, §5.2):
-//! Reads newline-delimited JSON-RPC 2.0 over stdin, delegates to [`SigningClient`],
-//! and writes responses over stdout. Private keys stay strictly outside the LLM sandbox.
+//! Single-agent `stdio` MCP signing proxy (`governor proxy --agent <id>`).
+//!
+//! Reads size-bounded ([`MAX_PROXY_FRAME_BYTES`]) newline-delimited JSON-RPC 2.0 frames over
+//! `stdin`, forwards them through [`SigningClient`] via [`run_stdio_bridge`] / [`run_stdio_proxy`],
+//! and writes responses to `stdout` while keeping private keys outside the agent sandbox.
 
 use std::sync::Arc;
 

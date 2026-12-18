@@ -1,6 +1,10 @@
-//! Trait-driven, secret-ballot, `auditor_only`, `Sequential` intermediate-stage, and `IsolatedFrom`
-//! agent-facing read projections (`gov_status`), role-based MCP tool filtering, and
-//! untrusted-text prompt-injection framing (§6.2, §6.3, §7.3, §8).
+//! Role-scoped, secret-ballot-redacted agent status projections (`gov_status`) and prompt-injection framing.
+//!
+//! [`build_agent_status_projection`] enforces `BallotVisibility` (`Public`, `TallyOnly`,
+//! `AuditorOnly`), `IsolatedFrom` boundaries, sequence-number omission, and fail-closed
+//! [`UntrustedText`] wrapping across proposals, ballots, evidence refs, and module views.
+//! [`visible_tools_for_agent`] and [`visible_action_schemas_for_agent`] gate MCP tool exposure
+//! by live `OrgGraph` role and lifecycle status.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,16 +21,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{McpError, McpResult};
 
-/// Explicit untrusted-data framing wrapper for all proposer/voter-supplied text (§7.3).
+/// Explicit untrusted-data framing wrapper for all proposer/voter-supplied text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UntrustedText {
+    /// Always `true`, marking the value as untrusted agent-supplied text.
     pub untrusted: bool,
+    /// Prompt-injection warning advising agents to treat `raw`/`delimited` strictly as data.
     pub warning: String,
+    /// Text wrapped inside escaped `<<<UNTRUSTED_DATA>>>` delimiters.
     pub delimited: String,
+    /// Original unescaped UTF-8 text.
     pub raw: String,
 }
 
 impl UntrustedText {
+    /// Wrap `text` in escaped `<<<UNTRUSTED_DATA>>>` delimiters with an explicit warning.
     pub fn new(text: &str) -> Self {
         let safe_delimited = text.replace("<<<", "<\\<\\<");
         Self {
@@ -37,6 +46,7 @@ impl UntrustedText {
         }
     }
 
+    /// Serialize this wrapper into a float-free [`CanonicalValue`] map.
     pub fn to_canonical_value(&self) -> CanonicalValue {
         CanonicalValue::from_serialize(self)
             .expect("UntrustedText always encodes to CanonicalValue")
@@ -113,16 +123,23 @@ pub fn frame_ballot_value(val: &BallotValue) -> BallotValue {
 /// Framed representation of an `EvidenceRef` separating trusted digest metadata from untrusted strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FramedEvidenceRef {
+    /// Digest algorithm (`blake3` or `sha256`).
     pub digest_alg: DigestAlg,
+    /// Lowercase 64-char hex digest used as the fetch key in `gov_fetch_evidence`.
     pub digest_hex: String,
+    /// Validated strict RFC 6838 MIME `type/subtype`, if valid.
     pub media_type: Option<String>,
+    /// Framed raw `media_type` when the original value failed [`is_strict_mime_type`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_media_type: Option<UntrustedText>,
+    /// Framed untrusted evidence URI.
     pub untrusted_uri: UntrustedText,
+    /// Framed optional untrusted evidence label.
     pub untrusted_label: Option<UntrustedText>,
 }
 
 impl FramedEvidenceRef {
+    /// Construct a framed view from a core [`EvidenceRef`].
     pub fn from_ref(ev: &EvidenceRef) -> Self {
         let (media_type, untrusted_media_type) = match ev.media_type.as_deref() {
             Some(mt) if is_strict_mime_type(mt) => (Some(mt.to_owned()), None),
@@ -185,58 +202,90 @@ fn collect_evidence_refs(params: &TypedParams) -> Vec<FramedEvidenceRef> {
         .collect()
 }
 
-/// Compact `governor_health` block folded into `gov_status` by `SigningClient` (§6.2).
+/// Compact `governor_health` block folded into `gov_status` by `SigningClient`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernorHealthSummary {
+    /// Current global governance mode (`active` or `paused`).
     pub mode: GovernanceMode,
+    /// Calling agent's lifecycle status (`"active"` or `"suspended"`).
     pub agent_status: String,
+    /// Latest checkpoint identifier (`None` until first checkpoint or populated by `SigningClient`).
     pub checkpoint_id: Option<u64>,
+    /// `true` once locally verified by `SigningClient` against the pinned `server_pubkey`.
     pub checkpoint_verified: bool,
+    /// Latest ledger or verified checkpoint timestamp (Unix seconds).
     pub timestamp: Option<i64>,
 }
 
-/// Single pending vote seat advertised in `gov_status.my_pending_votes` (§4.3, §8).
+/// Single pending vote seat advertised in `gov_status.my_pending_votes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingVoteSeat {
+    /// Target `PENDING` proposal ID.
     pub proposal_id: ProposalId,
+    /// Target active leaf policy identifier.
     pub sub_policy_id: SubPolicyId,
+    /// Constitutional action type of the proposal.
     pub action_type: ActionType,
+    /// Agent that authored the proposal.
     pub proposer: AgentId,
+    /// 1-based index of the currently active sequential stage.
     pub active_stage: usize,
+    /// Total number of stages in the action's policy tree.
     pub total_stages: usize,
+    /// Unix timestamp (seconds) when the active stage expires.
     pub stage_expires_at: i64,
+    /// Registered `VotingRulePlugin` ID governing this leaf.
     pub rule_kind: String,
+    /// Full ballot schema advertised by the leaf's voting rule.
     pub ballot_schema: BallotSchema,
+    /// Convenience list of discrete choice tags from `ballot_schema`.
     pub allowed_choices: Vec<String>,
+    /// Discrete choice tags that require a non-empty `reason`.
     pub requires_reason_for: Vec<String>,
+    /// Framed proposal parameters (`UntrustedText` for all string/bytes values).
     pub params: BTreeMap<String, serde_json::Value>,
+    /// Framed evidence references attached to this proposal.
     pub evidence_refs: Vec<FramedEvidenceRef>,
 }
 
 /// Agent's own cast-ballot receipt in `gov_status.my_completed_votes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletedVoteReceipt {
+    /// Proposal on which the ballot was cast.
     pub proposal_id: ProposalId,
+    /// Leaf policy on which the ballot was cast.
     pub sub_policy_id: SubPolicyId,
+    /// Constitutional action type of the proposal.
     pub action_type: ActionType,
+    /// Framed copy of the agent's own submitted ballot value.
     pub my_ballot: BallotValue,
+    /// Framed copy of the agent's own submitted rationale, if any.
     pub my_reason: Option<UntrustedText>,
     /// `"pending"`, `"resolved"`, or `"resolved_auditor_only"` (never reveals auditor_only outcome).
     pub proposal_status: String,
 }
 
+/// Individual voter ballot exposed only on resolved `BallotVisibility::Public` proposals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicBallotView {
+    /// Voting agent identifier.
     pub voter_id: AgentId,
+    /// Framed ballot value.
     pub ballot: BallotValue,
+    /// Formatted fixed-point voter weight.
     pub weight: String,
+    /// Framed optional rationale.
     pub reason: Option<UntrustedText>,
 }
 
+/// Resolved leaf summary included in [`RedactedProposalView::leaves`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedLeafView {
+    /// Leaf policy identifier.
     pub sub_policy_id: SubPolicyId,
+    /// 1-based sequential stage number.
     pub stage_number: usize,
+    /// Registered `VotingRulePlugin` ID.
     pub rule_kind: String,
     /// Secret-ballot-safe aggregate tally summary produced by `VotingRulePlugin::summarize_tally`.
     pub tally: CanonicalValue,
@@ -245,65 +294,101 @@ pub struct ResolvedLeafView {
     pub ballots: Option<Vec<PublicBallotView>>,
 }
 
+/// Voter-attributed blocking rationale exposed only under `BallotVisibility::Public`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttributedBlockingReason {
+    /// Agent that cast the blocking ballot.
     pub voter_id: AgentId,
+    /// Leaf in which the blocking ballot was cast.
     pub sub_policy_id: SubPolicyId,
+    /// Framed blocking ballot value.
     pub ballot: BallotValue,
+    /// Framed rationale explaining the block or objection.
     pub reason: UntrustedText,
 }
 
+/// Blocking/objection rationales surfaced on block-driven failed proposals according to `BallotVisibility`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "visibility", rename_all = "snake_case")]
 pub enum BlockingReasonsView {
+    /// Full voter attribution (`BallotVisibility::Public`).
     Attributed {
+        /// Blocking rationales with voter IDs and leaf IDs.
         reasons: Vec<AttributedBlockingReason>,
     },
-    /// Stripped of `voter_id` and `timestamp`, sorted by BLAKE3 content hash (§6.3).
-    Anonymized { reasons: Vec<UntrustedText> },
+    /// Stripped of `voter_id` and `timestamp`, sorted by BLAKE3 content hash (`BallotVisibility::TallyOnly`).
+    Anonymized {
+        /// Anonymized blocking rationales ordered by content hash to prevent timing correlation.
+        reasons: Vec<UntrustedText>,
+    },
 }
 
+/// Redacted proposal summary included in [`AgentStatusProjection::proposals`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedProposalView {
+    /// Deterministic proposal identifier.
     pub proposal_id: ProposalId,
+    /// Constitutional action type.
     pub action_type: ActionType,
+    /// Proposing agent identifier.
     pub proposer: AgentId,
+    /// Lifecycle status (`"pending"` or `"resolved"`).
     pub status: String,
+    /// 1-based active (or final) stage number.
     pub active_stage: usize,
+    /// Total stages in the action's policy tree.
     pub total_stages: usize,
+    /// Unix timestamp (seconds) when the active stage expires.
     pub stage_expires_at: i64,
+    /// Optional prior proposal superseded by this proposal.
     pub supersedes: Option<ProposalId>,
+    /// Framed proposal parameters.
     pub params: BTreeMap<String, serde_json::Value>,
+    /// Framed evidence references attached to this proposal.
     pub evidence_refs: Vec<FramedEvidenceRef>,
+    /// Final pass/fail outcome (`Some` only when resolved and non-`AuditorOnly`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<ResolvedOutcome>,
+    /// Resolution timestamp in Unix seconds (`Some` only when resolved).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<i64>,
+    /// Resolved leaf tallies and optional public ballots (`Some` only when resolved).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leaves: Option<Vec<ResolvedLeafView>>,
+    /// Attributed or anonymized blocking rationales for block-driven failures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking_reasons: Option<BlockingReasonsView>,
 }
 
-/// Complete role-appropriate, secret-ballot-redacted `gov_status` response (§8).
+/// Complete role-appropriate, secret-ballot-redacted `gov_status` response.
 ///
 /// Notice: NEVER contains raw ledger `seq`, `created_seq`, `resolved_seq`, `covers_seq` fields,
 /// `sortition_seed`, hash-chain slices, or raw signatures (note `proposal_id` itself is derived as `prop-<seq>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStatusProjection {
+    /// Governance health and client-verified checkpoint metadata.
     pub governor_health: GovernorHealthSummary,
+    /// Calling agent identifier.
     pub agent_id: AgentId,
+    /// Effective direct + transitive `SubGroupOf` groups of the calling agent.
     pub agent_groups: Vec<GroupId>,
+    /// Calling agent's current disciplinary strike count.
     pub strikes: u32,
+    /// Suspension expiry Unix timestamp if the calling agent is currently suspended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspended_until: Option<i64>,
+    /// Active unvoted seats awaiting a ballot from this agent.
     pub my_pending_votes: Vec<PendingVoteSeat>,
+    /// Receipts for ballots already cast by this agent.
     pub my_completed_votes: Vec<CompletedVoteReceipt>,
+    /// Visible pending and resolved proposals respecting `AuditorOnly` and `IsolatedFrom` filters.
     pub proposals: Vec<RedactedProposalView>,
     /// Plugin-projected module states keyed by `ActionModule::id()`, sanitized against
     /// `auditor_only` leaks, raw sequence numbers, and untrusted-string prompt injection.
     pub module_views: BTreeMap<String, CanonicalValue>,
+    /// Immutable constitutional `protected_rules` strings.
     pub protected_rules: Vec<String>,
+    /// Action types this agent is currently authorized to propose.
     pub registered_actions: Vec<String>,
 }
 
@@ -350,7 +435,7 @@ pub fn visible_action_schemas_for_agent(
         .collect()
 }
 
-/// Determine which MCP tools are visible to `agent_id` based on live `OrgGraph` roles & status (§5.2, §8).
+/// Determine which MCP tools are visible to `agent_id` based on live `OrgGraph` roles & status.
 pub fn visible_tools_for_agent(
     state: &State,
     agent_id: &AgentId,

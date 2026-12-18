@@ -1,4 +1,8 @@
-//! `std.authority_over` — standard `AuthorityOver` organizational weight resolver.
+//! `std.authority_over` — scope-filtered `AuthorityOver` organizational weight resolver.
+//!
+//! Computes snapshotted voter weights from [`OrgGraph::authority_over`] edges targeting the leaf
+//! group or its `SubGroupOf` ancestors, fanning out group edges to members and aggregating multiple
+//! matching paths by `max` (defaulting to `1.0`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,6 +10,7 @@ use governor_core::{
     AgentId, AuthorityEdge, AuthoritySource, OrgGraph, Weight, WeightContext, WeightResolver,
 };
 
+/// Canonical plugin identifier for [`AuthorityOverWeightResolver`] (`"std.authority_over"`).
 pub const WEIGHT_RESOLVER_AUTHORITY_OVER: &str = "std.authority_over";
 
 /// Standard `AuthorityOver` weight resolver:

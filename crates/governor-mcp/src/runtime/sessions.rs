@@ -33,9 +33,13 @@ struct PendingChallenge {
 /// Authenticated per-agent MCP session entry returned on handshake verification.
 #[derive(Debug, Clone)]
 pub struct AgentSession {
+    /// Newly minted opaque bearer token (stored hashed inside the session table).
     pub session_token: String,
+    /// Authenticated agent identifier bound to this session.
     pub agent_id: AgentId,
+    /// Unix timestamp (seconds) when the session was issued.
     pub created_at: i64,
+    /// Snapshot of the agent's verifying key at handshake time (used to detect key rotation).
     pub pubkey_snapshot: PublicKey,
 }
 
@@ -325,14 +329,16 @@ impl SessionManager {
 }
 
 impl GovernorRuntime {
+    /// Count active (non-rehandshake-flagged) MCP sessions currently open for `agent_id`.
     pub fn active_session_count(&self, agent_id: &AgentId) -> usize {
         self.sessions.read().unwrap().active_session_count(agent_id)
     }
 
     // -----------------------------------------------------------------------
-    // Authenticated Per-Agent Session Handshake (§5.2)
+    // Authenticated Per-Agent Session Handshake
     // -----------------------------------------------------------------------
 
+    /// Issue a 32-byte auth challenge for `agent_id` without a client IP scope.
     pub fn issue_auth_challenge(
         &self,
         agent_id: AgentId,
@@ -341,6 +347,8 @@ impl GovernorRuntime {
         self.issue_auth_challenge_with_ip(agent_id, None, now)
     }
 
+    /// Issue a rate-limited 32-byte auth challenge for `agent_id`, returning a uniform response
+    /// even for unknown/expelled agents to prevent unauthenticated enumeration.
     pub fn issue_auth_challenge_with_ip(
         &self,
         agent_id: AgentId,
@@ -362,6 +370,7 @@ impl GovernorRuntime {
         sessions.issue_challenge(agent_id, client_ip, is_known_agent, now)
     }
 
+    /// Returns `true` if `challenge_id` currently exists in the pending challenge map.
     pub fn has_pending_challenge(&self, challenge_id: &str) -> bool {
         self.sessions
             .read()
@@ -370,6 +379,8 @@ impl GovernorRuntime {
             .contains_key(challenge_id)
     }
 
+    /// Consume `challenge_id`, verify `signature` off the async executor against the agent's live
+    /// verifying key, and issue a session token with `(last_nonce, agent_checkpoint)`.
     pub async fn verify_auth_challenge(
         &self,
         agent_id: &AgentId,
@@ -452,6 +463,8 @@ impl GovernorRuntime {
         Ok((session, last_nonce, cp))
     }
 
+    /// Validate an opaque session bearer `token` against TTL, expulsion, and key-rotation state,
+    /// returning the bound [`AgentId`].
     pub fn authenticate_session(&self, token: &str) -> McpResult<AgentId> {
         let st = self.state_snapshot();
         self.sessions
@@ -460,6 +473,7 @@ impl GovernorRuntime {
             .validate_session(&st, token, unix_now_secs())
     }
 
+    /// Look up the [`AgentId`] associated with `token` without re-validating TTL or key rotation.
     pub fn session_agent_id(&self, token: &str) -> Option<AgentId> {
         let key = session_token_digest(token);
         self.sessions

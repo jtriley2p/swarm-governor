@@ -1,4 +1,8 @@
 //! `std.consensus` voting rule plugin.
+//!
+//! Accepts discrete `support`, `stand_aside`, and blocking `block` (reason required) ballots.
+//! Any single `block` fails the leaf (taking precedence over quorum/support); pass-side early
+//! finalization is disabled while uncast weight remains so late blocks are never cut off.
 
 use std::collections::BTreeMap;
 
@@ -13,11 +17,14 @@ use super::{
     FAILURE_BLOCK, FAILURE_INSUFFICIENT_SUPPORT, FAILURE_NO_QUORUM, RULE_CONSENSUS, WeightedTally,
 };
 
+/// Configuration for [`ConsensusRule`] (`std.consensus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsensusConfig {
+    /// Optional leaf-level participation quorum overriding `Constitution::default_quorum()`.
     #[serde(default)]
     pub quorum: Option<Ratio>,
+    /// Minimum `support / eligible_weight` required to pass (defaults to `0/1`).
     #[serde(default = "default_min_support")]
     pub min_support: Ratio,
 }
@@ -27,6 +34,7 @@ const fn default_min_support() -> Ratio {
 }
 
 impl ConsensusConfig {
+    /// Construct a config with optional `quorum` and `min_support`.
     pub fn new(quorum: Option<Ratio>, min_support: Ratio) -> Self {
         Self {
             quorum,
@@ -34,6 +42,7 @@ impl ConsensusConfig {
         }
     }
 
+    /// Encode a [`PluginSpec`] targeting [`RULE_CONSENSUS`].
     pub fn spec(quorum: Option<Ratio>, min_support: Ratio) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(
             RULE_CONSENSUS,
@@ -44,6 +53,7 @@ impl ConsensusConfig {
         )
     }
 
+    /// Validate that `quorum` (if set) and `min_support` satisfy [`Ratio::validate`].
     pub fn validate(&self) -> Result<(), GovernorError> {
         if let Some(q) = self.quorum {
             q.validate()?;

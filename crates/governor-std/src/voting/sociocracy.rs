@@ -1,4 +1,7 @@
-//! `std.sociocracy` voting rule plugin (lazy-consensus consent / paramount objection).
+//! `std.sociocracy` voting rule plugin (lazy-consensus `consent` / `paramount_objection`).
+//!
+//! Defaults to `0/1` quorum (passes at expiry unless a voter casts a reasoned `paramount_objection`)
+//! and disables pass-side early finalization while uncast weight remains.
 
 use std::collections::BTreeMap;
 
@@ -12,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::consensus::eval_blocking_tally;
 use super::{FAILURE_PARAMOUNT_OBJECTION, RULE_SOCIOCRACY, WeightedTally};
 
+/// Configuration for [`SociocracyRule`] (`std.sociocracy`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SociocracyConfig {
@@ -21,14 +25,17 @@ pub struct SociocracyConfig {
 }
 
 impl SociocracyConfig {
+    /// Construct a config with an optional participation `quorum`.
     pub fn new(quorum: Option<Ratio>) -> Self {
         Self { quorum }
     }
 
+    /// Encode a [`PluginSpec`] targeting [`RULE_SOCIOCRACY`].
     pub fn spec(quorum: Option<Ratio>) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(RULE_SOCIOCRACY, &Self { quorum })
     }
 
+    /// Validate that `quorum` (if set) satisfies [`Ratio::validate`].
     pub fn validate(&self) -> Result<(), GovernorError> {
         if let Some(q) = self.quorum {
             q.validate()?;

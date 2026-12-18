@@ -1,4 +1,7 @@
 //! `std.external_handler` — emits `Effect::DispatchAction` for external domain handlers/webhooks.
+//!
+//! Maps a constitutional action to a static `handler_id` resolved at runtime by the host
+//! dispatcher registry.
 
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
@@ -7,16 +10,19 @@ use governor_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Plugin identifier for [`ExternalHandlerActionModule`] (`"std.external_handler"`).
 pub const ACTION_EXTERNAL_HANDLER: &str = "std.external_handler";
 
 /// Per-action config for `std.external_handler`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalHandlerConfig {
+    /// Non-empty static handler identifier bound in the host dispatcher registry.
     pub handler_id: String,
 }
 
 impl ExternalHandlerConfig {
+    /// Encode a [`PluginSpec`] targeting [`ACTION_EXTERNAL_HANDLER`].
     pub fn spec(handler_id: impl Into<String>) -> Result<PluginSpec, GovernorError> {
         PluginSpec::from_config(
             ACTION_EXTERNAL_HANDLER,
@@ -26,6 +32,7 @@ impl ExternalHandlerConfig {
         )
     }
 
+    /// Validate that `handler_id` is non-empty after trimming.
     pub fn validate(&self) -> Result<(), GovernorError> {
         if self.handler_id.trim().is_empty() {
             return Err(GovernorError::InvalidPluginConfig {
