@@ -41,6 +41,8 @@ Swarm Governor splits untrusted agent execution, host-side signing, runtime I/O,
 - **Pure deterministic kernel (`crates/swarm-governor-core` + `crates/swarm-governor-std`):** All state transitions execute in a pure, float-free kernel with zero disk, network, system-clock, or ambient-RNG access. Events are canonical RFC 8949 CBOR chained with BLAKE3, governing an `OrgGraph` (with 5 structural invariants), composable depth-bounded voting policies, incremental `state_root_hash`, and constitution-pinned plugins (`ML-DSA-65`, `SLH-DSA-128s`, `ECDSA P-384`, voting rules, action modules, and proposal guards).
 - **Durable ledger & offline verification:** SQLite WAL stores the hash-chained `events` log alongside `staged_outcomes`, `human_alerts`, and `revocation_receipts`. Any auditor can run `governor verify` read-only against the database to deterministically replay and verify the full chain from Genesis `#0`.
 
+The [scalability report](doc/performance/scalability.md) explains how the proposal archive affects vote resolution and how to benchmark ledger replay, recovery, and scheduler ticks.
+
 ## Connecting Agents
 
 ### Single-agent `stdio` clients (Cursor, Claude Code, Codex)
