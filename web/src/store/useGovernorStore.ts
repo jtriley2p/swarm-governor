@@ -334,6 +334,24 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
   recordStreamMessage: (msg) =>
     set((s) => {
       const now = Date.now();
+      const entry: StreamFeedEntry = {
+        id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+        receivedAt: now,
+        message: msg,
+      };
+      // A restored ledger can reuse sequence numbers and alert IDs from the old history.
+      if (msg.type === "resync_required" && msg.reason === "cursor_ahead") {
+        return {
+          streamLastSeq: msg.last_seq,
+          streamLastEventAt: now,
+          unreadAlertCount: 0,
+          seenAlertIds: {},
+          recentStreamFeed: [entry],
+          lastVerification: null,
+          lastVerificationAt: null,
+          selectedEventSeq: null,
+        };
+      }
       let nextLastSeq = s.streamLastSeq;
       if ("seq" in msg && typeof msg.seq === "number" && Number.isFinite(msg.seq)) {
         nextLastSeq = nextLastSeq === null ? msg.seq : Math.max(nextLastSeq, msg.seq);
@@ -366,11 +384,6 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
         seenAlertIds = pruneSeenAlertIds({ ...s.seenAlertIds, [msg.alert.id]: true });
       }
 
-      const entry: StreamFeedEntry = {
-        id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
-        receivedAt: now,
-        message: msg,
-      };
       const recentStreamFeed =
         msg.type === "sync" ? s.recentStreamFeed : [entry, ...s.recentStreamFeed].slice(0, 40);
 

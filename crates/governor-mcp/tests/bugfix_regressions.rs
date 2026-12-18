@@ -103,19 +103,32 @@ actions:
 "#
 }
 
-async fn boot_test_env(
-    evidence: EvidenceSource,
-) -> (
+type TestEnv = (
     TempDir,
     Arc<GovernorRuntime>,
     FileKeyBackend,
     PublicKey,
     String,
     String,
-) {
+);
+
+async fn boot_test_env(evidence: EvidenceSource) -> TestEnv {
+    boot_with_handlers(
+        evidence,
+        regression_constitution_yaml(),
+        HandlerRegistry::with_builtins(None, None),
+    )
+    .await
+}
+
+async fn boot_with_handlers(
+    evidence: EvidenceSource,
+    yaml: &str,
+    registry: HandlerRegistry,
+) -> TestEnv {
     let dir = TempDir::new().unwrap();
     let const_path = dir.path().join("constitution.yaml");
-    std::fs::write(&const_path, regression_constitution_yaml()).unwrap();
+    std::fs::write(&const_path, yaml).unwrap();
 
     let engine = default_engine();
     let data_dir = dir.path().join("data");
@@ -147,7 +160,7 @@ async fn boot_test_env(
         store,
         server_op,
         server_cp,
-        Arc::new(HandlerRegistry::with_builtins(None, None)),
+        Arc::new(registry),
         DispatcherConfig {
             max_attempts: 2,
             initial_backoff: Duration::from_millis(1),
@@ -197,6 +210,106 @@ async fn submit_root_cmd<T: serde::Serialize>(
     };
     root_seed.sign_command(&mut cmd).unwrap();
     runtime.submit_signed_command(cmd, now).await.unwrap();
+}
+
+#[tokio::test]
+async fn dispatch_retry_waits_for_resume_after_transient_failure() {
+    use governor_core::payloads::EmergencyPausePayload;
+    use governor_mcp::{ActionHandler, DispatchError, SignedActionDispatch};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Handler {
+        started: Notify,
+        release: Notify,
+        calls: Mutex<Vec<governor_core::CommandId>>,
+    }
+    #[async_trait::async_trait]
+    impl ActionHandler for Handler {
+        async fn execute(
+            &self,
+            dispatch: &SignedActionDispatch,
+        ) -> Result<Option<String>, DispatchError> {
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(dispatch.command.command_id);
+                calls.len() == 1
+            };
+            if first {
+                self.started.notify_one();
+                self.release.notified().await;
+                return Err(DispatchError::Transient("retry".into()));
+            }
+            Ok(None)
+        }
+    }
+
+    let handler = Arc::new(Handler::default());
+    let mut registry = HandlerRegistry::new();
+    registry.register("builtin.escalate", handler.clone());
+    let yaml = format!(
+        "{}\nsignature_suite: ecdsa-p384\n",
+        regression_constitution_yaml()
+    );
+    let (_dir, runtime, keys, server_pk, url, _) =
+        boot_with_handlers(EvidenceSource::None, &yaml, registry).await;
+    let client = SigningClient::new(
+        AgentId::new("worker_1"),
+        url,
+        server_pk,
+        Arc::new(keys.clone()),
+    )
+    .unwrap();
+    client
+        .call_tool(
+            "gov_propose",
+            json!({"action_type":"immediate_hook","params":{"tag":"pause"}}),
+        )
+        .await
+        .unwrap();
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, handler.started.notified())
+        .await
+        .unwrap();
+    let payload = EmergencyPausePayload { reason: None };
+    submit_root_cmd(
+        &runtime,
+        &keys,
+        EventKind::EmergencyPause,
+        &payload,
+        unix_now_secs(),
+    )
+    .await;
+    handler.release.notify_one();
+
+    // Wait for the dispatch to relinquish its slot before triggering resume.
+    tokio::time::timeout(limit, async {
+        while !runtime.in_flight_command_ids().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handler.calls.lock().unwrap().len(), 1);
+    assert_eq!(runtime.state_snapshot().pending_effects.len(), 1);
+    submit_root_cmd(
+        &runtime,
+        &keys,
+        EventKind::EmergencyResume,
+        &payload,
+        unix_now_secs(),
+    )
+    .await;
+    tokio::time::timeout(limit, async {
+        while !runtime.state_snapshot().pending_effects.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let calls = handler.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
 }
 
 /// B1: Concurrent server-authored `ActionOutcome` commits must serialize cleanly inside `commit_lock`

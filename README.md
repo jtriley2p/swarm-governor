@@ -168,14 +168,22 @@ extension points using placeholder plugin types supplied by the application.
 
 - Scheduler candidates can become stale between a snapshot and commit. Skip
   those races, log unexpected failures and count failed work in the tick summary.
-  A failed reserve alert remains eligible for the next scan.
+  If a voting rule fails to evaluate quorum, report the affected proposal and
+  policy leaf and defer its alert. Retry failed evaluations and alert writes
+  on the next scan.
 - Retry transient handler failures within the dispatch budget. Permanent
   failures become outcomes. Retry persistence of a staged outcome without
   invoking the handler again. Handlers must deduplicate by command ID because
   a crash before staging can repeat delivery.
+- A pause blocks new handler attempts, including retries after backoff. Calls
+  already in progress can finish and record their outcomes. Resume starts a
+  fresh dispatch budget for deferred commands with their original IDs.
 - Once SQLite commits, RAM publication and required follow-up must survive
   caller cancellation. Keep external work outside the commit lock. Report
   follow-up failures even when the original caller has gone away.
 - Broadcast sends are optional notifications. A send error means there are
   no subscribers. Clients recover from authoritative state on reconnect.
   A failed receipt lookup is logged and the caller receives no receipt.
+- When the server reports an SSE cursor ahead of the restored ledger, the
+  dashboard adopts the server's sequence and clears the old feed, alert
+  history, event selection and verification result before refreshing.

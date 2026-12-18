@@ -491,3 +491,36 @@ test("incomplete frames are capped in UTF-8 bytes independently of completed fra
   expect(count).toBe(2);
   expect(() => parseSseChunk(data + "x", () => {})).toThrow("2 MiB");
 });
+
+test("a restored ledger resets the dashboard head and allows alert IDs to be reused", () => {
+  const previous = useGovernorStore.getState();
+  const { recordStreamMessage } = previous;
+  const alert = {
+    type: "human_alert",
+    alert: { id: 2, code: "x", message: "msg", seq: 6, created_at: 1, proposal_id: null },
+  } as const;
+  try {
+    recordStreamMessage({ ...sync, last_seq: 50, caught_up_from: null });
+    recordStreamMessage(alert);
+    recordStreamMessage({ ...sync, caught_up_from: 50, catchup_pending: true });
+    expect(useGovernorStore.getState().streamLastSeq).toBe(50);
+    recordStreamMessage({ ...resync, reason: "cursor_ahead", after_seq: 50 });
+    expect(useGovernorStore.getState().streamLastSeq).toBe(5);
+    expect(useGovernorStore.getState().unreadAlertCount).toBe(0);
+    expect(useGovernorStore.getState().recentStreamFeed).toHaveLength(1);
+    recordStreamMessage({
+      type: "event_committed",
+      kind: "escalate",
+      seq: 6,
+      author: "a",
+      event_hash_hex: "ab",
+      timestamp: 2,
+      mode: "active",
+    });
+    recordStreamMessage(alert);
+    expect(useGovernorStore.getState().streamLastSeq).toBe(6);
+    expect(useGovernorStore.getState().unreadAlertCount).toBe(1);
+  } finally {
+    useGovernorStore.setState(previous);
+  }
+});

@@ -119,29 +119,44 @@ pub async fn dispatch_with_retry(
     dispatch: &SignedActionDispatch,
     cfg: DispatcherConfig,
 ) -> (ActionOutcomeStatus, Option<String>) {
+    dispatch_while_eligible(registry, dispatch, cfg, |_| true)
+        .await
+        .expect("unconditional dispatch always produces an outcome")
+}
+
+/// Recheck after backoff. An ineligible command stays pending for recovery.
+pub(crate) async fn dispatch_while_eligible(
+    registry: &HandlerRegistry,
+    dispatch: &SignedActionDispatch,
+    cfg: DispatcherConfig,
+    mut eligible: impl FnMut(&ActionCommand) -> bool,
+) -> Option<(ActionOutcomeStatus, Option<String>)> {
     let Some(handler) = registry.get(&dispatch.command.handler_id) else {
-        return (
+        return Some((
             ActionOutcomeStatus::PermanentFailure,
             Some(format!(
                 "no statically registered handler for `{}`",
                 dispatch.command.handler_id
             )),
-        );
+        ));
     };
 
     let max_attempts = cfg.max_attempts.max(1);
     let mut last_err = String::new();
 
     for attempt in 1..=max_attempts {
+        if !eligible(&dispatch.command) {
+            return None;
+        }
         match handler.execute(dispatch).await {
             Ok(detail) => {
-                return (ActionOutcomeStatus::Succeeded, detail);
+                return Some((ActionOutcomeStatus::Succeeded, detail));
             }
             Err(DispatchError::Permanent(msg)) => {
-                return (
+                return Some((
                     ActionOutcomeStatus::PermanentFailure,
                     Some(format!("attempt {attempt}/{max_attempts}: {msg}")),
-                );
+                ));
             }
             Err(DispatchError::Transient(msg)) => {
                 last_err = format!("attempt {attempt}/{max_attempts}: {msg}");
@@ -164,12 +179,12 @@ pub async fn dispatch_with_retry(
         }
     }
 
-    (
+    Some((
         ActionOutcomeStatus::PermanentFailure,
         Some(format!(
             "exhausted {max_attempts} attempts; last error: {last_err}"
         )),
-    )
+    ))
 }
 
 // ---------------------------------------------------------------------------

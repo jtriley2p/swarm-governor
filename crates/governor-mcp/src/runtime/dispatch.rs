@@ -92,19 +92,23 @@ impl GovernorRuntime {
             delay = (delay * 2).min(Duration::from_secs(10));
         }
 
-        // Recovery may have captured the command before a pause or another completion.
-        {
+        // Resume must see a free slot if a pause prevents the first attempt or a retry.
+        let mut guard = Some(in_flight_guard);
+        let mut eligible = |command: &ActionCommand| {
             let state = self.state.read().unwrap();
-            if state.mode == GovernanceMode::Paused
-                || state
+            let ready = state.mode == GovernanceMode::Active
+                && state
                     .pending_effects
                     .get(&cmd_id)
-                    .is_none_or(|p| p.command != cmd)
-            {
-                // Release the slot before resume can publish Active and scan the outbox.
-                drop(in_flight_guard);
-                return;
+                    .is_some_and(|p| &p.command == command);
+            if !ready {
+                // Release before dropping the read lock so resume cannot miss this command.
+                drop(guard.take());
             }
+            ready
+        };
+        if !eligible(&cmd) {
+            return;
         }
         let cached_root = self
             .pending_effect_state_roots
@@ -144,8 +148,11 @@ impl GovernorRuntime {
             resolving_seq: dispatch.command.resolving_seq,
             timestamp: unix_now_secs(),
         });
-        let (status, raw_detail) =
-            dispatch_with_retry(&self.registry, &dispatch, self.dispatcher_cfg).await;
+        let Some((status, raw_detail)) =
+            dispatch_while_eligible(&self.registry, &dispatch, self.dispatcher_cfg, eligible).await
+        else {
+            return;
+        };
         let detail = raw_detail.map(|d| truncate_utf8_detail(d, MAX_WEBHOOK_ERROR_BODY_BYTES));
 
         let now = unix_now_secs();

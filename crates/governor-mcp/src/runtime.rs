@@ -37,7 +37,7 @@ use tracing::{error, info, warn};
 
 use crate::dispatcher::{
     DispatcherConfig, HandlerRegistry, MAX_WEBHOOK_ERROR_BODY_BYTES, SignedActionDispatch,
-    dispatch_with_retry,
+    dispatch_while_eligible,
 };
 use crate::error::{McpError, McpResult};
 use crate::evidence::EvidenceSource;

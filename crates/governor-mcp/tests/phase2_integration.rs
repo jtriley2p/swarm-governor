@@ -1814,7 +1814,9 @@ struct ScoreTally {
     eligible_voters: u64,
 }
 
-struct CustomScoreRule;
+struct CustomScoreRule {
+    fail_reserve_check: bool,
+}
 
 impl VotingRulePlugin for CustomScoreRule {
     fn id(&self) -> &'static str {
@@ -1940,6 +1942,9 @@ impl VotingRulePlugin for CustomScoreRule {
         remaining_active_weight: u128,
         _ctx: &EvalContext,
     ) -> Result<bool, GovernorError> {
+        if self.fail_reserve_check {
+            return Err(GovernorError::ArithmeticOverflow);
+        }
         let parsed: ScoreRuleConfig = from_cbor(cfg.as_slice())?;
         let t: ScoreTally = from_cbor(tally.as_slice())?;
         let remaining_voters = (remaining_active_weight / Weight::SCALE as u128) as u64;
@@ -2138,6 +2143,70 @@ impl ActionModule for CustomBudgetAction {
 }
 
 #[tokio::test]
+async fn scheduler_counts_failed_reserve_evaluation_once_per_leaf_per_tick() {
+    let tmp = TempDir::new().unwrap();
+    let const_path = tmp.path().join("constitution.yaml");
+    // Seat the entire jury so the first silent timeout requires a reserve check.
+    let yaml = test_constitution_yaml()
+        .replacen("k: 2", "k: 4", 1)
+        .replacen("kind: std.relative_majority\n        threshold: \"1/2\"",
+            "kind: custom.score_threshold\n        min_total_score: 12\n        max_score_per_voter: 10", 1);
+    fs::write(
+        &const_path,
+        format!("{yaml}\nsignature_suite: ecdsa-p384\n"),
+    )
+    .unwrap();
+    let engine = Arc::new(
+        standard_builder()
+            .with_voting_rule(Arc::new(CustomScoreRule {
+                fail_reserve_check: true,
+            }))
+            .build(),
+    );
+    let init = init_workspace(
+        &const_path,
+        &tmp.path().join("data"),
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:0",
+        unix_now_secs(),
+        &engine,
+    )
+    .unwrap();
+    let keys = FileKeyBackend::new(&init.keys_dir).unwrap();
+    let op = keys.get_server_operational_key().unwrap();
+    let pk = op.public_key();
+    let runtime = GovernorRuntime::open(
+        engine,
+        Arc::new(EventStore::open(&init.ledger_path).unwrap()),
+        op,
+        keys.get_server_checkpoint_key().unwrap(),
+        Arc::new(HandlerRegistry::new()),
+        DispatcherConfig::default(),
+        SchedulerConfig::default(),
+        EvidenceSource::None,
+    )
+    .unwrap();
+    let (url, _) = spawn_test_servers(runtime.clone()).await;
+    let client = SigningClient::new(AgentId::new("worker_1"), url, pk, Arc::new(keys)).unwrap();
+    client
+        .call_tool(
+            "gov_propose",
+            json!({
+                "action_type": "retract_artifact",
+                "params": {"artifact_id": "item", "reason": "review", "evidence_refs": []}
+            }),
+        )
+        .await
+        .unwrap();
+    let opened = runtime.state_snapshot().last_timestamp;
+    for now in [opened + 31, opened + 32] {
+        let summary = runtime.scheduler_tick(now).await.unwrap();
+        assert_eq!(summary.failures, 1);
+        assert!(runtime.store().list_alerts(10).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn phase2_custom_plugins_via_yaml_mcp_and_fail_closed_verify() {
     let custom_yaml = r#"constitution_version: 2
 
@@ -2195,7 +2264,9 @@ actions:
     // Build custom engine extending `governor-std` with zero edits to core or mcp!
     let custom_engine = Arc::new(
         standard_builder()
-            .with_voting_rule(Arc::new(CustomScoreRule))
+            .with_voting_rule(Arc::new(CustomScoreRule {
+                fail_reserve_check: false,
+            }))
             .with_action_module(Arc::new(CustomBudgetAction))
             .build(),
     );

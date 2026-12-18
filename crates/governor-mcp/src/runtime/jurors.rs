@@ -1,4 +1,5 @@
 use super::*;
+use governor_core::GovernorError;
 
 impl GovernorRuntime {
     pub(super) async fn replace_eligible_jurors(
@@ -102,6 +103,15 @@ impl GovernorRuntime {
                         }
                     }
                 }
+                NextJurorAction::ReserveCheckFailed {
+                    proposal_id,
+                    sub_policy_id,
+                    error,
+                } => {
+                    summary.failures += 1;
+                    warn!(%proposal_id, %sub_policy_id, %error, "reserve evaluation failed");
+                    failed_alerts.insert((proposal_id, sub_policy_id));
+                }
                 NextJurorAction::ReserveExhausted {
                     proposal_id,
                     sub_policy_id,
@@ -149,6 +159,11 @@ impl GovernorRuntime {
 enum NextJurorAction {
     None,
     Replace(JurorReplacedPayload),
+    ReserveCheckFailed {
+        proposal_id: ProposalId,
+        sub_policy_id: SubPolicyId,
+        error: GovernorError,
+    },
     ReserveExhausted {
         proposal_id: ProposalId,
         sub_policy_id: SubPolicyId,
@@ -234,23 +249,33 @@ fn find_next_juror_replacement(
                         new_juror,
                         reason,
                     });
-                } else if exhausted.is_none()
+                }
+                // Reserves and quorum are shared by every seat in this leaf.
+                if exhausted.is_none()
                     && !already_alerted.contains(&(proposal.id.clone(), sub_id.clone()))
-                    && !sortition_leaf_can_still_pass(
+                {
+                    exhausted = match try_sortition_leaf_can_still_pass(
                         state,
                         engine,
                         spec,
                         sub_id,
                         proposal.active_stage,
                         leaf_state,
-                    )
-                {
-                    exhausted = Some(NextJurorAction::ReserveExhausted {
-                        proposal_id: proposal.id.clone(),
-                        sub_policy_id: sub_id.clone(),
-                        seq: state.last_seq,
-                    });
+                    ) {
+                        Ok(true) => None,
+                        Ok(false) => Some(NextJurorAction::ReserveExhausted {
+                            proposal_id: proposal.id.clone(),
+                            sub_policy_id: sub_id.clone(),
+                            seq: state.last_seq,
+                        }),
+                        Err(error) => Some(NextJurorAction::ReserveCheckFailed {
+                            proposal_id: proposal.id.clone(),
+                            sub_policy_id: sub_id.clone(),
+                            error,
+                        }),
+                    };
                 }
+                break;
             }
         }
     }
@@ -268,15 +293,29 @@ pub fn sortition_leaf_can_still_pass(
     stage_idx: usize,
     leaf_state: &LeafState,
 ) -> bool {
-    let Ok(constitution) = state.constitution() else {
-        return true;
-    };
-    let Some(leaf_spec) = spec.policy.find_stage_leaf(stage_idx, sub_policy_id) else {
-        return true;
-    };
-    let Some(rule) = engine.voting_rule(&leaf_spec.rule.kind) else {
-        return true;
-    };
+    try_sortition_leaf_can_still_pass(state, engine, spec, sub_policy_id, stage_idx, leaf_state)
+        .unwrap_or_else(|error| {
+            warn!(%sub_policy_id, %error, "reserve evaluation failed");
+            true
+        })
+}
+
+fn try_sortition_leaf_can_still_pass(
+    state: &State,
+    engine: &GovernorEngine,
+    spec: &ActionSpec,
+    sub_policy_id: &SubPolicyId,
+    stage_idx: usize,
+    leaf_state: &LeafState,
+) -> Result<bool, GovernorError> {
+    let constitution = state.constitution()?;
+    let leaf_spec = spec
+        .policy
+        .find_stage_leaf(stage_idx, sub_policy_id)
+        .ok_or_else(|| GovernorError::InvalidPolicy(format!("missing leaf {sub_policy_id}")))?;
+    let rule = engine
+        .voting_rule(&leaf_spec.rule.kind)
+        .ok_or_else(|| GovernorError::MissingPlugin(leaf_spec.rule.kind.clone()))?;
     let remaining_active_unvoted_weight: u128 = leaf_state
         .weights
         .iter()
@@ -301,5 +340,4 @@ pub fn sortition_leaf_can_still_pass(
         remaining_active_unvoted_weight,
         &ctx,
     )
-    .unwrap_or(true)
 }
