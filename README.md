@@ -30,6 +30,17 @@ On first run, `governor` compiles `constitution.yaml`, auto-mints any missing ke
 
 To initialize without starting the server, use `governor init --constitution constitution.yaml` and later run `governor serve --data-dir .governor`.
 
+## System Architecture
+
+![Swarm Governor System Architecture](doc/architecture.svg)
+
+Swarm Governor splits untrusted agent execution, host-side signing, runtime I/O, and deterministic governance state into explicit trust boundaries:
+
+- **Host signing boundary (`governor proxy` / `governor signer`):** LLM agents sit outside the signing boundary and never touch private keys, nonces, or raw ledger sequence numbers. The host-side signer binds each agent's transport identity (`stdio`, per-agent Unix socket, or localhost bearer HTTP), performs challenge-response authentication, wraps mutations in canonical `SignedCommand` envelopes, and monotonically verifies server checkpoints against the pinned `server_pubkey`.
+- **Runtime & serialized commit pipeline (`crates/governor-mcp`):** `GovernorRuntime` separates the agent-facing MCP router (`:8787`, with live role/status gating and secret-ballot redaction) from the operator/auditor API (`:8788`, bearer-authenticated REST + SSE stream, optional `web/` admin SPA, and `HumanRoot`-signed commands). Every state mutation flows through a cancel-safe `commit_lock` pipeline (`engine.ingest` → atomic SQLite WAL append → `engine.apply_event`) that releases the lock before external I/O. Confined read-only evidence fetching, background scheduling (suspensions, juror swaps, expirations, checkpoints), and at-least-once signed effect dispatch (`DispatchProof` + `X-Governor-Command-Id`) run around that core.
+- **Pure deterministic kernel (`crates/governor-core` + `crates/governor-std`):** All state transitions execute in a pure, float-free kernel with zero disk, network, system-clock, or ambient-RNG access. Events are canonical RFC 8949 CBOR chained with BLAKE3, governing an `OrgGraph` (with 5 structural invariants), composable depth-bounded voting policies, incremental `state_root_hash`, and constitution-pinned plugins (`ML-DSA-65`, `SLH-DSA-128s`, `ECDSA P-384`, voting rules, action modules, and proposal guards).
+- **Durable ledger & offline verification:** SQLite WAL stores the hash-chained `events` log alongside `staged_outcomes`, `human_alerts`, and `revocation_receipts`. Any auditor can run `governor verify` read-only against the database to deterministically replay and verify the full chain from Genesis `#0`.
+
 ## Connecting Agents
 
 ### Single-agent `stdio` clients (Cursor, Claude Code, Codex)

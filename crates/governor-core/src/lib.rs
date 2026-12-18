@@ -11,6 +11,10 @@
 //!   clock or entropy inputs, returning `(State, Vec<Effect>)`.
 //! - [`GovernorEngine::verify_event_chain`] replays and verifies a full linear ledger from Genesis `#0`.
 //!
+//! # System Architecture
+//!
+#![doc = include_str!("../../../doc/architecture.svg")]
+//!
 //! # Modules
 //! - [`engine`] — [`GovernorEngine`] transition pipeline and [`EngineBuilder`] registry.
 //! - [`state`] — Event-sourced [`State`], [`ProposalState`], [`LeafState`], and [`State::state_root_hash`].

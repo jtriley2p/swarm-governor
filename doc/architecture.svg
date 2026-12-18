@@ -1,0 +1,203 @@
+<svg id="flint-arch" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 756" width="880" height="756" role="img" aria-label="Swarm Governor System Architecture">
+<style>
+#flint-arch { display: block; width: 100%; max-width: 880px; height: auto; font-family: "Chakra Petch", ui-sans-serif, system-ui, sans-serif; }
+#flint-arch .mono { font-family: "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+#flint-arch .eyebrow { font-family: "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 9px; font-weight: 500; letter-spacing: 0.65px; }
+#flint-arch .h1 { font-size: 17px; font-weight: 600; fill: #f9f6f2; letter-spacing: -0.2px; }
+#flint-arch .h2 { font-size: 13px; font-weight: 600; fill: #f9f6f2; }
+#flint-arch .h3 { font-size: 12px; font-weight: 600; fill: #f9f6f2; }
+#flint-arch .h4 { font-size: 10.5px; font-weight: 600; fill: #f9f6f2; }
+#flint-arch .body { font-size: 10px; font-weight: 400; fill: #ece9e4; }
+#flint-arch .muted { font-size: 9.5px; font-weight: 400; fill: #b6b2ad; }
+#flint-arch .subtle { font-size: 9px; font-weight: 400; fill: #9c9793; }
+#flint-arch .code { font-family: "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 9px; font-weight: 400; font-variant-numeric: tabular-nums; }
+#flint-arch .code-bold { font-family: "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 9.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#flint-arch .code-sm { font-family: "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 8.5px; font-weight: 400; font-variant-numeric: tabular-nums; }
+</style>
+<defs>
+<pattern id="flint-dot-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+<circle cx="10" cy="10" r="0.85" fill="#ece9e4" fill-opacity="0.09" />
+</pattern>
+<marker id="flint-arr-ink" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M0.5 1 L7.5 4 L0.5 7 Z" fill="#b6b2ad" />
+</marker>
+<marker id="flint-arr-bright" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M0.5 1 L7.5 4 L0.5 7 Z" fill="#ece9e4" />
+</marker>
+<marker id="flint-arr-teal" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M0.5 1 L7.5 4 L0.5 7 Z" fill="#54cbb9" />
+</marker>
+<marker id="flint-arr-slate" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M0.5 1 L7.5 4 L0.5 7 Z" fill="#4d8bce" />
+</marker>
+<marker id="flint-arr-clay" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M0.5 1 L7.5 4 L0.5 7 Z" fill="#c87f37" />
+</marker>
+</defs>
+<rect x="0" y="0" width="880" height="756" fill="#1c1917" />
+<rect x="0" y="0" width="880" height="756" fill="url(#flint-dot-grid)" />
+<rect x="1" y="1" width="878" height="754" fill="none" stroke="#ece9e4" stroke-opacity="0.18" stroke-width="2" />
+<text x="20" y="28" class="eyebrow" fill="#9c9793">SWARM GOVERNOR // SYSTEM ARCHITECTURE</text>
+<text x="20" y="48" class="h1">Cryptographic Self-Governance Runtime &amp; Deterministic Kernel</text>
+<rect x="614" y="21" width="128" height="24" fill="#152724" stroke="#54cbb9" stroke-width="2" />
+<text x="678" y="36" text-anchor="middle" class="eyebrow" fill="#54cbb9">PQC + ECDSA P-384</text>
+<rect x="750" y="21" width="110" height="24" fill="#221f1d" stroke="#ece9e4" stroke-opacity="0.44" stroke-width="2" />
+<text x="805" y="36" text-anchor="middle" class="eyebrow" fill="#ece9e4">ZERO-FLOAT CORE</text>
+<line x1="20" y1="59" x2="860" y2="59" stroke="#ece9e4" stroke-opacity="0.12" stroke-width="2" />
+<rect x="20" y="74" width="256" height="142" fill="#292215" stroke="#eec060" stroke-width="2" stroke-dasharray="6 4" />
+<rect x="20" y="74" width="256" height="4" fill="#eec060" />
+<text x="32" y="93" class="eyebrow" fill="#eec060">UNTRUSTED BOUNDARY</text>
+<text x="32" y="109" class="h2">Agent Sandbox (LLMs)</text>
+<line x1="22" y1="117" x2="274" y2="117" stroke="#eec060" stroke-opacity="0.25" stroke-width="2" />
+<text x="32" y="133" class="muted">No private keys, nonces, or raw seq</text>
+<rect x="32" y="142" width="70" height="20" fill="#1c1917" stroke="#eec060" stroke-opacity="0.55" stroke-width="1.5" />
+<text x="67" y="155" text-anchor="middle" class="code-sm" fill="#ece9e4">gov_status</text>
+<rect x="108" y="142" width="76" height="20" fill="#1c1917" stroke="#eec060" stroke-opacity="0.55" stroke-width="1.5" />
+<text x="146" y="155" text-anchor="middle" class="code-sm" fill="#ece9e4">gov_propose</text>
+<rect x="190" y="142" width="60" height="20" fill="#1c1917" stroke="#eec060" stroke-opacity="0.55" stroke-width="1.5" />
+<text x="220" y="155" text-anchor="middle" class="code-sm" fill="#ece9e4">gov_vote</text>
+<rect x="32" y="168" width="122" height="20" fill="#1c1917" stroke="#eec060" stroke-opacity="0.55" stroke-width="1.5" />
+<text x="93" y="181" text-anchor="middle" class="code-sm" fill="#ece9e4">gov_fetch_evidence</text>
+<rect x="160" y="168" width="90" height="20" fill="#1c1917" stroke="#eec060" stroke-opacity="0.55" stroke-width="1.5" />
+<text x="205" y="181" text-anchor="middle" class="code-sm" fill="#ece9e4">gov_escalate</text>
+<text x="32" y="205" class="subtle">Role-gated MCP tools · redacted views</text>
+<line x1="280" y1="145" x2="310" y2="145" stroke="#b6b2ad" stroke-width="2" marker-start="url(#flint-arr-ink)" marker-end="url(#flint-arr-ink)" />
+<text x="295" y="135" text-anchor="middle" class="code-sm" fill="#9c9793">STDIO</text>
+<text x="295" y="159" text-anchor="middle" class="code-sm" fill="#9c9793">SOCK</text>
+<rect x="314" y="74" width="272" height="142" fill="#221f1d" stroke="#ece9e4" stroke-opacity="0.44" stroke-width="2" />
+<rect x="314" y="74" width="272" height="4" fill="#ece9e4" />
+<text x="326" y="93" class="eyebrow" fill="#9c9793">HOST SIGNER</text>
+<text x="574" y="93" text-anchor="end" class="code-sm" fill="#b6b2ad">proxy | signer</text>
+<text x="326" y="109" class="h2">Host Signing Boundary</text>
+<line x1="316" y1="117" x2="584" y2="117" stroke="#ece9e4" stroke-opacity="0.12" stroke-width="2" />
+<rect x="326" y="130" width="4" height="4" fill="#ece9e4" />
+<text x="336" y="135" class="body">SigningClient + zeroized KeyBackend</text>
+<rect x="326" y="150" width="4" height="4" fill="#ece9e4" />
+<text x="336" y="155" class="body">Challenge-response auth &amp; nonces</text>
+<rect x="326" y="170" width="4" height="4" fill="#ece9e4" />
+<text x="336" y="175" class="body">Canonical SignedCommand wrapping</text>
+<rect x="326" y="190" width="4" height="4" fill="#ece9e4" />
+<text x="336" y="195" class="body">Local monotonic checkpoint verify</text>
+<rect x="606" y="74" width="254" height="142" fill="#221f1d" stroke="#4d8bce" stroke-opacity="0.8" stroke-width="2" />
+<rect x="606" y="74" width="254" height="4" fill="#4d8bce" />
+<text x="618" y="93" class="eyebrow" fill="#4d8bce">HUMAN ROOT &amp; AUDIT</text>
+<text x="618" y="109" class="h2">Operators &amp; Admin UI</text>
+<line x1="608" y1="117" x2="858" y2="117" stroke="#ece9e4" stroke-opacity="0.12" stroke-width="2" />
+<rect x="618" y="130" width="4" height="4" fill="#4d8bce" />
+<text x="628" y="135" class="body">Offline 1-of-N HumanRoot keys</text>
+<rect x="618" y="150" width="4" height="4" fill="#4d8bce" />
+<text x="628" y="155" class="body">SLH-DSA-128s or ECDSA P-384</text>
+<rect x="618" y="170" width="4" height="4" fill="#4d8bce" />
+<text x="628" y="175" class="body">web/ SPA · REST + SSE stream</text>
+<rect x="618" y="190" width="4" height="4" fill="#4d8bce" />
+<text x="628" y="195" class="body">governor keygen &amp; offline verify</text>
+<rect x="20" y="258" width="840" height="246" fill="#141110" stroke="#ece9e4" stroke-opacity="0.28" stroke-width="2" />
+<text x="34" y="278" class="eyebrow" fill="#f9f6f2">GOVERNOR-MCP RUNTIME</text>
+<text x="192" y="278" class="code-sm" fill="#9c9793">GovernorRuntime · Axum · Tokio</text>
+<text x="846" y="278" text-anchor="end" class="eyebrow" fill="#9c9793">HOST PROCESS</text>
+<line x1="22" y1="286" x2="858" y2="286" stroke="#ece9e4" stroke-opacity="0.10" stroke-width="2" />
+<line x1="450" y1="219" x2="450" y2="294" stroke="#ece9e4" stroke-width="2" marker-start="url(#flint-arr-bright)" marker-end="url(#flint-arr-bright)" />
+<text x="459" y="242" class="code-sm" fill="#b6b2ad">SignedCommand · JSON-RPC</text>
+<line x1="733" y1="219" x2="733" y2="294" stroke="#4d8bce" stroke-width="2" marker-start="url(#flint-arr-slate)" marker-end="url(#flint-arr-slate)" />
+<text x="742" y="242" class="code-sm" fill="#4d8bce">REST · SSE · RootCmd</text>
+<rect x="36" y="298" width="248" height="78" fill="#221f1d" stroke="#ece9e4" stroke-opacity="0.28" stroke-width="2" />
+<text x="48" y="317" class="h3">Evidence Fetcher</text>
+<text x="272" y="317" text-anchor="end" class="eyebrow" fill="#9c9793">READ-ONLY</text>
+<text x="48" y="336" class="muted">Confined --evidence-dir (O_NOFOLLOW)</text>
+<text x="48" y="351" class="muted">or --evidence-base-url (no redirects)</text>
+<text x="48" y="366" class="muted">BLAKE3 / SHA-256 + byte cap + framing</text>
+<line x1="288" y1="337" x2="310" y2="337" stroke="#b6b2ad" stroke-width="2" marker-start="url(#flint-arr-ink)" marker-end="url(#flint-arr-ink)" />
+<rect x="314" y="298" width="272" height="78" fill="#221f1d" stroke="#ece9e4" stroke-opacity="0.44" stroke-width="2" />
+<text x="326" y="317" class="h3">Agent MCP Router</text>
+<text x="574" y="317" text-anchor="end" class="code" fill="#ece9e4">:8787</text>
+<text x="326" y="336" class="code-sm" fill="#b6b2ad">/auth/* · /mcp · /agent/checkpoint</text>
+<text x="326" y="351" class="muted">Live role/status gate · ballot redaction</text>
+<text x="326" y="366" class="muted">Piggybacks x-governor-checkpoint</text>
+<rect x="606" y="298" width="238" height="78" fill="#221f1d" stroke="#4d8bce" stroke-opacity="0.75" stroke-width="2" />
+<text x="618" y="317" class="h3">Admin / Auditor</text>
+<text x="832" y="317" text-anchor="end" class="code" fill="#4d8bce">:8788</text>
+<text x="618" y="336" class="code-sm" fill="#b6b2ad">/admin/* · SSE /admin/stream</text>
+<text x="618" y="351" class="muted">Bearer auth · Host allowlist</text>
+<text x="618" y="366" class="muted">HumanRoot cmds · --ui-dir SPA</text>
+<line x1="450" y1="376" x2="450" y2="396" stroke="#ece9e4" stroke-width="2" marker-end="url(#flint-arr-bright)" />
+<path d="M 664 376 V 388 H 544 V 396" fill="none" stroke="#4d8bce" stroke-width="2" marker-end="url(#flint-arr-slate)" />
+<rect x="36" y="400" width="226" height="90" fill="#221f1d" stroke="#ece9e4" stroke-opacity="0.28" stroke-width="2" />
+<text x="48" y="419" class="h3">Background Scheduler</text>
+<text x="48" y="437" class="muted">SuspensionLifted · ProposalExpired</text>
+<text x="48" y="452" class="muted">JurorReplaced (timeout / sanction)</text>
+<text x="48" y="467" class="muted">Periodic &amp; post-resolution ckpts</text>
+<text x="48" y="482" class="subtle">Reserve exhaustion alerts</text>
+<line x1="262" y1="445" x2="286" y2="445" stroke="#b6b2ad" stroke-width="2" marker-end="url(#flint-arr-ink)" />
+<rect x="290" y="400" width="296" height="90" fill="#152724" stroke="#54cbb9" stroke-width="2" />
+<rect x="290" y="400" width="4" height="90" fill="#54cbb9" />
+<text x="304" y="419" class="h3">Serialized Commit Pipeline</text>
+<text x="574" y="419" text-anchor="end" class="code-sm" fill="#54cbb9">commit_lock</text>
+<text x="304" y="437" class="code" fill="#ece9e4">01  engine.ingest() → canonical Event</text>
+<text x="304" y="452" class="code" fill="#ece9e4">02  Atomic SQLite WAL append</text>
+<text x="304" y="467" class="code" fill="#ece9e4">03  engine.apply_event() → RAM state</text>
+<text x="304" y="482" class="code-sm" fill="#54cbb9">Cancel-safe; unlocks before external I/O</text>
+<line x1="586" y1="432" x2="612" y2="432" stroke="#54cbb9" stroke-width="2" marker-end="url(#flint-arr-teal)" />
+<line x1="616" y1="458" x2="590" y2="458" stroke="#b6b2ad" stroke-width="2" marker-end="url(#flint-arr-ink)" />
+<rect x="616" y="400" width="228" height="90" fill="#221f1d" stroke="#c87f37" stroke-opacity="0.85" stroke-width="2" />
+<text x="628" y="419" class="h3">Effect Dispatcher</text>
+<text x="628" y="437" class="muted">Server-signed DispatchProof</text>
+<text x="628" y="452" class="muted">At-least-once + backoff retry</text>
+<text x="628" y="467" class="muted">builtin.escalate / sanction</text>
+<text x="628" y="482" class="muted">Webhook → ActionOutcome</text>
+<line x1="364" y1="493" x2="364" y2="540" stroke="#54cbb9" stroke-width="2" marker-start="url(#flint-arr-teal)" marker-end="url(#flint-arr-teal)" />
+<text x="355" y="528" text-anchor="end" class="code-sm" fill="#54cbb9">ingest / apply</text>
+<line x1="520" y1="490" x2="520" y2="540" stroke="#4d8bce" stroke-width="2" marker-end="url(#flint-arr-slate)" />
+<text x="511" y="528" text-anchor="end" class="code-sm" fill="#4d8bce">WAL commit</text>
+<line x1="640" y1="490" x2="640" y2="540" stroke="#b6b2ad" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#flint-arr-ink)" />
+<text x="631" y="528" text-anchor="end" class="code-sm" fill="#9c9793">stage</text>
+<line x1="762" y1="490" x2="762" y2="540" stroke="#c87f37" stroke-width="2" marker-end="url(#flint-arr-clay)" />
+<text x="771" y="528" class="code-sm" fill="#c87f37">dispatch</text>
+<rect x="20" y="544" width="416" height="170" fill="#221f1d" stroke="#54cbb9" stroke-width="2" />
+<rect x="20" y="544" width="416" height="4" fill="#54cbb9" />
+<text x="32" y="566" class="h2">Pure Deterministic Kernel</text>
+<text x="424" y="566" text-anchor="end" class="eyebrow" fill="#54cbb9">ZERO I/O · CLOCK · FLOATS</text>
+<rect x="32" y="578" width="392" height="58" fill="#141110" stroke="#ece9e4" stroke-opacity="0.20" stroke-width="2" />
+<text x="42" y="595" class="code-bold" fill="#54cbb9">governor-core</text>
+<text x="144" y="595" class="subtle">Engine, State &amp; Invariants</text>
+<text x="42" y="612" class="muted">GovernorEngine · OrgGraph (5 invariants) · Policy trees (depth ≤ 2)</text>
+<text x="42" y="627" class="subtle">imbl archive · state_root_hash · RFC 8949 CBOR · BLAKE3 · Weight</text>
+<rect x="32" y="644" width="392" height="58" fill="#141110" stroke="#ece9e4" stroke-opacity="0.20" stroke-width="2" />
+<text x="42" y="661" class="code-bold" fill="#54cbb9">governor-std</text>
+<text x="136" y="661" class="subtle">Constitution-Pinned Plugins</text>
+<text x="42" y="678" class="muted">ML-DSA-65 · SLH-DSA-128s · ECDSA P-384 · 4 voting rules</text>
+<text x="42" y="693" class="subtle">5 action modules · 3 proposal guards · authority_over weights</text>
+<rect x="454" y="544" width="210" height="170" fill="#221f1d" stroke="#4d8bce" stroke-width="2" />
+<rect x="454" y="544" width="210" height="4" fill="#4d8bce" />
+<text x="466" y="566" class="h2">SQLite WAL Store</text>
+<text x="466" y="580" class="code-sm" fill="#9c9793">EventStore · hash-chained</text>
+<rect x="466" y="590" width="186" height="22" fill="#141110" stroke="#ece9e4" stroke-opacity="0.22" stroke-width="1.5" />
+<text x="474" y="604" class="code" fill="#ece9e4">events</text>
+<text x="644" y="604" text-anchor="end" class="code-sm" fill="#4d8bce">CBOR log</text>
+<rect x="466" y="617" width="186" height="22" fill="#141110" stroke="#ece9e4" stroke-opacity="0.22" stroke-width="1.5" />
+<text x="474" y="631" class="code" fill="#ece9e4">staged_outcomes</text>
+<rect x="466" y="644" width="186" height="22" fill="#141110" stroke="#ece9e4" stroke-opacity="0.22" stroke-width="1.5" />
+<text x="474" y="658" class="code" fill="#ece9e4">human_alerts</text>
+<rect x="466" y="671" width="186" height="22" fill="#141110" stroke="#ece9e4" stroke-opacity="0.22" stroke-width="1.5" />
+<text x="474" y="685" class="code" fill="#ece9e4">revocation_receipts</text>
+<text x="466" y="706" class="code-sm" fill="#9c9793">Offline audit: governor verify</text>
+<rect x="682" y="544" width="178" height="170" fill="#221f1d" stroke="#c87f37" stroke-width="2" stroke-dasharray="6 4" />
+<rect x="682" y="544" width="178" height="4" fill="#c87f37" />
+<text x="694" y="566" class="h2">Action Targets</text>
+<text x="694" y="580" class="code-sm" fill="#c87f37">Signed DispatchProof</text>
+<rect x="694" y="592" width="154" height="52" fill="#141110" stroke="#ece9e4" stroke-opacity="0.22" stroke-width="1.5" />
+<text x="703" y="609" class="h4">HTTP Webhooks</text>
+<text x="703" y="624" class="code-sm" fill="#c87f37">X-Governor-Command-Id</text>
+<text x="703" y="637" class="subtle">Idempotent delivery</text>
+<rect x="694" y="652" width="154" height="52" fill="#141110" stroke="#ece9e4" stroke-opacity="0.22" stroke-width="1.5" />
+<text x="703" y="669" class="h4">Builtin Handlers</text>
+<text x="703" y="684" class="code-sm" fill="#b6b2ad">builtin.escalate</text>
+<text x="703" y="697" class="code-sm" fill="#b6b2ad">builtin.sanction</text>
+<line x1="20" y1="726" x2="860" y2="726" stroke="#ece9e4" stroke-opacity="0.12" stroke-width="2" />
+<rect x="20" y="736" width="14" height="10" fill="#292215" stroke="#eec060" stroke-width="1.5" stroke-dasharray="3 2" />
+<text x="40" y="744" class="eyebrow" fill="#9c9793">UNTRUSTED / EXTERNAL</text>
+<rect x="188" y="736" width="14" height="10" fill="#152724" stroke="#54cbb9" stroke-width="1.5" />
+<text x="208" y="744" class="eyebrow" fill="#9c9793">COMMIT &amp; PURE KERNEL</text>
+<rect x="366" y="736" width="14" height="10" fill="#221f1d" stroke="#4d8bce" stroke-width="1.5" />
+<text x="386" y="744" class="eyebrow" fill="#9c9793">OPERATOR / LEDGER</text>
+<text x="860" y="744" text-anchor="end" class="eyebrow" fill="#9c9793">REPLAY: governor verify → GENESIS #0</text>
+</svg>

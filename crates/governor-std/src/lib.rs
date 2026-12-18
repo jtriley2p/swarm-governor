@@ -3,6 +3,10 @@
 //! Wire all built-in plugins into a [`GovernorEngine`] via [`standard_engine`] or customize from
 //! [`standard_builder`], [`register_std`], [`register_std_plugins`], and [`register_std_signatures`].
 //!
+//! # System Architecture
+//!
+#![doc = include_str!("../../../doc/architecture.svg")]
+//!
 //! # Modules
 //! - [`signatures`] — `ml-dsa-65` & `slh-dsa-sha2-128s` (`pqc` feature), `ecdsa-p384` (`ecdsa-p384` feature).
 //! - [`weights`] — `std.authority_over` ([`AuthorityOverWeightResolver`]) and [`UniformWeightResolver`].

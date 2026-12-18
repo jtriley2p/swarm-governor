@@ -5,6 +5,10 @@
 //! ([`proxy`] or [`signer`]) bind transport identity via [`SigningClient`], authenticate with
 //! challenge-response signatures, sign mutations, and verify server checkpoints locally.
 //!
+//! # System Architecture
+//!
+#![doc = include_str!("../../../doc/architecture.svg")]
+//!
 //! # Modules
 //! - [`runtime`] — [`GovernorRuntime`] commit pipeline, sessions, scheduler, checkpoints, and dispatch recovery.
 //! - [`store`] — Append-only SQLite WAL [`EventStore`], staged outcomes, alerts, revocations, and verification.
