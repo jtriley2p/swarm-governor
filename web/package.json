@@ -7,7 +7,11 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc -b --noEmit"
+    "typecheck": "tsc -b --noEmit",
+    "test": "bun test",
+    "lint": "biome lint src vite.config.ts",
+    "format-check": "biome format src vite.config.ts",
+    "verify": "bun run test && bun run lint && bun run format-check && bun run typecheck && bun run build"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.90.0",
@@ -22,6 +26,7 @@
     "zustand": "^5.0.5"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@tailwindcss/vite": "^4.1.7",
     "@types/d3-force": "^3.0.10",
     "@types/d3-selection": "^3.0.14",

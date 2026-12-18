@@ -720,7 +720,7 @@ impl FileKeyBackend {
                 let raw = Zeroizing::new(s.to_bytes());
                 KeyFileRecord {
                     alg: ALG_SLH_DSA.to_owned(),
-                    seed_hex: hex::encode(&*raw),
+                    seed_hex: hex::encode(*raw),
                     pubkey_hex: hex::encode(pubkey.as_bytes()),
                 }
             }

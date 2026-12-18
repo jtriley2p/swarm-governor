@@ -1,3 +1,4 @@
+import { adminKey } from "../api/queries";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { fetchHealth, fetchVerify } from "../api/client";
@@ -29,7 +30,7 @@ export function HeaderStrip() {
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const healthQuery = useQuery({
-    queryKey: ["health", adminBaseUrl, connectionEpoch],
+    queryKey: adminKey("health", adminBaseUrl, connectionEpoch),
     queryFn: ({ signal }) => fetchHealth(cfg, signal),
     refetchInterval: streamStatus === "live" ? 30_000 : 10_000,
     retry: false,

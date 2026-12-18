@@ -1241,7 +1241,7 @@ pub fn init_workspace(
         research_agents.push(ResearchAgentEntry {
             agent_id: aid.clone(),
             socket_path: sockets_dir.join(format!("{aid}.sock")),
-            bearer_token: hex::encode(&*tok_bytes),
+            bearer_token: hex::encode(*tok_bytes),
         });
     }
     let manifest = ResearchManifest {

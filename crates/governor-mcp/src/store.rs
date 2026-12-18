@@ -396,7 +396,7 @@ impl EventStore {
         )?;
 
         let mut stored_alerts = Vec::with_capacity(alerts.len());
-        for (alert, alert_seq_i64) in alerts.iter().zip(alert_seqs.into_iter()) {
+        for (alert, alert_seq_i64) in alerts.iter().zip(alert_seqs) {
             tx.execute(
                 "INSERT INTO human_alerts (code, message, proposal_id, seq, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",

@@ -1,3 +1,5 @@
+import { invalidations, refreshKeys, type Resource } from "./queries";
+import { ALL_EVENT_KINDS } from "./types";
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, buildAdminUrl, buildAuthHeaders } from "./client";
@@ -23,7 +25,7 @@ export function isValidSseEventId(id: string | null | undefined): id is string {
 }
 
 function isFiniteNumber(v: unknown): v is number {
-  return typeof v === "number" && Number.isFinite(v);
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 }
 
 export function parseAdminStreamFrame(rawData: string): AdminStreamMessage | null {
@@ -36,8 +38,18 @@ export function parseAdminStreamFrame(rawData: string): AdminStreamMessage | nul
     if (typeof obj.type !== "string") {
       return null;
     }
+    const modeValid = obj.mode === "active" || obj.mode === "paused";
+    const optionalString = (v: unknown) => v === undefined || typeof v === "string";
     switch (obj.type) {
       case "sync":
+        if (
+          !modeValid ||
+          !isFiniteNumber(obj.last_checkpoint_id) ||
+          !isFiniteNumber(obj.server_time) ||
+          (obj.catchup_pending !== undefined && typeof obj.catchup_pending !== "boolean") ||
+          obj.caught_up_from === undefined
+        )
+          return null;
         if (!isFiniteNumber(obj.last_seq)) return null;
         if (
           obj.caught_up_from !== undefined &&
@@ -48,9 +60,22 @@ export function parseAdminStreamFrame(rawData: string): AdminStreamMessage | nul
         }
         return parsed as AdminStreamMessage;
       case "resync_required":
+        if (
+          typeof obj.reason !== "string" ||
+          [obj.skipped, obj.after_seq].some((v) => v !== undefined && !isFiniteNumber(v))
+        )
+          return null;
         if (!isFiniteNumber(obj.last_seq)) return null;
         return parsed as AdminStreamMessage;
       case "event_committed":
+        if (
+          !modeValid ||
+          !ALL_EVENT_KINDS.some((k) => k === obj.kind) ||
+          typeof obj.event_hash_hex !== "string" ||
+          !isFiniteNumber(obj.timestamp) ||
+          !optionalString(obj.proposal_id)
+        )
+          return null;
         if (
           !isFiniteNumber(obj.seq) ||
           typeof obj.kind !== "string" ||
@@ -60,6 +85,8 @@ export function parseAdminStreamFrame(rawData: string): AdminStreamMessage | nul
         }
         return parsed as AdminStreamMessage;
       case "checkpoint":
+        if (typeof obj.state_root_hash_hex !== "string" || !isFiniteNumber(obj.timestamp))
+          return null;
         if (
           !isFiniteNumber(obj.seq) ||
           !isFiniteNumber(obj.checkpoint_id) ||
@@ -72,17 +99,39 @@ export function parseAdminStreamFrame(rawData: string): AdminStreamMessage | nul
         const alert = obj.alert;
         if (!alert || typeof alert !== "object" || Array.isArray(alert)) return null;
         const a = alert as Record<string, unknown>;
-        if (!isFiniteNumber(a.id) || typeof a.code !== "string") return null;
+        if (
+          typeof a.message !== "string" ||
+          !(a.proposal_id === null || typeof a.proposal_id === "string") ||
+          !isFiniteNumber(a.seq) ||
+          !isFiniteNumber(a.created_at) ||
+          !isFiniteNumber(a.id) ||
+          typeof a.code !== "string"
+        )
+          return null;
         return parsed as AdminStreamMessage;
       }
       case "revocation": {
         const receipt = obj.receipt;
         if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return null;
         const r = receipt as Record<string, unknown>;
-        if (typeof r.agent_id !== "string") return null;
+        if (
+          !isFiniteNumber(r.revoked_seq) ||
+          !isFiniteNumber(r.timestamp) ||
+          [r.pubkey_alg, r.pubkey_hex, r.signature_hex].some((v) => typeof v !== "string") ||
+          typeof r.agent_id !== "string"
+        )
+          return null;
         return parsed as AdminStreamMessage;
       }
       case "effect_status":
+        if (
+          typeof obj.action_type !== "string" ||
+          !isFiniteNumber(obj.resolving_seq) ||
+          !isFiniteNumber(obj.timestamp) ||
+          !optionalString(obj.detail) ||
+          !optionalString(obj.proposal_id)
+        )
+          return null;
         if (
           typeof obj.command_id !== "string" ||
           typeof obj.handler_id !== "string" ||
@@ -114,7 +163,15 @@ export function parseSseChunk(buffer: string, onFrame: (frame: ParsedSseFrame) =
   const blocks = normalized.split("\n\n");
   const remainder = (blocks.pop() ?? "") + (deferTrailingCr ? "\r" : "");
 
+  function checkSize(value: string) {
+    if (
+      value.length > MAX_SSE_BUFFER_BYTES / 3 &&
+      new TextEncoder().encode(value).length > MAX_SSE_BUFFER_BYTES
+    )
+      throw new Error("SSE frame buffer exceeded 2 MiB limit");
+  }
   for (const block of blocks) {
+    checkSize(block);
     if (!block.trim()) continue;
     let id: string | undefined;
     let event: string | undefined;
@@ -144,42 +201,8 @@ export function parseSseChunk(buffer: string, onFrame: (frame: ParsedSseFrame) =
     }
   }
 
+  checkSize(remainder);
   return remainder;
-}
-
-export function committedQueryKeys(kind: string): string[] {
-  const toInvalidate = ["health", "events"];
-  if (
-    kind === "proposal" ||
-    kind === "vote" ||
-    kind === "proposal_expired" ||
-    kind === "juror_replaced" ||
-    kind === "emergency_pause" ||
-    kind === "emergency_resume"
-  ) {
-    toInvalidate.push("proposals");
-  }
-  if (
-    kind === "proposal_expired" ||
-    kind === "register_agent" ||
-    kind === "expel" ||
-    kind === "rotate_agent_key" ||
-    kind === "lift_sanction" ||
-    kind === "reset_strikes" ||
-    kind === "human_graph_mutation" ||
-    kind === "suspension_lifted" ||
-    kind === "vote" ||
-    kind === "proposal"
-  ) {
-    toInvalidate.push("orgSummary", "agents", "agentDetail");
-  }
-  if (kind === "action_outcome" || kind === "escalate" || kind === "proposal") {
-    toInvalidate.push("effects");
-  }
-  if (kind === "escalate") {
-    toInvalidate.push("alerts", "agentDetail");
-  }
-  return toInvalidate;
 }
 
 /**
@@ -215,10 +238,12 @@ export function useAdminStream() {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     // Micro-batch query invalidations over 25ms windows so rapid event bursts don't storm REST endpoints.
-    const pendingKeys = new Set<string>();
+    const pendingKeys = new Set<Resource>();
+    let refreshAll = false;
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const scheduleInvalidation = (...keys: string[]) => {
+    const scheduleInvalidation = (keys: Resource[]) => {
+      if (!keys.length) refreshAll = true;
       for (const k of keys) pendingKeys.add(k);
       if (flushTimer !== null) return;
       flushTimer = setTimeout(() => {
@@ -226,13 +251,14 @@ export function useAdminStream() {
         if (disposed) return;
         const keysToFlush = Array.from(pendingKeys);
         pendingKeys.clear();
-        if (keysToFlush.includes("*")) {
-          void queryClient.invalidateQueries();
-          return;
+        for (const queryKey of refreshKeys(
+          adminBaseUrl,
+          connectionEpoch,
+          refreshAll ? [] : keysToFlush,
+        )) {
+          void queryClient.invalidateQueries({ queryKey });
         }
-        for (const key of keysToFlush) {
-          void queryClient.invalidateQueries({ queryKey: [key] });
-        }
+        refreshAll = false;
       }, 25);
     };
 
@@ -240,42 +266,8 @@ export function useAdminStream() {
       const store = useGovernorStore.getState();
       store.recordStreamMessage(msg);
 
-      switch (msg.type) {
-        case "sync":
-          store.setStreamState({ status: "live", error: null });
-          scheduleInvalidation(
-            "health",
-            "orgSummary",
-            "agents",
-            "agentDetail",
-            "proposals",
-            "alerts",
-            "effects",
-            "revocations",
-            "events",
-            "checkpoints",
-          );
-          break;
-        case "resync_required":
-          scheduleInvalidation("*");
-          break;
-        case "event_committed": {
-          scheduleInvalidation(...committedQueryKeys(msg.kind));
-          break;
-        }
-        case "checkpoint":
-          scheduleInvalidation("health", "checkpoints");
-          break;
-        case "human_alert":
-          scheduleInvalidation("alerts", "health");
-          break;
-        case "revocation":
-          scheduleInvalidation("revocations", "orgSummary", "agents", "agentDetail");
-          break;
-        case "effect_status":
-          scheduleInvalidation("effects", "health");
-          break;
-      }
+      if (msg.type === "sync") store.setStreamState({ status: "live", error: null });
+      scheduleInvalidation(invalidations(msg));
     };
 
     const connect = async () => {
@@ -344,10 +336,7 @@ export function useAdminStream() {
           const { done, value } = await reader.read();
           if (disposed || done) break;
           buffer += decoder.decode(value, { stream: true });
-          if (buffer.length > MAX_SSE_BUFFER_BYTES) {
-            abortCtrl.abort();
-            throw new Error("SSE frame buffer exceeded 2 MiB limit");
-          }
+
           buffer = parseSseChunk(buffer, (frame) => {
             if (disposed) return;
             const parsed = parseAdminStreamFrame(frame.data);

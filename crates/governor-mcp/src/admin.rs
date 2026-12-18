@@ -128,7 +128,7 @@ pub fn build_admin_router_with_config(
             .flat_map(|entry| {
                 entry
                     .split(',')
-                    .filter_map(|s| normalize_host_for_allowlist(s))
+                    .filter_map(normalize_host_for_allowlist)
                     .collect::<Vec<_>>()
             })
             .collect(),
@@ -1277,12 +1277,12 @@ async fn admin_agents(
         }
 
         if let Some(ref st_filter) = status_filter {
-            let matches_status = match (st_filter.as_str(), node.status) {
-                ("active", AgentStatus::Active) => true,
-                ("suspended", AgentStatus::Suspended { .. }) => true,
-                ("expelled", AgentStatus::Expelled) => true,
-                _ => false,
-            };
+            let matches_status = matches!(
+                (st_filter.as_str(), node.status),
+                ("active", AgentStatus::Active)
+                    | ("suspended", AgentStatus::Suspended { .. })
+                    | ("expelled", AgentStatus::Expelled)
+            );
             if !matches_status {
                 continue;
             }
@@ -1468,7 +1468,7 @@ async fn admin_agent_detail(
         .chain(snap.resolved_proposals().map(|(_, p)| p))
         .filter(|p| p.proposer == aid)
         .collect();
-    authored_proposals.sort_by(|a, b| b.created_seq.cmp(&a.created_seq));
+    authored_proposals.sort_by_key(|a| std::cmp::Reverse(a.created_seq));
     authored_proposals.truncate(25);
     let recent_proposals: Vec<JsonValue> = authored_proposals
         .into_iter()
@@ -1777,7 +1777,7 @@ async fn admin_proposals(
     }
 
     // Sort newest first (`created_seq DESC`) for Live Ops triage.
-    matching.sort_by(|a, b| b.created_seq.cmp(&a.created_seq));
+    matching.sort_by_key(|a| std::cmp::Reverse(a.created_seq));
 
     let total_matched = matching.len();
     let mut page: Vec<JsonValue> = Vec::with_capacity(limit.min(matching.len()));

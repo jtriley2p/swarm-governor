@@ -262,7 +262,6 @@ fn build_cluster(
                     ballot_visibility_after_close: Some(BallotVisibility::TallyOnly),
                     early_finalize: Some(true),
                     t_replace: Some(60),
-                    ..Default::default()
                 },
             },
         );

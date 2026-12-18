@@ -1,3 +1,4 @@
+import { adminKey } from "../api/queries";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -51,37 +52,37 @@ export function OverviewPage() {
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const healthQ = useQuery({
-    queryKey: ["health", adminBaseUrl, connectionEpoch],
+    queryKey: adminKey("health", adminBaseUrl, connectionEpoch),
     queryFn: ({ signal }) => fetchHealth(cfg, signal),
     retry: false,
   });
 
   const orgQ = useQuery({
-    queryKey: ["orgSummary", adminBaseUrl, connectionEpoch],
+    queryKey: adminKey("orgSummary", adminBaseUrl, connectionEpoch),
     queryFn: ({ signal }) => fetchOrgSummary(cfg, signal),
     retry: false,
   });
 
   const proposalsQ = useQuery({
-    queryKey: ["proposals", adminBaseUrl, connectionEpoch, proposalFilter],
+    queryKey: adminKey("proposals", adminBaseUrl, connectionEpoch, proposalFilter),
     queryFn: ({ signal }) => fetchProposals(cfg, { status: proposalFilter, limit: 50 }, signal),
     retry: false,
   });
 
   const alertsQ = useQuery({
-    queryKey: ["alerts", adminBaseUrl, connectionEpoch],
+    queryKey: adminKey("alerts", adminBaseUrl, connectionEpoch),
     queryFn: ({ signal }) => fetchAlerts(cfg, 100, signal),
     retry: false,
   });
 
   const effectsQ = useQuery({
-    queryKey: ["effects", adminBaseUrl, connectionEpoch],
+    queryKey: adminKey("effects", adminBaseUrl, connectionEpoch),
     queryFn: ({ signal }) => fetchEffects(cfg, signal),
     retry: false,
   });
 
   const revocationsQ = useQuery({
-    queryKey: ["revocations", adminBaseUrl, connectionEpoch],
+    queryKey: adminKey("revocations", adminBaseUrl, connectionEpoch),
     queryFn: ({ signal }) => fetchRevocations(cfg, signal),
     retry: false,
   });

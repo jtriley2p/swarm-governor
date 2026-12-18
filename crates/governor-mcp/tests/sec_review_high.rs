@@ -106,22 +106,58 @@ async fn setup_sec_runtime(
     Arc<FileKeyBackend>,
     std::path::PathBuf,
 ) {
+    // Generate keys and genesis once. Snapshot only closed files and give every
+    // scenario its own writable copy, including tests that erase keys or corrupt SQL.
+    struct FixtureFile {
+        path: std::path::PathBuf,
+        contents: Vec<u8>,
+        permissions: fs::Permissions,
+    }
+    static FIXTURE: std::sync::LazyLock<Vec<FixtureFile>> = std::sync::LazyLock::new(|| {
+        let tmp = TempDir::new().unwrap();
+        let const_path = tmp.path().join("constitution.yaml");
+        let data_dir = tmp.path().join("data");
+        fs::write(&const_path, SEC_TEST_YAML).unwrap();
+
+        let engine = default_engine();
+        init_workspace(
+            &const_path,
+            &data_dir,
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:0",
+            10_000,
+            &engine,
+        )
+        .unwrap();
+
+        let mut paths = vec![data_dir.join("keys"), data_dir.join("ledger.db")];
+        let mut files = Vec::new();
+        while let Some(path) = paths.pop() {
+            if path.is_dir() {
+                paths.extend(
+                    fs::read_dir(path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else {
+                files.push(FixtureFile {
+                    path: path.strip_prefix(&data_dir).unwrap().to_owned(),
+                    contents: fs::read(&path).unwrap(),
+                    permissions: fs::metadata(path).unwrap().permissions(),
+                });
+            }
+        }
+        files
+    });
     let tmp = TempDir::new().unwrap();
-    let const_path = tmp.path().join("constitution.yaml");
     let data_dir = tmp.path().join("data");
-    fs::write(&const_path, SEC_TEST_YAML).unwrap();
-
+    for file in FIXTURE.iter() {
+        let path = data_dir.join(&file.path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &file.contents).unwrap();
+        fs::set_permissions(path, file.permissions.clone()).unwrap();
+    }
     let engine = default_engine();
-    init_workspace(
-        &const_path,
-        &data_dir,
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:0",
-        10_000,
-        &engine,
-    )
-    .unwrap();
-
     let db_path = data_dir.join("ledger.db");
     let store = Arc::new(EventStore::open(&db_path).unwrap());
     let keys = Arc::new(FileKeyBackend::new(data_dir.join("keys")).unwrap());
@@ -1072,31 +1108,31 @@ async fn sec16_sse_composite_cursor_no_sync_id_during_catchup_and_same_seq_alert
     }
 }
 
-#[tokio::test]
-async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and_typed_kv_list() {
-    fn sign_agent_cmd<T: serde::Serialize>(
-        runtime: &GovernorRuntime,
-        keys: &FileKeyBackend,
-        agent_id: &str,
-        kind: EventKind,
-        payload: &T,
-    ) -> SignedCommand {
-        let st = runtime.state_snapshot();
-        let aid = AgentId::new(agent_id);
-        let seed = keys.get_agent_key(&aid).unwrap();
-        let mut cmd = SignedCommand {
-            author: EventAuthor::Agent(aid.clone()),
-            author_nonce: st.last_nonce(&EventAuthor::Agent(aid)) + 1,
-            recent_checkpoint: st.latest_checkpoint_hash().unwrap(),
-            kind,
-            payload: CanonicalBytes(to_canonical_cbor(payload).unwrap()),
-            author_sig: seed.empty_signature(),
-        };
-        seed.sign_command(&mut cmd).unwrap();
-        cmd
-    }
+fn sign_agent_cmd<T: serde::Serialize>(
+    runtime: &GovernorRuntime,
+    keys: &FileKeyBackend,
+    agent_id: &str,
+    kind: EventKind,
+    payload: &T,
+) -> SignedCommand {
+    let st = runtime.state_snapshot();
+    let aid = AgentId::new(agent_id);
+    let seed = keys.get_agent_key(&aid).unwrap();
+    let mut cmd = SignedCommand {
+        author: EventAuthor::Agent(aid.clone()),
+        author_nonce: st.last_nonce(&EventAuthor::Agent(aid)) + 1,
+        recent_checkpoint: st.latest_checkpoint_hash().unwrap(),
+        kind,
+        payload: CanonicalBytes(to_canonical_cbor(payload).unwrap()),
+        author_sig: seed.empty_signature(),
+    };
+    seed.sign_command(&mut cmd).unwrap();
+    cmd
+}
 
-    // 1. Unsigned `{"expelled": true}` HTTP 403 and JSON-RPC responses MUST NOT trigger
+#[tokio::test]
+async fn sec_unsigned_expel() {
+    // Unsigned `{"expelled": true}` HTTP 403 and JSON-RPC responses MUST NOT trigger
     //    `on_expelled` / on-disk key destruction, whereas a genuine server-signed `RevocationReceipt` DOES.
     let (_tmp, runtime, keys, _db_path) = setup_sec_runtime(EvidenceSource::None).await;
     let w1_id = AgentId::new("w1");
@@ -1156,8 +1192,13 @@ async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and
         0,
         "forged unsigned expelled=true response MUST NOT trigger destructive key zeroization!"
     );
+}
 
-    // 2. `delete_and_zeroize_agent_key` refuses symlinks and does not overwrite symlink targets (Unix).
+#[cfg(unix)]
+#[tokio::test]
+async fn sec_key_symlink() {
+    let (_tmp, _runtime, keys, _db_path) = setup_sec_runtime(EvidenceSource::None).await;
+    // `delete_and_zeroize_agent_key` refuses symlinks and does not overwrite symlink targets (Unix).
     #[cfg(unix)]
     {
         let sentinel_dir = TempDir::new().unwrap();
@@ -1176,8 +1217,12 @@ async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and
             "symlink target must NOT be zeroized!"
         );
     }
+}
 
-    // 3. `/auth/verify` returns identical uniform 401 errors for unknown vs known agent (no enumeration).
+#[tokio::test]
+async fn sec_uniform_auth_errors() {
+    let (_tmp, runtime, _keys, _db_path) = setup_sec_runtime(EvidenceSource::None).await;
+    // `/auth/verify` returns identical uniform 401 errors for unknown vs known agent (no enumeration).
     let real_router = build_agent_router(Arc::clone(&runtime));
     let rl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rl_addr = rl_listener.local_addr().unwrap();
@@ -1230,8 +1275,12 @@ async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and
         known_verify.text().await.unwrap(),
         "/auth/verify must not expose an agent enumeration oracle"
     );
+}
 
-    // 4. IP-scoped challenge rate-limit & FIFO: attacker IP cannot lock out or evict victim IP.
+#[tokio::test]
+async fn sec_challenge_ip_isolation() {
+    let (_tmp, runtime, _keys, _db_path) = setup_sec_runtime(EvidenceSource::None).await;
+    // IP-scoped challenge rate-limit & FIFO: attacker IP cannot lock out or evict victim IP.
     let now = 20_000;
     for _ in 0..32 {
         let _ = runtime.issue_auth_challenge_with_ip(AgentId::new("w1"), Some("198.51.100.1"), now);
@@ -1252,8 +1301,12 @@ async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and
         runtime.has_pending_challenge(&victim_cid),
         "another IP's challenges must NOT evict victim IP's pending challenge"
     );
+}
 
-    // 5. `commit_locked` cancel-safety: aborting a `submit_signed_command` task mid-flight
+#[tokio::test]
+async fn sec_cancelled_commit() {
+    let (_tmp, runtime, keys, _db_path) = setup_sec_runtime(EvidenceSource::None).await;
+    // `commit_locked` cancel-safety: aborting a `submit_signed_command` task mid-flight
     //    never desyncs SQLite vs RAM or bricks subsequent writes!
     let mut p_params = TypedParams::new();
     p_params.insert("key".into(), TypedValue::Enum("status".into()));
@@ -1310,8 +1363,13 @@ async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and
         report.event_count as u64,
         runtime.state_snapshot().last_seq + 1
     );
+}
 
-    // 6. Admin API responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+#[tokio::test]
+async fn sec_admin_headers() {
+    let (_tmp, runtime, _keys, _db_path) = setup_sec_runtime(EvidenceSource::None).await;
+    let http = reqwest::Client::new();
+    // Admin API responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
     //    `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
     let admin_router = build_admin_router_with_config(
         Arc::clone(&runtime),
@@ -1342,8 +1400,12 @@ async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and
         "no-referrer"
     );
     assert_eq!(h_resp.headers().get("cache-control").unwrap(), "no-store");
+}
 
-    // 7. Intermediate-directory symlink inside `--evidence-dir` is rejected via `openat(..., O_NOFOLLOW)`.
+#[cfg(unix)]
+#[tokio::test]
+async fn sec_evidence_symlink() {
+    // Intermediate-directory symlink inside `--evidence-dir` is rejected via `openat(..., O_NOFOLLOW)`.
     #[cfg(unix)]
     {
         let ev_root = TempDir::new().unwrap();
@@ -1392,8 +1454,20 @@ async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and
             "intermediate-directory symlink escape inside --evidence-dir MUST be rejected"
         );
     }
+}
 
-    // 8. Genuine `Expel` returns a server-signed `RevocationReceipt`, so `SigningClient` DOES
+#[tokio::test]
+async fn sec_signed_expel() {
+    let (_tmp, runtime, keys, _db_path) = setup_sec_runtime(EvidenceSource::None).await;
+    let w1_id = AgentId::new("w1");
+    let server_pk = runtime
+        .state_snapshot()
+        .constitution()
+        .unwrap()
+        .server_pubkey
+        .clone();
+
+    // Genuine `Expel` returns a server-signed `RevocationReceipt`, so `SigningClient` DOES
     //    verify and trigger `on_expelled` when genuinely expelled.
     let real_router2 = build_agent_router(Arc::clone(&runtime));
     let e_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1460,8 +1534,11 @@ async fn sec_diff_audit_regressions_cancel_safety_signed_expel_symlinks_auth_and
         1,
         "genuine expel with server-signed RevocationReceipt MUST trigger expelled hook"
     );
+}
 
-    // 9. `std.typed_kv` `StringList` per-item provenance: visible `ListAdd` / no-op `ListRemove`
+#[tokio::test]
+async fn sec_list_provenance() {
+    // `std.typed_kv` `StringList` per-item provenance: visible `ListAdd` / no-op `ListRemove`
     //    must NOT declassify an earlier `auditor_only` item!
     let list_yaml = r#"constitution_version: 2
 signature_suite: ecdsa-p384

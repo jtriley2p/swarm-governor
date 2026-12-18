@@ -423,7 +423,7 @@ impl SessionManager {
                 .iter()
                 .filter(|(_, s)| &s.agent_id == agent_id)
                 .min_by_key(|(_, s)| s.created_at)
-                .map(|(k, _)| k.clone())
+                .map(|(k, _)| *k)
             else {
                 break;
             };
@@ -904,6 +904,7 @@ impl GovernorRuntime {
     ) -> Option<RevocationReceipt> {
         self.store
             .latest_revocation_receipt_for_agent(agent_id)
+            .inspect_err(|e| warn!(%agent_id, error = %e, "revocation receipt lookup failed"))
             .ok()
             .flatten()
     }

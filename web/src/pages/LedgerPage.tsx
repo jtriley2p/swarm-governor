@@ -1,3 +1,4 @@
+import { adminKey } from "../api/queries";
 import { useEffect, useMemo, useRef } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -38,7 +39,7 @@ export function LedgerPage() {
   const toSeqBase = parseOptionalInt(filters.toSeq);
 
   const eventsQuery = useInfiniteQuery({
-    queryKey: [
+    queryKey: adminKey(
       "events",
       adminBaseUrl,
       connectionEpoch,
@@ -48,7 +49,7 @@ export function LedgerPage() {
       fromSeqBase ?? null,
       toSeqBase ?? null,
       filters.order,
-    ],
+    ),
     initialPageParam: {
       from_seq: fromSeqBase,
       to_seq: toSeqBase,

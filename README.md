@@ -147,3 +147,35 @@ governor keygen --id root_1   --alg slh-dsa    --keys-dir .governor/keys
 | `governor signer --manifest <path> --keys-dir <dir>` | Multi-agent Unix socket + localhost bearer-token HTTP signer (`:8789`). |
 | `governor keygen --id <id> [--alg ml-dsa-65\|slh-dsa\|ecdsa-p384] [--role agent\|root]` | Generate a keypair into `--keys-dir`. |
 | `governor verify [--ledger <path> \| --data-dir .governor]` | Offline full hash-chain, PQC signature, and state-root audit. |
+
+## Verification
+
+CI uses Rust 1.100.1 with rustfmt and Clippy, Node 22.24.0 and Bun 1.4.5 on Linux.
+Run the same checks from the repository root.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+(cd web && bun install --frozen-lockfile && bun run verify)
+```
+
+The web script runs Bun tests, Biome lint and format checks, TypeScript and the
+production build. The ignored Rust doctest on `default_engine` illustrates
+extension points using placeholder plugin types supplied by the application.
+
+### Runtime failure handling
+
+- Scheduler candidates can become stale between a snapshot and commit. Skip
+  those races, log unexpected failures and count failed work in the tick summary.
+  A failed reserve alert remains eligible for the next scan.
+- Retry transient handler failures within the dispatch budget. Permanent
+  failures become outcomes. Retry persistence of a staged outcome without
+  invoking the handler again. Handlers must deduplicate by command ID because
+  a crash before staging can repeat delivery.
+- Once SQLite commits, RAM publication and required follow-up must survive
+  caller cancellation. Keep external work outside the commit lock. Report
+  follow-up failures even when the original caller has gone away.
+- Broadcast sends are optional notifications. A send error means there are
+  no subscribers. Clients recover from authoritative state on reconnect.
+  A failed receipt lookup is logged and the caller receives no receipt.

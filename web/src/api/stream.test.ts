@@ -1,5 +1,5 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { committedQueryKeys } from "./stream";
+import { committedQueryKeys, adminKey, refreshKeys, invalidations } from "./queries";
 import { describe, expect, test } from "bun:test";
 import {
   ApiError,
@@ -115,10 +115,7 @@ describe("Phase 1 web API client & SSE parser", () => {
     expect(isEventStreamContentType(null)).toBe(false);
     expect(isEventStreamContentType("")).toBe(false);
 
-    expect(parseAdminStreamFrame('{"type":"sync","last_seq":5}')).toEqual({
-      type: "sync",
-      last_seq: 5,
-    } as never);
+    expect(parseAdminStreamFrame('{"type":"sync","last_seq":5}')).toBeNull();
     expect(parseAdminStreamFrame("not json")).toBeNull();
     expect(parseAdminStreamFrame("null")).toBeNull();
     expect(parseAdminStreamFrame("123")).toBeNull();
@@ -295,9 +292,7 @@ describe("Phase 1 web API client & SSE parser", () => {
     ).toBeNull();
     expect(parseAdminStreamFrame('{"type":"revocation"}')).toBeNull();
     expect(parseAdminStreamFrame('{"type":"unknown_event"}')).toBeNull();
-    expect(
-      parseAdminStreamFrame('{"type":"revocation","receipt":{"agent_id":"a1"}}'),
-    ).not.toBeNull();
+    expect(parseAdminStreamFrame('{"type":"revocation","receipt":{"agent_id":"a1"}}')).toBeNull();
 
     // 4. validateBaseUrl rejects literal `..`, encoded `%2e%2e`, `%2f`, and `;` BEFORE URL normalization.
     for (const badUrl of [
@@ -342,15 +337,15 @@ describe("Phase 1 web API client & SSE parser", () => {
     ).toBeNull();
     expect(
       parseAdminStreamFrame('{"type":"event_committed","seq":1,"kind":"vote","author":"a1"}'),
-    ).not.toBeNull();
+    ).toBeNull();
     expect(
       parseAdminStreamFrame('{"type":"checkpoint","seq":2,"checkpoint_id":1,"covers_seq":2}'),
-    ).not.toBeNull();
+    ).toBeNull();
     expect(
       parseAdminStreamFrame(
         '{"type":"effect_status","command_id":"c1","handler_id":"h1","status":"ok"}',
       ),
-    ).not.toBeNull();
+    ).toBeNull();
 
     // 7. Medium #9: localStorage failure in setConnection must not prevent clearing sessionStorage.
     const prevWindow = (globalThis as { window?: unknown }).window;
@@ -386,9 +381,9 @@ describe("Phase 1 web API client & SSE parser", () => {
 test("a sanction finalized at expiry refreshes active organization and agent views", async () => {
   const client = new QueryClient();
   let suspended = false;
-  const views = ["orgSummary", "agents", "agentDetail"].map((key) => {
+  const views = (["orgSummary", "agents", "agentDetail"] as const).map((key) => {
     const observer = new QueryObserver(client, {
-      queryKey: [key, "agent-1"],
+      queryKey: adminKey(key, "server", 1, "agent-1"),
       queryFn: async () => suspended,
       staleTime: Infinity,
     });
@@ -399,7 +394,7 @@ test("a sanction finalized at expiry refreshes active organization and agent vie
   suspended = true;
   await Promise.all(
     committedQueryKeys("proposal_expired").map((key) =>
-      client.invalidateQueries({ queryKey: [key] }),
+      client.invalidateQueries({ queryKey: adminKey(key, "server", 1) }),
     ),
   );
   for (const { observer, unsubscribe } of views) {
@@ -407,4 +402,92 @@ test("a sanction finalized at expiry refreshes active organization and agent vie
     unsubscribe();
   }
   client.clear();
+});
+
+const sync = {
+  type: "sync",
+  last_seq: 5,
+  last_checkpoint_id: 1,
+  mode: "active",
+  caught_up_from: 2,
+  server_time: 1,
+} as const;
+const resync = { type: "resync_required", last_seq: 5, reason: "broadcast_lagged" } as const;
+for (const frame of [
+  sync,
+  resync,
+  {
+    type: "event_committed",
+    kind: "vote",
+    seq: 3,
+    author: "a",
+    event_hash_hex: "ab",
+    timestamp: 1,
+    mode: "active",
+  },
+  {
+    type: "checkpoint",
+    seq: 4,
+    checkpoint_id: 1,
+    covers_seq: 3,
+    state_root_hash_hex: "ab",
+    timestamp: 1,
+  },
+  {
+    type: "human_alert",
+    alert: { id: 2, code: "x", message: "msg", seq: 4, created_at: 1, proposal_id: null },
+  },
+  {
+    type: "revocation",
+    receipt: {
+      agent_id: "a",
+      pubkey_alg: "ed",
+      pubkey_hex: "ab",
+      signature_hex: "ab",
+      revoked_seq: 4,
+      timestamp: 1,
+    },
+  },
+  {
+    type: "effect_status",
+    command_id: "c",
+    handler_id: "h",
+    status: "ok",
+    action_type: "x",
+    resolving_seq: 4,
+    timestamp: 1,
+  },
+]) {
+  test(frame.type + " requires complete fields", () => {
+    expect(parseAdminStreamFrame(JSON.stringify(frame))).toEqual(frame);
+    for (const key of Object.keys(frame))
+      expect(parseAdminStreamFrame(JSON.stringify({ ...frame, [key]: undefined }))).toBeNull();
+  });
+}
+for (const msg of [sync, resync]) {
+  test(msg.type + " refreshes only the connected server and epoch", async () => {
+    const client = new QueryClient();
+    const keys = [
+      adminKey("health", "a", 1),
+      adminKey("health", "a", 2),
+      adminKey("health", "b", 1),
+    ];
+    for (const key of keys) client.setQueryData(key, true);
+    for (const queryKey of refreshKeys("a", 1, invalidations(msg)))
+      await client.invalidateQueries({ queryKey });
+    expect(keys.map((k) => client.getQueryState(k)?.isInvalidated)).toEqual([true, false, false]);
+    client.clear();
+  });
+}
+test("incomplete frames are capped in UTF-8 bytes independently of completed frames", () => {
+  const data = "é".repeat(MAX_SSE_BUFFER_BYTES / 2);
+  let count = 0;
+  expect(
+    parseSseChunk(
+      "data:" + data.slice(5) + "\n\ndata:" + data.slice(5) + "\n\n" + data,
+      () => count++,
+    ),
+  ).toBe(data);
+  expect(count).toBe(2);
+  expect(() => parseSseChunk(data + "x", () => {})).toThrow("2 MiB");
 });

@@ -496,9 +496,8 @@ async fn fetch_confined_http(
 
     let lower_uri = uri.to_ascii_lowercase();
     let target = if lower_uri.starts_with("http://") || lower_uri.starts_with("https://") {
-        let parsed = Url::parse(uri)
-            .map_err(|e| McpError::Evidence(format!("invalid evidence URL `{uri}`: {e}")))?;
-        parsed
+        Url::parse(uri)
+            .map_err(|e| McpError::Evidence(format!("invalid evidence URL `{uri}`: {e}")))?
     } else {
         let rel = uri
             .get(..11)

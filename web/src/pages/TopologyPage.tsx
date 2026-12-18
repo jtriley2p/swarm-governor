@@ -1,3 +1,4 @@
+import { adminKey } from "../api/queries";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchOrgSummary } from "../api/client";
@@ -84,7 +85,7 @@ export function TopologyPage() {
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const orgQ = useQuery({
-    queryKey: ["orgSummary", adminBaseUrl, connectionEpoch],
+    queryKey: adminKey("orgSummary", adminBaseUrl, connectionEpoch),
     queryFn: ({ signal }) => fetchOrgSummary(cfg, signal),
     retry: false,
   });

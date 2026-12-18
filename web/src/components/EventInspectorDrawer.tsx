@@ -1,3 +1,4 @@
+import { adminKey } from "../api/queries";
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchEvents } from "../api/client";
@@ -51,7 +52,7 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
   }, [seq, onClose]);
 
   const fullEventQuery = useQuery({
-    queryKey: ["eventDetail", adminBaseUrl, connectionEpoch, seq],
+    queryKey: adminKey("eventDetail", adminBaseUrl, connectionEpoch, seq),
     queryFn: ({ signal }) =>
       fetchEvents(
         { baseUrl: adminBaseUrl, token: adminToken },

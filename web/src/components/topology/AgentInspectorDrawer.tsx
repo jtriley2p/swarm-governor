@@ -1,3 +1,4 @@
+import { adminKey } from "../../api/queries";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchAgentDetail } from "../../api/client";
@@ -68,7 +69,7 @@ export function AgentInspectorDrawer({
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const detailQ = useQuery({
-    queryKey: ["agentDetail", adminBaseUrl, connectionEpoch, agentId],
+    queryKey: adminKey("agentDetail", adminBaseUrl, connectionEpoch, agentId),
     queryFn: ({ signal }) => fetchAgentDetail(cfg, agentId, signal),
     retry: false,
   });

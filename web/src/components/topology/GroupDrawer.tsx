@@ -1,3 +1,4 @@
+import { adminKey } from "../../api/queries";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -87,7 +88,7 @@ export function GroupDrawer({
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const agentsQ = useInfiniteQuery({
-    queryKey: [
+    queryKey: adminKey(
       "agents",
       adminBaseUrl,
       connectionEpoch,
@@ -96,7 +97,7 @@ export function GroupDrawer({
       minStrikes ?? "",
       isVirtual ? "" : membershipFilter,
       debouncedQuery,
-    ],
+    ),
     queryFn: ({ pageParam, signal }) =>
       fetchAgents(
         cfg,
