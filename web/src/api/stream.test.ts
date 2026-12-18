@@ -1,3 +1,5 @@
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { committedQueryKeys } from "./stream";
 import { describe, expect, test } from "bun:test";
 import { ApiError, buildAdminUrl, buildAuthHeaders, validateAdminToken, validateBaseUrl } from "./client";
 import {
@@ -366,4 +368,28 @@ describe("Phase 1 web API client & SSE parser", () => {
       (globalThis as { window?: unknown }).window = prevWindow;
     }
   });
+});
+
+test("a sanction finalized at expiry refreshes active organization and agent views", async () => {
+  const client = new QueryClient();
+  let suspended = false;
+  const views = ["orgSummary", "agents", "agentDetail"].map((key) => {
+    const observer = new QueryObserver(client, {
+      queryKey: [key, "agent-1"],
+      queryFn: async () => suspended,
+      staleTime: Infinity,
+    });
+    return { observer, unsubscribe: observer.subscribe(() => {}) };
+  });
+  await Promise.all(views.map(({ observer }) => observer.refetch()));
+  // With early finalization off the vote doesn't change status. Only expiry does.
+  suspended = true;
+  await Promise.all(committedQueryKeys("proposal_expired").map((key) =>
+    client.invalidateQueries({ queryKey: [key] })
+  ));
+  for (const { observer, unsubscribe } of views) {
+    expect(observer.getCurrentResult().data).toBe(true);
+    unsubscribe();
+  }
+  client.clear();
 });

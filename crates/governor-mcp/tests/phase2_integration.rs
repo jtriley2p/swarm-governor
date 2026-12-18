@@ -267,7 +267,7 @@ impl ActionHandler for VerifyingHandler {
 }
 
 async fn wait_for_pending_effects_empty(runtime: &Arc<GovernorRuntime>) {
-    for _ in 0..80 {
+    for _ in 0..1200 {
         if runtime.state_snapshot().pending_effects.is_empty() {
             return;
         }
@@ -871,6 +871,35 @@ async fn phase2_dispatcher_retries_permanent_failure_and_crash_recovery() {
     )
     .unwrap();
 
+    let db = rusqlite::Connection::open(&init.ledger_path).unwrap();
+    let block_outcomes = || {
+        db.execute_batch(
+            "CREATE TRIGGER outage BEFORE INSERT ON events WHEN NEW.kind = 'action_outcome'
+         BEGIN SELECT RAISE(ABORT, 'outage'); END;",
+        )
+        .unwrap()
+    };
+    async fn restore(db: &rusqlite::Connection, snapshot: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while db
+                .query_row("SELECT count(*) FROM staged_outcomes", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Exceed the original five attempts (50 + 100 + 200 + 400 ms).
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        db.execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])
+            .unwrap();
+        db.execute_batch("DROP TRIGGER outage").unwrap();
+    }
+    block_outcomes();
     // 1. Flaky handler fails transiently 2 times, succeeds on attempt 3.
     let p1 = pod_a
         .call_tool(
@@ -891,11 +920,13 @@ async fn phase2_dispatcher_retries_permanent_failure_and_crash_recovery() {
         .await
         .unwrap();
 
+    restore(&db, &tmp.path().join("success.db")).await;
     wait_for_pending_effects_empty(&runtime).await;
     assert_eq!(flaky_attempts.load(Ordering::SeqCst), 3);
     assert_eq!(flaky_dispatches.lock().unwrap().len(), 1);
 
     // 2. Always-failing handler exhausts 5 attempts -> logs PermanentFailure + HumanAlert!
+    block_outcomes();
     let p2 = pod_a
         .call_tool(
             "gov_propose",
@@ -915,6 +946,7 @@ async fn phase2_dispatcher_retries_permanent_failure_and_crash_recovery() {
         .await
         .unwrap();
 
+    restore(&db, &tmp.path().join("failure.db")).await;
     wait_for_pending_effects_empty(&runtime).await;
     assert_eq!(fail_attempts.load(Ordering::SeqCst), 5);
     let alerts = store.list_alerts(20).unwrap();
@@ -923,18 +955,63 @@ async fn phase2_dispatcher_retries_permanent_failure_and_crash_recovery() {
         "expected action_permanent_failure alert, got {alerts:?}"
     );
 
-    // 3. Crash recovery test: emit a new pending effect while paused? No—commit an escalation
-    //    via a runtime with an unregistered/slow? Even cleaner: submit a `pod_consensus` or `flaky_action`
-    //    using a fresh runtime whose dispatcher is NOT called yet, wait—let's pause BEFORE effect dispatch
-    //    by submitting EmergencyPause? Wait: agents can't vote while paused, so instead let's test crash recovery
-    //    directly with a handler that never finishes in runtime #1 (aborted), then open runtime #2 from the
-    //    EXACT same SQLite ledger.db and verify `spawn_pending_effect_recovery()` dispatches & clears it!
+    // Restart from each outage snapshot. Neither handler should run again.
+    for (file, expected) in [
+        ("success.db", governor_core::ActionOutcomeStatus::Succeeded),
+        (
+            "failure.db",
+            governor_core::ActionOutcomeStatus::PermanentFailure,
+        ),
+    ] {
+        let path = tmp.path().join(file);
+        let copy = rusqlite::Connection::open(&path).unwrap();
+        copy.execute_batch("DROP TRIGGER outage").unwrap();
+        let attempts = Arc::new(AtomicU32::new(0));
+        let mut registry = HandlerRegistry::with_builtins(None, None);
+        for name in ["test.flaky", "test.always_fail"] {
+            registry.register(
+                name,
+                Arc::new(VerifyingHandler {
+                    server_pubkey: server_pk.clone(),
+                    fail_transient_times: 0,
+                    always_fail_transient: false,
+                    attempts: Arc::clone(&attempts),
+                    verified_dispatches: Arc::new(std::sync::Mutex::new(Vec::new())),
+                }),
+            );
+        }
+        let restarted = GovernorRuntime::open(
+            Arc::clone(&engine),
+            Arc::new(EventStore::open(&path).unwrap()),
+            server_op.clone(),
+            server_cp.clone(),
+            Arc::new(registry),
+            DispatcherConfig::default(),
+            SchedulerConfig::default(),
+            EvidenceSource::None,
+        )
+        .unwrap();
+        assert_eq!(restarted.spawn_pending_effect_recovery(), 1);
+        wait_for_pending_effects_empty(&restarted).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        let events = restarted.store().load_all_events().unwrap();
+        let outcome: governor_core::payloads::ActionOutcomePayload =
+            from_cbor(events.last().unwrap().command.payload.as_slice()).unwrap();
+        assert_eq!(outcome.status, expected);
+        assert_eq!(
+            copy.query_row("SELECT count(*) FROM staged_outcomes", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    // Simulate process loss while the handler is still running.
     struct BlockingHandler;
     #[async_trait]
     impl ActionHandler for BlockingHandler {
         async fn execute(&self, _: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            Ok(None)
+            std::future::pending().await
         }
     }
 
@@ -1018,10 +1095,56 @@ async fn phase2_dispatcher_retries_permanent_failure_and_crash_recovery() {
     )
     .unwrap();
     assert_eq!(rt_after_restart.state_snapshot().pending_effects.len(), 1);
-    let count = rt_after_restart.spawn_pending_effect_recovery();
-    assert_eq!(count, 1);
+    let stale = rt_after_restart
+        .state_snapshot()
+        .pending_effects
+        .values()
+        .next()
+        .unwrap()
+        .command
+        .clone();
+    let root = keys.get_human_root_key(&KeyId::new("root_1")).unwrap();
+    let make_command = |kind, author_nonce| {
+        let mut command = SignedCommand {
+            author: EventAuthor::HumanRoot(KeyId::new("root_1")),
+            author_nonce,
+            recent_checkpoint: rt_after_restart
+                .state_snapshot()
+                .latest_checkpoint_hash()
+                .unwrap(),
+            kind,
+            payload: CanonicalBytes(
+                to_canonical_cbor(&governor_core::payloads::EmergencyPausePayload { reason: None })
+                    .unwrap(),
+            ),
+            author_sig: root.empty_signature(),
+        };
+        root.sign_command(&mut command).unwrap();
+        command
+    };
+    rt_after_restart
+        .submit_signed_command(make_command(EventKind::EmergencyPause, 1), unix_now_secs())
+        .await
+        .unwrap();
+    rt_after_restart
+        .execute_and_record_action(stale.clone())
+        .await;
+    assert!(recovered_dispatches.lock().unwrap().is_empty());
+
+    // Poll through lock acquisition, then cancel before the detached commit gets polled.
+    let resume = make_command(EventKind::EmergencyResume, 2);
+    {
+        let mut submission =
+            std::pin::pin!(rt_after_restart.submit_signed_command(resume, unix_now_secs()));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(submission.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
 
     wait_for_pending_effects_empty(&rt_after_restart).await;
+    rt_after_restart.execute_and_record_action(stale).await;
     assert_eq!(recovered_dispatches.lock().unwrap().len(), 1);
 
     let report = store.verify_ledger(&engine).unwrap();
@@ -1034,7 +1157,11 @@ async fn phase2_scheduler_juror_replacement_exhaustion_and_suspension_lifted() {
     let tmp = TempDir::new().unwrap();
     let const_path = tmp.path().join("constitution.yaml");
     let data_dir = tmp.path().join("data");
-    fs::write(&const_path, test_constitution_yaml()).unwrap();
+    let yaml = test_constitution_yaml().replace(
+        "  private_sanction:\n",
+        "  private_sanction:\n    early_finalize: false\n",
+    );
+    fs::write(&const_path, yaml).unwrap();
 
     let engine = default_engine();
     let init = init_workspace(
@@ -1064,8 +1191,8 @@ async fn phase2_scheduler_juror_replacement_exhaustion_and_suspension_lifted() {
             initial_backoff: Duration::from_millis(5),
         },
         SchedulerConfig {
-            checkpoint_every_n_events: 100,
-            checkpoint_interval_secs: 300,
+            checkpoint_every_n_events: 3,
+            checkpoint_interval_secs: 0,
             tick_interval: Duration::from_secs(10),
         },
         EvidenceSource::None,
@@ -1118,8 +1245,22 @@ async fn phase2_scheduler_juror_replacement_exhaustion_and_suspension_lifted() {
 
     // 2. Advance time past `t_replace` (30s) -> scheduler replaces both silent jurors with the 2 reserves!
     let t_open = prop_before.stage_opened_at;
-    let tick1 = runtime.scheduler_tick(t_open + 35).await.unwrap();
-    assert_eq!(tick1.jurors_replaced, 2);
+    let (first, second) = tokio::join!(
+        runtime.scheduler_tick(t_open + 35),
+        runtime.scheduler_tick(t_open + 35),
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!(first.jurors_replaced + second.jurors_replaced, 2);
+    assert_eq!(first.failures + second.failures, 0);
+    let events = runtime.store().load_all_events().unwrap();
+    assert_eq!(events.last().unwrap().command.kind, EventKind::Checkpoint);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.command.kind == EventKind::Checkpoint)
+            .count(),
+        1
+    );
 
     let prop_after_swap = runtime
         .state_snapshot()
@@ -1207,6 +1348,25 @@ async fn phase2_scheduler_juror_replacement_exhaustion_and_suspension_lifted() {
         .await
         .unwrap();
     }
+    let target = AgentId::new("worker_2");
+    let state = runtime.state_snapshot();
+    assert_eq!(state.org_graph.agents[&target].status, AgentStatus::Active);
+    let expiry = state
+        .pending_proposal(&ProposalId::new(&susp_pid))
+        .unwrap()
+        .stage_expires_at;
+    let mut stream = runtime.subscribe_admin_events();
+    runtime.scheduler_tick(expiry).await.unwrap();
+    assert!(
+        std::iter::from_fn(|| stream.try_recv().ok()).any(|event| matches!(
+            event,
+            governor_mcp::AdminStreamEvent::EventCommitted {
+                kind: EventKind::ProposalExpired,
+                proposal_id: Some(ref id),
+                ..
+            } if id.as_str() == susp_pid
+        ))
+    );
     wait_for_pending_effects_empty(&runtime).await;
 
     let until = match runtime.state_snapshot().org_graph.agents[&AgentId::new("worker_2")].status {

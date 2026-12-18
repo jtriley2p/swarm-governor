@@ -280,6 +280,10 @@ async fn b2_multiple_exhausted_sortition_proposals_all_emit_alerts() {
     let pid1 = ProposalId::new(p1["proposal_id"].as_str().unwrap());
     let pid2 = ProposalId::new(p2["proposal_id"].as_str().unwrap());
 
+    let db = rusqlite::Connection::open(_dir.path().join("data/ledger.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_alert BEFORE INSERT ON human_alerts
+        WHEN NEW.code = 'sortition_reserve_exhausted' AND NEW.proposal_id = (SELECT proposal_id FROM events WHERE kind = 'proposal' ORDER BY seq LIMIT 1)
+        BEGIN SELECT RAISE(ABORT, 'injected alert failure'); END;").unwrap();
     // Expel juror_1 so both 3-of-3 proposals (quorum 1/1, zero reserve) become unreachable.
     let now = unix_now_secs() + 5;
     submit_root_cmd(
@@ -294,6 +298,19 @@ async fn b2_multiple_exhausted_sortition_proposals_all_emit_alerts() {
     )
     .await;
 
+    let failed = runtime.scheduler_tick(now).await.unwrap();
+    assert_eq!(failed.failures, 1);
+    assert_eq!(
+        runtime
+            .store()
+            .list_alerts(20)
+            .unwrap()
+            .iter()
+            .filter(|a| a.code == "sortition_reserve_exhausted")
+            .count(),
+        1
+    );
+    db.execute_batch("DROP TRIGGER reject_alert").unwrap();
     // A single scheduler tick (plus the immediate sanctioned-juror pass triggered on Expel)
     // must alert for BOTH pid1 and pid2.
     runtime.scheduler_tick(now + 1).await.unwrap();

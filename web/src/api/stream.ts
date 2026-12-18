@@ -150,6 +150,41 @@ export function parseSseChunk(
   return remainder;
 }
 
+export function committedQueryKeys(kind: string): string[] {
+  const toInvalidate = ["health", "events"];
+  if (
+    kind === "proposal" ||
+    kind === "vote" ||
+    kind === "proposal_expired" ||
+    kind === "juror_replaced" ||
+    kind === "emergency_pause" ||
+    kind === "emergency_resume"
+  ) {
+    toInvalidate.push("proposals");
+  }
+  if (
+    kind === "proposal_expired" ||
+    kind === "register_agent" ||
+    kind === "expel" ||
+    kind === "rotate_agent_key" ||
+    kind === "lift_sanction" ||
+    kind === "reset_strikes" ||
+    kind === "human_graph_mutation" ||
+    kind === "suspension_lifted" ||
+    kind === "vote" ||
+    kind === "proposal"
+  ) {
+    toInvalidate.push("orgSummary", "agents", "agentDetail");
+  }
+  if (kind === "action_outcome" || kind === "escalate" || kind === "proposal") {
+    toInvalidate.push("effects");
+  }
+  if (kind === "escalate") {
+    toInvalidate.push("alerts", "agentDetail");
+  }
+  return toInvalidate;
+}
+
 /**
  * Persistent authenticated SSE subscription hook (`GET /admin/stream`).
  *
@@ -228,37 +263,7 @@ export function useAdminStream() {
           scheduleInvalidation("*");
           break;
         case "event_committed": {
-          const toInvalidate = ["health", "events"];
-          if (
-            msg.kind === "proposal" ||
-            msg.kind === "vote" ||
-            msg.kind === "proposal_expired" ||
-            msg.kind === "juror_replaced" ||
-            msg.kind === "emergency_pause" ||
-            msg.kind === "emergency_resume"
-          ) {
-            toInvalidate.push("proposals");
-          }
-          if (
-            msg.kind === "register_agent" ||
-            msg.kind === "expel" ||
-            msg.kind === "rotate_agent_key" ||
-            msg.kind === "lift_sanction" ||
-            msg.kind === "reset_strikes" ||
-            msg.kind === "human_graph_mutation" ||
-            msg.kind === "suspension_lifted" ||
-            msg.kind === "vote" ||
-            msg.kind === "proposal"
-          ) {
-            toInvalidate.push("orgSummary", "agents", "agentDetail");
-          }
-          if (msg.kind === "action_outcome" || msg.kind === "escalate" || msg.kind === "proposal") {
-            toInvalidate.push("effects");
-          }
-          if (msg.kind === "escalate") {
-            toInvalidate.push("alerts", "agentDetail");
-          }
-          scheduleInvalidation(...toInvalidate);
+          scheduleInvalidation(...committedQueryKeys(msg.kind));
           break;
         }
         case "checkpoint":

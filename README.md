@@ -109,6 +109,10 @@ See the starter template at [`crates/governor-mcp/templates/constitution.yaml`](
   - `--sanction-webhook <url>` — for `builtin.sanction`
   - `--handler <handler_id>=<url>` (repeatable) — for `std.external_handler` actions (e.g. `--handler knowledge_library.retract=https://...`)
 
+Delivery is **at least once**. Handlers must durably deduplicate the stable `command_id` (`X-Governor-Command-Id`) and return the original result on retries. A crash after remote execution but before local staging can cause another delivery. The runtime retries storage failures with capped exponential backoff while retaining the completed result.
+
+Opening a writable ledger automatically adds the SQLite `staged_outcomes` table. Recovery reads staged results before invoking handlers and removes each row in the transaction that appends its `ActionOutcome`. Existing events, canonical bytes and read-only verification are unchanged. Back up the entire SQLite database consistently, including outstanding WAL changes. Drain pending effects before downgrading to a version that ignores staged results.
+
 ### Admin / Auditor HTTP API (`--admin-bind`, default `127.0.0.1:8788`)
 Set `--admin-token <token>` or `GOVERNOR_ADMIN_TOKEN` (required if binding non-loopback) and pass `Authorization: Bearer <token>`:
 - `GET /admin/health` — mode, head hash, state root, counts

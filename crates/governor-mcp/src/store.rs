@@ -4,7 +4,10 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use governor_core::payloads::{JurorReplacedPayload, ProposalExpiredPayload, VotePayload};
+use governor_core::CommandId;
+use governor_core::payloads::{
+    ActionOutcomePayload, JurorReplacedPayload, ProposalExpiredPayload, VotePayload,
+};
 use governor_core::{
     AgentId, Event, EventKind, GovernorEngine, Hash, ProposalId, State, ZERO_HASH, event_hash,
     from_cbor, to_canonical_cbor,
@@ -218,6 +221,10 @@ impl EventStore {
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
+            CREATE TABLE IF NOT EXISTS staged_outcomes (
+                command_id BLOB PRIMARY KEY NOT NULL,
+                payload BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS events (
                 seq         INTEGER PRIMARY KEY,
                 event_hash  BLOB    NOT NULL,
@@ -423,6 +430,13 @@ impl EventStore {
             )?;
         }
 
+        if event.command.kind == EventKind::ActionOutcome {
+            let payload: ActionOutcomePayload = from_cbor(event.command.payload.as_slice())?;
+            tx.execute(
+                "DELETE FROM staged_outcomes WHERE command_id = ?1",
+                [payload.command_id.0],
+            )?;
+        }
         tx.commit()?;
         Ok((ev_hash, stored_alerts))
     }
@@ -507,6 +521,33 @@ impl EventStore {
             events.push(ev);
         }
         Ok(events)
+    }
+
+    pub(crate) fn staged_outcome(&self, id: CommandId) -> McpResult<Option<ActionOutcomePayload>> {
+        let bytes: Option<Vec<u8>> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM staged_outcomes WHERE command_id = ?1",
+                [id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let payload: Option<ActionOutcomePayload> = bytes.as_deref().map(from_cbor).transpose()?;
+        if payload.as_ref().is_some_and(|p| p.command_id != id) {
+            return Err(McpError::Storage("staged outcome identity mismatch".into()));
+        }
+        Ok(payload)
+    }
+
+    pub(crate) fn stage_outcome(&self, payload: &ActionOutcomePayload) -> McpResult<()> {
+        let bytes = to_canonical_cbor(payload)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO staged_outcomes (command_id, payload) VALUES (?1, ?2)",
+            params![payload.command_id.0, bytes],
+        )?;
+        Ok(())
     }
 
     /// Number of events currently persisted in the ledger.
@@ -755,6 +796,32 @@ impl EventStore {
         }
         let state = engine.verify_event_chain(&events)?;
         Ok((state, events))
+    }
+
+    /// A reserve alert belongs to a proposal and leaf, even after restart or a later tick.
+    pub(crate) fn record_reserve_alert(
+        &self,
+        proposal_id: &ProposalId,
+        message: &str,
+        seq: u64,
+        now: i64,
+    ) -> McpResult<Option<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT INTO human_alerts (code, message, proposal_id, seq, created_at)
+             SELECT 'sortition_reserve_exhausted', ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (
+                SELECT 1 FROM human_alerts WHERE code = 'sortition_reserve_exhausted'
+                AND message = ?1 AND proposal_id = ?2
+             )",
+            params![
+                message,
+                proposal_id.as_str(),
+                u64_to_sql_i64(seq, "seq")?,
+                now
+            ],
+        )?;
+        Ok((inserted > 0).then(|| conn.last_insert_rowid()))
     }
 
     /// Record a human operational alert.

@@ -22,7 +22,7 @@ use governor_mcp::{
     HttpWebhookHandler, InMemoryKeyBackend, JsonRpcRequest, JsonRpcResponse, KeyBackend,
     MAX_PROXY_FRAME_BYTES, MAX_WEBHOOK_ERROR_BODY_BYTES, MultiplexedSigner, SchedulerConfig,
     SignedActionDispatch, SigningClient, build_admin_router_with_config, build_agent_router,
-    build_agent_status_projection, default_engine, init_workspace, run_stdio_bridge, unix_now_secs,
+    build_agent_status_projection, default_engine, init_workspace, run_stdio_bridge,
     validate_webhook_url,
 };
 use serde_json::json;
@@ -884,7 +884,10 @@ async fn sec16_sse_composite_cursor_no_sync_id_during_catchup_and_same_seq_alert
         author_sig: w1_sk.empty_signature(),
     };
     w1_sk.sign_command(&mut esc).unwrap();
-    runtime.submit_signed_command(esc, 10_030).await.unwrap();
+    runtime
+        .submit_signed_command(esc.clone(), 10_030)
+        .await
+        .unwrap();
 
     // Record an out-of-band alert at the SAME `last_seq` (like `sortition_reserve_exhausted`),
     // so alert id 2 does NOT advance `last_seq`!
@@ -998,10 +1001,52 @@ async fn sec16_sse_composite_cursor_no_sync_id_during_catchup_and_same_seq_alert
     }
     let sync3 = buf3.split("\n\n").next().unwrap_or("");
     assert!(
-        sync3.contains(&format!("id: {after_seq_now}:2:{after_seq_now}")),
+        sync3.contains(&format!("id: {after_seq_now}:2:0")),
         "legacy cursor upgrade must preserve alert watermark id=2 in sync id: {sync3}"
     );
-    let _ = unix_now_secs();
+    for id in ["99", "99:2:0", "1:99:0", "1:2:99"] {
+        let seq = runtime.state_snapshot().last_seq;
+        let alert_id = runtime.store().latest_alert_id().unwrap();
+        let rev_seq = runtime.store().latest_revocation_seq().unwrap();
+        let mut response = client
+            .get(format!("http://{addr}/admin/stream"))
+            .bearer_auth("sse-tok")
+            .header("Last-Event-ID", id)
+            .send()
+            .await
+            .unwrap();
+        let mut frames = String::new();
+        for marker in ["resync_required", "event_committed"] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !frames
+                    .split_inclusive("\n\n")
+                    .any(|frame| frame.ends_with("\n\n") && frame.contains(marker))
+                {
+                    frames.push_str(&String::from_utf8_lossy(
+                        &response.chunk().await.unwrap().unwrap(),
+                    ));
+                }
+            })
+            .await
+            .unwrap();
+            if marker == "resync_required" {
+                assert!(
+                    frames.contains(&format!("id: {seq}:{alert_id}:{rev_seq}")),
+                    "{frames}"
+                );
+                esc.author_nonce += 1;
+                w1_sk.sign_command(&mut esc).unwrap();
+                runtime
+                    .submit_signed_command(
+                        esc.clone(),
+                        runtime.state_snapshot().last_timestamp + 86_400,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(frames.contains(&format!("\"seq\":{}", seq + 1)));
+    }
 }
 
 #[tokio::test]

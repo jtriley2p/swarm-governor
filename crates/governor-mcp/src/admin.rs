@@ -660,9 +660,14 @@ async fn admin_stream(
             .await
             .unwrap_or((0, 0, 0, true));
 
+        let ahead = requested_cursor.is_some_and(|c| {
+            c.seq > snap.last_seq
+                || (c.alert_id >= 0 && (c.alert_id > snap_alert_id || c.rev_seq > snap_rev_seq))
+        });
         let catchup_pending = match requested_cursor {
             Some(c) => {
                 snap_store_err
+                    || ahead
                     || snap.last_seq > c.seq
                     || snap_alert_id > legacy_base_alert_id
                     || snap_rev_seq > c.rev_seq
@@ -674,7 +679,7 @@ async fn admin_stream(
             Some(c) => SseCursor {
                 seq: c.seq,
                 alert_id: legacy_base_alert_id.max(0),
-                rev_seq: c.rev_seq,
+                rev_seq: c.rev_seq.min(snap_rev_seq),
             },
             None => SseCursor {
                 seq: snap.last_seq,
@@ -723,8 +728,9 @@ async fn admin_stream(
         let mut replayed_revocation_seqs = BTreeSet::new();
 
         if let Some(req_cursor) = requested_cursor {
-            let mut need_resync_reason: Option<&'static str> =
-                snap_store_err.then_some("catchup_watermark_read_error");
+            let mut need_resync_reason: Option<&'static str> = snap_store_err
+                .then_some("catchup_watermark_read_error")
+                .or_else(|| ahead.then_some("cursor_ahead"));
 
             if need_resync_reason.is_none() && snap.last_seq > req_cursor.seq {
                 let store = Arc::clone(runtime.store());
