@@ -126,17 +126,20 @@ export interface OrgSummaryResponse {
   isolated_from: [string, string][];
 }
 
-export interface AgentSummaryItem {
+interface AgentIdentity {
   id: string;
   status: "active" | "suspended" | "expelled";
   suspended_until: number | null;
   strikes: number;
   pubkey_alg: string;
-  pubkey_bytes_len?: number;
-  pubkey_hex_prefix: string;
   direct_groups: string[];
   effective_groups: string[];
   metadata: Record<string, string>;
+}
+
+export interface AgentSummaryItem extends AgentIdentity {
+  pubkey_bytes_len?: number;
+  pubkey_hex_prefix: string;
   escalation_count_in_window: number;
   escalation_max_count: number;
   escalation_window_secs?: number;
@@ -150,18 +153,10 @@ export interface AgentBallotItem {
   payload: Record<string, unknown>;
 }
 
-export interface AgentDetailResponse {
-  id: string;
-  status: "active" | "suspended" | "expelled";
-  suspended_until: number | null;
-  strikes: number;
-  pubkey_alg: string;
+export interface AgentDetailResponse extends AgentIdentity {
   pubkey_bytes_len: number;
   pubkey_hex: string;
   pubkey_hash_hex: string;
-  direct_groups: string[];
-  effective_groups: string[];
-  metadata: Record<string, string>;
   direct_authority_edges: AuthorityEdgeSummary[];
   inherited_authority_edges: AuthorityEdgeSummary[];
   escalation: {
@@ -176,11 +171,14 @@ export interface AgentDetailResponse {
   server_time: number;
 }
 
-export interface AgentsResponse {
-  agents: AgentSummaryItem[];
+interface CursorPage {
   total_matched: number;
   next_cursor: string | null;
   has_more: boolean;
+}
+
+export interface AgentsResponse extends CursorPage {
+  agents: AgentSummaryItem[];
 }
 
 export interface SeatedJurorSummary {
@@ -235,11 +233,8 @@ export interface ProposalSummary {
   leaves: LeafSummary[];
 }
 
-export interface ProposalsResponse {
+export interface ProposalsResponse extends CursorPage {
   proposals: ProposalSummary[];
-  total_matched: number;
-  next_cursor: string | null;
-  has_more: boolean;
   server_time: number;
 }
 

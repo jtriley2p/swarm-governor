@@ -1088,11 +1088,15 @@ fn sec_review_core_high_severity_regressions() {
             &self,
             _cfg: &CanonicalBytes,
             tally: &CanonicalBytes,
-            _ctx: &EvalContext,
+            ctx: &EvalContext,
         ) -> Result<PolicyOutcome, GovernorError> {
             let n: u64 = from_cbor(tally.as_slice())?;
             if n >= 1 {
                 Ok(PolicyOutcome::Passed)
+            } else if ctx.is_expired {
+                Ok(PolicyOutcome::Failed(FailureOutcome::non_blocking(
+                    "expired",
+                )))
             } else {
                 Ok(PolicyOutcome::Pending)
             }
@@ -1193,7 +1197,7 @@ fn sec_review_core_high_severity_regressions() {
         constitution_version: CONSTITUTION_VERSION,
         plugin_manifest: PluginManifest::new(),
         human_root_pubkeys: BTreeMap::from([(KeyId::new("root"), root_pk.clone())]),
-        server_pubkey: srv_pk,
+        server_pubkey: srv_pk.clone(),
         server_checkpoint_pubkey: cp_pk,
         swarm_graph_genesis: graph,
         defaults: ConstitutionDefaults::default(),
@@ -1375,6 +1379,65 @@ fn sec_review_core_high_severity_regressions() {
         Effect::HumanAlert { code, proposal_id, .. }
             if code == FAILURE_EXECUTION_FAILED && proposal_id.as_ref() == Some(&pid)
     )));
+
+    // Pin both branches against the pre-extraction canonical transcript.
+    let mut expiry = SignedCommand {
+        author: EventAuthor::Server,
+        author_nonce: 1,
+        recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::ProposalExpired,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&payloads::ProposalExpiredPayload {
+                proposal_id: pid.clone(),
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ml-dsa-65"),
+    };
+    MockSignatureScheme::sign_command(&mut expiry, &srv_pk).unwrap();
+    let expiry_ev = engine
+        .ingest(
+            &state,
+            expiry,
+            state.pending_proposals[&pid].stage_expires_at,
+            [0; 32],
+        )
+        .unwrap();
+    let mut transcript = Vec::new();
+    for last in [vote_ev, expiry_ev] {
+        let ledger = [gen_ev.clone(), prop_ev.clone(), last];
+        let mut replay = State::uninitialized();
+        for event in &ledger {
+            let (next, ordered) = engine.apply_event(&replay, event).unwrap();
+            transcript.push(
+                to_canonical_cbor(&(
+                    event,
+                    next.state_root_hash().unwrap(),
+                    ordered,
+                    next.proposal(&pid).map(|p| &p.status),
+                ))
+                .unwrap(),
+            );
+            replay = next;
+        }
+        assert!(!replay.pending_proposals.contains_key(&pid));
+        assert_eq!(
+            engine
+                .verify_event_chain(&ledger)
+                .unwrap()
+                .state_root_hash()
+                .unwrap(),
+            replay.state_root_hash().unwrap()
+        );
+    }
+    assert_eq!(
+        governor_core::canonical::canonical_hash(&transcript).unwrap(),
+        [
+            0xa9, 0x52, 0x3c, 0x63, 0x4d, 0x04, 0xf8, 0x2b, 0x55, 0x9b, 0x5d, 0x1c, 0xe7, 0x2b,
+            0xfe, 0xb8, 0x35, 0x78, 0xdd, 0xb8, 0x01, 0x53, 0x27, 0x92, 0xda, 0x12, 0x63, 0xf6,
+            0xee, 0xa5, 0xce, 0x4a
+        ]
+    );
 }
 
 #[test]

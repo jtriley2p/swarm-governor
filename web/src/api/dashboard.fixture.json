@@ -1,0 +1,40 @@
+{
+  "events": [
+    {
+      "author": "agent:a",
+      "event_hash_hex": "abababababababababababababababababababababababababababababababab",
+      "kind": "proposal",
+      "mode": "active",
+      "proposal_id": "prop-1",
+      "seq": 1,
+      "timestamp": 124,
+      "type": "event_committed"
+    },
+    {
+      "action_type": "notify",
+      "command_id": "cmd-1",
+      "handler_id": "local",
+      "resolving_seq": 2,
+      "status": "pending",
+      "timestamp": 125,
+      "type": "effect_status"
+    }
+  ],
+  "health": {
+    "agent_count": 0,
+    "escalation_rate_limit": null,
+    "group_count": 0,
+    "head_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "last_checkpoint_id": 0,
+    "last_seq": 0,
+    "last_timestamp": 0,
+    "mode": "active",
+    "paused_at": null,
+    "pending_effects_count": 0,
+    "pending_proposals_count": 0,
+    "proposal_count": 0,
+    "resolved_proposals_count": 0,
+    "server_time": 123,
+    "state_root_hash_hex": "8cdea2b41061cb11e03f1847f6d8dde85c5fc80f92d415b74f8b4ceb0c014da6"
+  }
+}
