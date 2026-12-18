@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group};
 use governor_core::payloads::{GenesisPayload, ProposalPayload, VotePayload};
 use governor_core::{
     ActionOverrides, ActionSpec, ActionType, AgentId, AgentNode, AgentStatus, BallotValue,
@@ -106,6 +106,25 @@ fn build_cluster(
     early_finalize: bool,
     ttl_secs: u64,
     include_sortition: bool,
+) -> SeededCluster {
+    seed_ledger(
+        suite,
+        agent_count,
+        seed_proposals,
+        early_finalize,
+        ttl_secs,
+        include_sortition,
+        0,
+    )
+}
+fn seed_ledger(
+    suite: CryptoSuite,
+    agent_count: usize,
+    seed_proposals: usize,
+    early_finalize: bool,
+    ttl_secs: u64,
+    include_sortition: bool,
+    checkpoint_stride: usize,
 ) -> SeededCluster {
     let engine = default_engine();
     let tempdir = TempDir::new().unwrap();
@@ -375,6 +394,27 @@ fn build_cluster(
                 state = next;
                 ts += 1;
             }
+        }
+        if checkpoint_stride != 0 && (p + 1).is_multiple_of(checkpoint_stride) {
+            let body = governor_core::CheckpointBody {
+                checkpoint_id: state.last_checkpoint_id + 1,
+                covers_seq: state.last_seq,
+                covers_head_hash: state.head_hash.0,
+                state_root_hash: state.state_root_hash().unwrap(),
+            };
+            let mut cmd = SignedCommand {
+                author: EventAuthor::Server,
+                author_nonce: state.expected_next_nonce(&EventAuthor::Server),
+                recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
+                kind: EventKind::Checkpoint,
+                payload: CanonicalBytes(to_canonical_cbor(&body).unwrap()),
+                author_sig: srv_cp_seed.empty_signature(),
+            };
+            srv_cp_seed.sign_command(&mut cmd).unwrap();
+            let event = engine.ingest(&state, cmd, ts, [0; 32]).unwrap();
+            store.append_event(&event).unwrap();
+            state = engine.apply_event(&state, &event).unwrap().0;
+            ts += 1;
         }
     }
 
@@ -889,4 +929,148 @@ criterion_group!(
     bench_auth_handshake_burst,
     bench_scheduler_tick
 );
-criterion_main!(benches);
+
+#[derive(Default)]
+struct Probe {
+    delay: u64,
+    retry_every: usize,
+    calls: std::sync::Mutex<BTreeMap<governor_core::CommandId, usize>>,
+    active: AtomicU64,
+    peak: AtomicU64,
+}
+#[async_trait]
+impl ActionHandler for Probe {
+    async fn execute(&self, d: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
+        let retry = {
+            let mut calls = self.calls.lock().unwrap();
+            let index = calls.len();
+            let count = calls.entry(d.command.command_id).or_default();
+            *count += 1;
+            *count == 1 && self.retry_every != 0 && index.is_multiple_of(self.retry_every)
+        };
+        self.peak.fetch_max(
+            self.active.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Relaxed,
+        );
+        tokio::time::sleep(Duration::from_millis(self.delay)).await;
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        if retry {
+            Err(DispatchError::Transient("fixture".into()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+async fn scale(case: &str, n: usize, variant: usize) {
+    let recovery = case == "recovery";
+    let replay = case == "replay";
+    assert!(replay || recovery || case == "tick");
+    let cluster = seed_ledger(
+        CryptoSuite::EcdsaP384,
+        10,
+        n,
+        recovery,
+        3600,
+        case == "tick" && variant == 2,
+        if replay { variant } else { 0 },
+    );
+    let cfg = SchedulerConfig {
+        checkpoint_every_n_events: 0,
+        checkpoint_interval_secs: 0,
+        ..Default::default()
+    };
+    if replay {
+        let start = std::time::Instant::now();
+        let rt = open_runtime(&cluster, cfg);
+        let elapsed = start.elapsed();
+        let events = cluster.state.next_seq();
+        assert_eq!(
+            rt.state_snapshot().state_root_hash().unwrap(),
+            cluster.state.state_root_hash().unwrap()
+        );
+        println!(
+            "events={events} us={} eps={:.0}",
+            elapsed.as_micros(),
+            events as f64 / elapsed.as_secs_f64()
+        );
+    } else if recovery {
+        let probe = Arc::new(Probe {
+            delay: if variant == 0 { 1 } else { 20 },
+            retry_every: if variant == 2 { 4 } else { 0 },
+            ..Default::default()
+        });
+        let mut handlers = HandlerRegistry::new();
+        for id in ["bench.approve", "bench.audit", "bench.secret"] {
+            handlers.register(id, probe.clone());
+        }
+        let rt = GovernorRuntime::open(
+            default_engine(),
+            cluster.store.clone(),
+            cluster.srv_op_seed.clone(),
+            cluster.srv_cp_seed.clone(),
+            Arc::new(handlers),
+            DispatcherConfig {
+                max_attempts: 2,
+                initial_backoff: Duration::from_millis(1),
+            },
+            cfg,
+            EvidenceSource::None,
+        )
+        .unwrap();
+        let pending = rt.state_snapshot().pending_effects.len();
+        assert!(pending > 0);
+        let start = std::time::Instant::now();
+        assert_eq!(rt.spawn_pending_effect_recovery(), pending);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !rt.state_snapshot().pending_effects.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+        let calls = probe.calls.lock().unwrap();
+        assert_eq!(calls.len(), pending);
+        let retries = if variant == 2 { pending.div_ceil(4) } else { 0 };
+        let duplicates = calls.values().sum::<usize>() - pending - retries;
+        println!(
+            "pending={pending} peak={} retries={retries} duplicates={duplicates} us={}",
+            probe.peak.load(Ordering::Relaxed),
+            elapsed.as_micros()
+        );
+    } else {
+        let rt = open_runtime(&cluster, cfg);
+        let now = match variant {
+            1 => cluster.next_ts + 3600 - n as i64 / 2 - 1,
+            3 => cluster.next_ts + 3600,
+            _ => cluster.next_ts,
+        };
+        let before = rt.state_snapshot().last_seq;
+        let start = std::time::Instant::now();
+        let summary = rt.scheduler_tick(now).await.unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(summary.failures, 0);
+        let after = rt.state_snapshot();
+        println!(
+            "us={} commits={} backlog={} expired={}",
+            elapsed.as_micros(),
+            after.last_seq - before,
+            after.pending_proposals.len(),
+            summary.proposals_expired
+        );
+    }
+}
+fn main() {
+    if let Ok(case) = std::env::var("SCALE_CASE") {
+        let n = std::env::var("SIZE").unwrap().parse().unwrap();
+        let variant = std::env::var("VARIANT").unwrap().parse().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for _ in 0..3 {
+            rt.block_on(scale(&case, n, variant));
+        }
+    } else {
+        benches();
+        Criterion::default().configure_from_args().final_summary();
+    }
+}

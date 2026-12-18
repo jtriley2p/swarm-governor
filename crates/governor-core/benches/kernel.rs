@@ -13,7 +13,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group};
 use governor_core::crypto::MockSignatureScheme;
 use governor_core::payloads::{GenesisPayload, ProposalPayload, RegisterAgentPayload, VotePayload};
 use governor_core::{
@@ -556,35 +556,7 @@ fn bench_engine_transitions(c: &mut Criterion) {
         );
 
         // 2. Resolving Vote ingest + apply (targets the last pending proposal)
-        let pending_pid = fx
-            .state
-            .pending_proposals
-            .values()
-            .next_back()
-            .unwrap()
-            .id
-            .clone();
-        let (voter_id, voter_pk) = fx.agent_pks.last().unwrap();
-        let mut vote_cmd = SignedCommand {
-            author: EventAuthor::Agent(voter_id.clone()),
-            author_nonce: fx
-                .state
-                .expected_next_nonce(&EventAuthor::Agent(voter_id.clone())),
-            recent_checkpoint: fx.state.latest_checkpoint_hash().unwrap(),
-            kind: EventKind::Vote,
-            payload: CanonicalBytes(
-                to_canonical_cbor(&VotePayload {
-                    proposal_id: pending_pid,
-                    sub_policy_id: None,
-                    value: BallotValue::Choice("approve".into()),
-                    reason: None,
-                })
-                .unwrap(),
-            ),
-            author_sig: Signature::empty("ml-dsa-65"),
-        };
-        MockSignatureScheme::sign_command(&mut vote_cmd, voter_pk).unwrap();
-
+        let vote_cmd = resolving_vote(&fx);
         group.bench_with_input(
             BenchmarkId::new("vote_resolve", format!("{proposal_count}_proposals")),
             &vote_cmd,
@@ -754,4 +726,66 @@ criterion_group!(
     bench_verify_event_chain,
     bench_org_graph
 );
-criterion_main!(benches);
+fn resolving_vote(fx: &KernelFixture) -> SignedCommand {
+    let pending_pid = fx
+        .state
+        .pending_proposals
+        .values()
+        .next_back()
+        .unwrap()
+        .id
+        .clone();
+    let (voter_id, voter_pk) = fx.agent_pks.last().unwrap();
+    let mut vote_cmd = SignedCommand {
+        author: EventAuthor::Agent(voter_id.clone()),
+        author_nonce: fx
+            .state
+            .expected_next_nonce(&EventAuthor::Agent(voter_id.clone())),
+        recent_checkpoint: fx.state.latest_checkpoint_hash().unwrap(),
+        kind: EventKind::Vote,
+        payload: CanonicalBytes(
+            to_canonical_cbor(&VotePayload {
+                proposal_id: pending_pid,
+                sub_policy_id: None,
+                value: BallotValue::Choice("approve".into()),
+                reason: None,
+            })
+            .unwrap(),
+        ),
+        author_sig: Signature::empty("ml-dsa-65"),
+    };
+    MockSignatureScheme::sign_command(&mut vote_cmd, voter_pk).unwrap();
+
+    vote_cmd
+}
+
+#[cfg(feature = "allocation-stats")]
+#[global_allocator]
+static ALLOC: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
+
+fn main() {
+    let Ok(size) = std::env::var("ARCHIVE_SIZE") else {
+        benches();
+        return Criterion::default().configure_from_args().final_summary();
+    };
+    let count: usize = size.parse().unwrap();
+    let mut fx = build_fixture(5, 2, 0);
+    fx.state.seed_archive(count);
+    let ev = fx
+        .engine
+        .ingest(&fx.state, resolving_vote(&fx), fx.next_ts, [0; 32])
+        .unwrap();
+    for _ in 0..7 {
+        #[cfg(feature = "allocation-stats")]
+        let region = stats_alloc::Region::new(ALLOC);
+        let start = std::time::Instant::now();
+        let (next, effects) = fx.engine.apply_event(&fx.state, &ev).unwrap();
+        let elapsed = start.elapsed();
+        #[cfg(feature = "allocation-stats")]
+        print!("bytes={} ", region.change().bytes_allocated);
+        assert_eq!(next.resolved_proposals_len(), count + 1);
+        assert_eq!(fx.state.resolved_proposals_len(), count);
+        println!("archive={count} ns={}", elapsed.as_nanos());
+        black_box(effects);
+    }
+}

@@ -523,6 +523,17 @@ fn resolved_proposals_running_digest_ordering_and_serde_roundtrip() {
     assert!(state.pending_proposal(&p1).is_some());
     assert!(state.resolved_proposal(&p2).is_some());
     assert_ne!(state.resolved_proposals_digest(), ZERO_HASH);
+    let mut expanded = state.clone();
+    expanded.seed_archive(256);
+    let encoded = to_canonical_cbor(&expanded).unwrap();
+    let decoded: State = governor_core::from_canonical_cbor(&encoded).unwrap();
+    assert_eq!(decoded, expanded);
+    assert_eq!(state.resolved_proposals_len(), 1);
+    assert!(decoded.all_proposals().map(|(id, _)| id).is_sorted());
+    assert_eq!(
+        blake3::hash(&encoded).to_hex().as_str(),
+        "c0b5fb150147e0aa005e08faa323d5b7dca8ba4ce75542268ed8935bf60f2b16"
+    );
 
     // AllProposalsIter must yield [prop-1, prop-2] in ascending ProposalId order.
     let ids: Vec<ProposalId> = state.all_proposals().map(|(id, _)| id.clone()).collect();

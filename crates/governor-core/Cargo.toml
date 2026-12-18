@@ -8,10 +8,12 @@ description = "Pure, deterministic operational self-governance core for AI agent
 [features]
 default = []
 test-utils = []
+allocation-stats = []
 
 [dependencies]
 blake3.workspace = true
 ciborium.workspace = true
+imbl = "7.1.0"
 serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true
@@ -21,6 +23,7 @@ criterion.workspace = true
 governor-core = { path = ".", features = ["test-utils"] }
 proptest.workspace = true
 serde_json.workspace = true
+stats_alloc = "0.1.10"
 
 [[bench]]
 name = "kernel"

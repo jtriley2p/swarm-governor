@@ -158,14 +158,14 @@ mod opt_arc_constitution {
     }
 }
 
+// Persistent ordered tree. Retained states share untouched branches on insertion.
+type Archive = imbl::OrdMap<ProposalId, Arc<ProposalState>>;
+
 mod arc_resolved_proposals {
     use super::*;
     use serde::ser::SerializeMap;
 
-    pub fn serialize<S: Serializer>(
-        val: &Arc<BTreeMap<ProposalId, Arc<ProposalState>>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(val: &Archive, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(val.len()))?;
         for (k, v) in val.iter() {
             map.serialize_entry(k, v.as_ref())?;
@@ -173,21 +173,17 @@ mod arc_resolved_proposals {
         map.end()
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Arc<BTreeMap<ProposalId, Arc<ProposalState>>>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Archive, D::Error> {
         let raw = BTreeMap::<ProposalId, ProposalState>::deserialize(deserializer)?;
-        Ok(Arc::new(
-            raw.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
-        ))
+        Ok(raw.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
     }
 }
 
-/// Zero-allocation sorted merge iterator yielding all proposals (pending + resolved)
+/// Sorted merge iterator yielding all proposals (pending + resolved)
 /// in strict ascending `ProposalId` order.
 pub struct AllProposalsIter<'a> {
     pending: Peekable<BTreeMapIter<'a, ProposalId, ProposalState>>,
-    resolved: Peekable<BTreeMapIter<'a, ProposalId, Arc<ProposalState>>>,
+    resolved: Peekable<<&'a Archive as IntoIterator>::IntoIter>,
 }
 
 impl<'a> Iterator for AllProposalsIter<'a> {
@@ -233,7 +229,7 @@ struct StateRootPreimage<'a> {
 
 /// Complete, event-sourced governance state folded purely by [`crate::engine::GovernorEngine::apply_event`].
 ///
-/// Resolved proposals are archived immutably behind an `Arc`-backed map and folded once into
+/// Resolved proposals are archived immutably in a persistent ordered map and folded once into
 /// `resolved_proposals_digest`, keeping [`State::state_root_hash`], [`State::clone`], and active
 /// pending-proposal scans bounded by active state rather than total lifetime proposal history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,7 +253,7 @@ pub struct State {
     pub pending_proposals: BTreeMap<ProposalId, ProposalState>,
     /// Structurally immutable archive of `Resolved` proposals, folded into `resolved_proposals_digest`.
     #[serde(with = "arc_resolved_proposals")]
-    resolved_proposals: Arc<BTreeMap<ProposalId, Arc<ProposalState>>>,
+    resolved_proposals: Archive,
     /// Running BLAKE3 digest over every proposal archived into `resolved_proposals` in resolution order.
     resolved_proposals_digest: HashBytes,
     /// Rolling escalation timestamps per agent for the kernel escalation safety valve.
@@ -433,8 +429,19 @@ impl State {
 
         let id = proposal.id.clone();
         let arc = Arc::new(proposal);
-        Arc::make_mut(&mut self.resolved_proposals).insert(id, Arc::clone(&arc));
+        self.resolved_proposals.insert(id, Arc::clone(&arc));
         Ok(arc)
+    }
+
+    /// Grow a synthetic archive without replaying a quadratic setup workload.
+    #[cfg(feature = "test-utils")]
+    pub fn seed_archive(&mut self, count: usize) {
+        let template = self.resolved_proposals().next().unwrap().1.clone();
+        for i in self.resolved_proposals_len()..count {
+            let mut proposal = template.clone();
+            proposal.id = ProposalId::from_seq(1_000_000 + i as u64);
+            self.archive_resolved_proposal(proposal).unwrap();
+        }
     }
 
     /// Last committed nonce for `author` (`0` if none yet, so first post-Genesis nonce is `1`).
