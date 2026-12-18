@@ -16,10 +16,10 @@ use governor_core::{
     AgentId, CommandId, GovernorEngine, Hash, HashBytes, KeyId, KeyRole, ProposalId, PublicKey,
     Signature, SignedCommand, command_signing_bytes, from_cbor, to_canonical_cbor,
 };
+use governor_std::verify_with_std_scheme;
 pub use governor_std::{
     ALG_ECDSA_P384, ALG_ML_DSA_65, ALG_SLH_DSA, ECDSA_P384_COMPRESSED_PUBKEY_LEN,
 };
-use governor_std::verify_with_std_scheme;
 use ml_dsa::{KeyExport, Keypair, MlDsa65, Seed, Signer as MlSigner, SigningKey as MlSigningKey};
 use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
 use serde::{Deserialize, Serialize};
@@ -180,8 +180,9 @@ impl EcdsaP384Seed {
                 bytes.len()
             )));
         }
-        P384SigningKey::from_slice(bytes)
-            .map_err(|_| McpError::Key("invalid ECDSA P-384 private scalar (zero or >= n)".into()))?;
+        P384SigningKey::from_slice(bytes).map_err(|_| {
+            McpError::Key("invalid ECDSA P-384 private scalar (zero or >= n)".into())
+        })?;
         let mut scalar = [0u8; 48];
         scalar.copy_from_slice(bytes);
         Ok(Self { scalar })
@@ -320,8 +321,8 @@ pub fn parse_public_key(input: &str, default_alg: &str) -> McpResult<PublicKey> 
         Some((prefix, rest)) => (prefix.trim(), rest.trim()),
         None => (default_alg, trimmed),
     };
-    let bytes = hex::decode(hex_part)
-        .map_err(|e| McpError::Config(format!("invalid pubkey hex: {e}")))?;
+    let bytes =
+        hex::decode(hex_part).map_err(|e| McpError::Config(format!("invalid pubkey hex: {e}")))?;
     public_key_from_alg_and_bytes(alg, bytes)
 }
 
@@ -653,7 +654,9 @@ impl FileKeyBackend {
                     path.display()
                 )));
             }
-            let len = usize::try_from(fd_meta.len()).unwrap_or(4096).min(1024 * 1024);
+            let len = usize::try_from(fd_meta.len())
+                .unwrap_or(4096)
+                .min(1024 * 1024);
             let zeros = vec![0u8; len.max(64)];
             if let Err(e) = f.write_all(&zeros).and_then(|()| f.sync_all()) {
                 overwrite_err = Some(e);
@@ -931,7 +934,14 @@ fn verify_cbor_operational<T: Serialize>(
     let sig = hex::decode(signature_hex)
         .map_err(|e| McpError::Auth(format!("invalid signature hex ({err_label}): {e}")))?;
     let msg = to_canonical_cbor(input)?;
-    verify_operational_raw(&msg, &sig, pubkey, KeyRole::ServerOperational, err_label, engine)
+    verify_operational_raw(
+        &msg,
+        &sig,
+        pubkey,
+        KeyRole::ServerOperational,
+        err_label,
+        engine,
+    )
 }
 
 #[derive(Serialize)]
@@ -1241,11 +1251,7 @@ impl RevocationReceipt {
         )
     }
 
-    pub fn verify_with(
-        &self,
-        server_pubkey: &PublicKey,
-        engine: &GovernorEngine,
-    ) -> McpResult<()> {
+    pub fn verify_with(&self, server_pubkey: &PublicKey, engine: &GovernorEngine) -> McpResult<()> {
         let pk_bytes = hex::decode(&self.pubkey_hex)
             .map_err(|e| McpError::Auth(format!("invalid revocation pubkey_hex: {e}")))?;
         let pubkey = PublicKey::new(self.pubkey_alg.clone(), pk_bytes);

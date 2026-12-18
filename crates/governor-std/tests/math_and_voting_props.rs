@@ -81,12 +81,10 @@ fn abstain_and_stand_aside_count_toward_quorum() {
 
     // Consensus: StandAside counts toward quorum while min_support checks approve / eligible.
     let cons_rule = ConsensusRule;
-    let cons_cfg = ConsensusConfig::spec(
-        Some(Ratio::new(4, 5).unwrap()),
-        Ratio::new(2, 5).unwrap(),
-    )
-    .unwrap()
-    .config;
+    let cons_cfg =
+        ConsensusConfig::spec(Some(Ratio::new(4, 5).unwrap()), Ratio::new(2, 5).unwrap())
+            .unwrap()
+            .config;
     let mut ct = cons_rule.init_tally(&cons_cfg, &weights).unwrap();
     ct = cast(&cons_rule, &cons_cfg, &ct, 0, "support", Weight::ONE);
     ct = cast(&cons_rule, &cons_cfg, &ct, 1, "support", Weight::ONE);
@@ -190,12 +188,10 @@ fn sociocracy_lazy_consensus_and_block_precedence() {
 
     // Consensus Block precedence over NoQuorum & InsufficientSupport.
     let cons_rule = ConsensusRule;
-    let cons_cfg = ConsensusConfig::spec(
-        Some(Ratio::new(4, 5).unwrap()),
-        Ratio::new(3, 5).unwrap(),
-    )
-    .unwrap()
-    .config;
+    let cons_cfg =
+        ConsensusConfig::spec(Some(Ratio::new(4, 5).unwrap()), Ratio::new(3, 5).unwrap())
+            .unwrap()
+            .config;
     let cinit = cons_rule.init_tally(&cons_cfg, &weights).unwrap();
     let cblocked = cast(&cons_rule, &cons_cfg, &cinit, 0, "block", Weight::ONE);
     assert_eq!(
@@ -209,9 +205,10 @@ fn sociocracy_lazy_consensus_and_block_precedence() {
 #[test]
 fn can_still_pass_and_summarize_tally_work_without_floats() {
     let rel_rule = RelativeMajorityRule;
-    let cfg = RelativeMajorityConfig::spec(Ratio::new(2, 3).unwrap(), Some(Ratio::new(2, 3).unwrap()))
-        .unwrap()
-        .config;
+    let cfg =
+        RelativeMajorityConfig::spec(Ratio::new(2, 3).unwrap(), Some(Ratio::new(2, 3).unwrap()))
+            .unwrap()
+            .config;
     let weights = make_weights(&[Weight::SCALE; 3]);
     let mut tally = rel_rule.init_tally(&cfg, &weights).unwrap();
     tally = cast(&rel_rule, &cfg, &tally, 0, "reject", Weight::ONE);
@@ -235,7 +232,10 @@ fn can_still_pass_and_summarize_tally_work_without_floats() {
     assert_eq!(map["eligible_weight"], CanonicalValue::String("3".into()));
     // Summary encodes to valid float-free canonical CBOR.
     let cbor = summary.to_cbor_bytes().unwrap();
-    assert_eq!(CanonicalValue::from_cbor_bytes(cbor.as_slice()).unwrap(), summary);
+    assert_eq!(
+        CanonicalValue::from_cbor_bytes(cbor.as_slice()).unwrap(),
+        summary
+    );
 }
 
 proptest! {

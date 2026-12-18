@@ -138,13 +138,17 @@ pub fn yaml_to_canonical_value(v: &YamlValue) -> McpResult<CanonicalValue> {
             }
         }
         YamlValue::String(s) => Ok(CanonicalValue::String(s.clone())),
-        YamlValue::Sequence(items) => items.iter().map(yaml_to_canonical_value).collect::<McpResult<Vec<_>>>().map(CanonicalValue::Array),
+        YamlValue::Sequence(items) => items
+            .iter()
+            .map(yaml_to_canonical_value)
+            .collect::<McpResult<Vec<_>>>()
+            .map(CanonicalValue::Array),
         YamlValue::Mapping(entries) => {
             let mut map = BTreeMap::new();
             for (k, val) in entries {
-                let key = k.as_str().ok_or_else(|| {
-                    McpError::Config("YAML mapping keys must be strings".into())
-                })?;
+                let key = k
+                    .as_str()
+                    .ok_or_else(|| McpError::Config("YAML mapping keys must be strings".into()))?;
                 let cv = yaml_to_canonical_value(val)?;
                 if map.insert(key.to_owned(), cv).is_some() {
                     return Err(McpError::Config(format!("duplicate YAML key `{key}`")));
@@ -215,9 +219,9 @@ impl<'de> Deserialize<'de> for YamlWeight {
             }
 
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Weight::from_int(v)
-                    .map(YamlWeight)
-                    .ok_or_else(|| E::custom(format!("weight integer `{v}` overflows fixed-point scale")))
+                Weight::from_int(v).map(YamlWeight).ok_or_else(|| {
+                    E::custom(format!("weight integer `{v}` overflows fixed-point scale"))
+                })
             }
 
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
@@ -458,9 +462,10 @@ fn compile_guard(cv: CanonicalValue, engine: &GovernorEngine) -> McpResult<Plugi
 fn compile_policy(raw: RawPolicy, engine: &GovernorEngine) -> McpResult<Policy> {
     match raw {
         RawPolicy::Immediate => Ok(Policy::Immediate),
-        RawPolicy::Leaf { group, rule } => {
-            Ok(Policy::Leaf(LeafPolicy::group(group, compile_rule(rule, engine)?)))
-        }
+        RawPolicy::Leaf { group, rule } => Ok(Policy::Leaf(LeafPolicy::group(
+            group,
+            compile_rule(rule, engine)?,
+        ))),
         RawPolicy::Sortition { pool, k, rule } => Ok(Policy::Leaf(LeafPolicy::sortition(
             pool,
             k,
@@ -891,11 +896,10 @@ fn compile_constitution_staged(
     }
 
     // 2. Server operational (`ML-DSA-65` or `ECDSA P-384`) and checkpoint (`SLH-DSA` or `ECDSA P-384`) keys.
-    let server_pubkey =
-        parse_or_mint_key(raw.server_pubkey.as_deref(), op_default_alg, |seed| {
-            staged_server_op = Some(seed);
-            Ok(())
-        })?;
+    let server_pubkey = parse_or_mint_key(raw.server_pubkey.as_deref(), op_default_alg, |seed| {
+        staged_server_op = Some(seed);
+        Ok(())
+    })?;
     let server_checkpoint_pubkey = parse_or_mint_key(
         raw.server_checkpoint_pubkey.as_deref(),
         root_default_alg,
@@ -1195,7 +1199,10 @@ pub fn init_workspace(
     let server_pubkey_path = data_dir.join("server_pubkey.hex");
     fs::write(
         &server_pubkey_path,
-        format!("{}\n", format_server_pubkey_file(&constitution.server_pubkey)),
+        format!(
+            "{}\n",
+            format_server_pubkey_file(&constitution.server_pubkey)
+        ),
     )?;
 
     let agent_ids: Vec<AgentId> = constitution
@@ -1204,11 +1211,7 @@ pub fn init_workspace(
         .keys()
         .cloned()
         .collect();
-    let human_root_ids: Vec<KeyId> = constitution
-        .human_root_pubkeys
-        .keys()
-        .cloned()
-        .collect();
+    let human_root_ids: Vec<KeyId> = constitution.human_root_pubkeys.keys().cloned().collect();
 
     // Emit work-mode `mcp.json` (one `governor proxy` entry per agent).
     let mut mcp_servers = serde_json::Map::new();

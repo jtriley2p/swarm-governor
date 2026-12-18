@@ -13,7 +13,9 @@ use governor_core::{
     from_cbor, to_canonical_cbor,
 };
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{McpError, McpResult};
@@ -355,9 +357,9 @@ impl EventStore {
                 let last_seq = u64::try_from(last_seq_i64).map_err(|_| {
                     McpError::Storage(format!("negative tip seq {last_seq_i64} in ledger"))
                 })?;
-                let next_seq = last_seq.checked_add(1).ok_or_else(|| {
-                    McpError::Storage("ledger sequence counter overflow".into())
-                })?;
+                let next_seq = last_seq
+                    .checked_add(1)
+                    .ok_or_else(|| McpError::Storage("ledger sequence counter overflow".into()))?;
                 let last_hash: Hash = last_hash_vec.try_into().map_err(|_| {
                     McpError::Storage("corrupt tip event_hash length in ledger".into())
                 })?;
@@ -585,9 +587,8 @@ impl EventStore {
     pub fn load_recent_events_by_kind(&self, kind: &str, limit: usize) -> McpResult<Vec<Event>> {
         let limit_i64 = usize_to_sql_i64(limit, "limit")?;
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT cbor FROM events WHERE kind = ?1 ORDER BY seq DESC LIMIT ?2",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT cbor FROM events WHERE kind = ?1 ORDER BY seq DESC LIMIT ?2")?;
         let rows = stmt.query_map(params![kind, limit_i64], |row| row.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -712,7 +713,10 @@ impl EventStore {
                 .replace('%', "\\%")
                 .replace('_', "\\_");
             sql_params.push(SqlValue::Text(format!("%{escaped}%")));
-            clauses.push(format!("LOWER(author) LIKE ?{} ESCAPE '\\'", sql_params.len()));
+            clauses.push(format!(
+                "LOWER(author) LIKE ?{} ESCAPE '\\'",
+                sql_params.len()
+            ));
         }
 
         let prop_filter = query
@@ -725,7 +729,13 @@ impl EventStore {
             if use_indexed_pid {
                 sql_params.push(SqlValue::Text(pid.to_owned()));
                 clauses.push(format!("proposal_id = ?{}", sql_params.len()));
-            } else if query.kind.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            } else if query
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
                 clauses.push(
                     "kind IN ('proposal', 'vote', 'proposal_expired', 'juror_replaced')".to_owned(),
                 );
@@ -760,11 +770,9 @@ impl EventStore {
         for row in rows {
             let (hash_vec, cbor) = row?;
             let ev: Event = from_cbor(&cbor)?;
-            if !use_indexed_pid
-                && let Some(target_pid) = prop_filter
-            {
-                let matched = extract_event_proposal_id(&ev)
-                    .is_some_and(|pid| pid.as_str() == target_pid);
+            if !use_indexed_pid && let Some(target_pid) = prop_filter {
+                let matched =
+                    extract_event_proposal_id(&ev).is_some_and(|pid| pid.as_str() == target_pid);
                 if !matched {
                     continue;
                 }
@@ -878,7 +886,11 @@ impl EventStore {
     }
 
     /// List human alerts strictly after `after_id` (oldest first, for composite SSE cursor catch-up).
-    pub fn list_alerts_after_id(&self, after_id: i64, limit: usize) -> McpResult<Vec<StoredHumanAlert>> {
+    pub fn list_alerts_after_id(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> McpResult<Vec<StoredHumanAlert>> {
         let limit_i64 = usize_to_sql_i64(limit, "limit")?;
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -909,10 +921,9 @@ impl EventStore {
     /// Return the highest persisted `human_alerts.id` (or `0` if empty).
     pub fn latest_alert_id(&self) -> McpResult<i64> {
         let conn = self.conn.lock().unwrap();
-        let id: i64 =
-            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM human_alerts", [], |r| {
-                r.get(0)
-            })?;
+        let id: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM human_alerts", [], |r| {
+            r.get(0)
+        })?;
         Ok(id)
     }
 
@@ -954,7 +965,11 @@ impl EventStore {
     }
 
     /// List human alerts strictly after ledger sequence `after_seq` (oldest first, for SSE catch-up).
-    pub fn list_alerts_after_seq(&self, after_seq: u64, limit: usize) -> McpResult<Vec<StoredHumanAlert>> {
+    pub fn list_alerts_after_seq(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> McpResult<Vec<StoredHumanAlert>> {
         let after_seq_i64 = u64_to_sql_i64(after_seq, "after_seq")?;
         let limit_i64 = usize_to_sql_i64(limit, "limit")?;
         let conn = self.conn.lock().unwrap();
@@ -1044,14 +1059,12 @@ impl EventStore {
         let limit_plus_one = usize_to_sql_i64(limit + 1, "limit")?;
         let offset_i64 = usize_to_sql_i64(offset, "offset")?;
         let conn = self.conn.lock().unwrap();
-        let total: usize =
-            conn.query_row("SELECT COUNT(*) FROM revocation_receipts", [], |r| {
-                r.get::<_, i64>(0)
-            })? as usize;
+        let total: usize = conn.query_row("SELECT COUNT(*) FROM revocation_receipts", [], |r| {
+            r.get::<_, i64>(0)
+        })? as usize;
         let order = if descending { "DESC" } else { "ASC" };
-        let sql = format!(
-            "SELECT json FROM revocation_receipts ORDER BY id {order} LIMIT ?1 OFFSET ?2"
-        );
+        let sql =
+            format!("SELECT json FROM revocation_receipts ORDER BY id {order} LIMIT ?1 OFFSET ?2");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit_plus_one, offset_i64], |row| {
             row.get::<_, String>(0)

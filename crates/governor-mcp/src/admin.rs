@@ -557,7 +557,10 @@ impl SseCursor {
     }
 }
 
-fn admin_stream_event_to_sse(notice: &AdminStreamEvent, cursor: &mut SseCursor) -> Option<SseEvent> {
+fn admin_stream_event_to_sse(
+    notice: &AdminStreamEvent,
+    cursor: &mut SseCursor,
+) -> Option<SseEvent> {
     let data = serde_json::to_string(notice).ok()?;
     let mut ev = SseEvent::default()
         .event(notice.sse_event_name())
@@ -969,7 +972,11 @@ async fn admin_stream(
     });
 
     Sse::new(ChannelStream(stream_rx))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("heartbeat"))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("heartbeat"),
+        )
         .into_response()
 }
 
@@ -1036,9 +1043,7 @@ struct GroupCounts {
     total_strikes: u64,
 }
 
-async fn admin_org_summary(
-    AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-) -> Json<JsonValue> {
+async fn admin_org_summary(AxumState(runtime): AxumState<Arc<GovernorRuntime>>) -> Json<JsonValue> {
     let snap = runtime.state_snapshot();
     let graph = &snap.org_graph;
     let ancestors = precompute_group_ancestors(graph);
@@ -1595,9 +1600,7 @@ fn summarize_proposal(
 ) -> JsonValue {
     let action_spec: Option<&ActionSpec> =
         constitution.and_then(|c| c.actions.get(&prop.action_type));
-    let total_stages = action_spec
-        .map(|s| s.policy.stage_count())
-        .unwrap_or(1);
+    let total_stages = action_spec.map(|s| s.policy.stage_count()).unwrap_or(1);
     let ttl_secs = match (constitution, action_spec) {
         (Some(c), Some(spec)) => Some(c.resolved_ttl(spec)),
         _ => None,
@@ -1792,7 +1795,12 @@ async fn admin_proposals(
             break;
         }
         last_seq = Some(prop.created_seq);
-        page.push(summarize_proposal(&snap, runtime.engine(), constitution, prop));
+        page.push(summarize_proposal(
+            &snap,
+            runtime.engine(),
+            constitution,
+            prop,
+        ));
     }
 
     Json(json!({
@@ -2220,8 +2228,8 @@ async fn admin_submit_command(
 ) -> McpResult<Json<JsonValue>> {
     let raw = hex::decode(&req.signed_command_cbor_hex)
         .map_err(|e| McpError::Protocol(format!("invalid CBOR hex: {e}")))?;
-    let cmd: SignedCommand = from_cbor(&raw)
-        .map_err(|e| McpError::Protocol(format!("invalid SignedCommand: {e}")))?;
+    let cmd: SignedCommand =
+        from_cbor(&raw).map_err(|e| McpError::Protocol(format!("invalid SignedCommand: {e}")))?;
     if !matches!(cmd.author, EventAuthor::HumanRoot(_)) {
         return Err(McpError::Forbidden(
             "admin/command endpoint only accepts HumanRoot-signed commands".into(),

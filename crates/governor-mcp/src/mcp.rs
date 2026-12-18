@@ -235,11 +235,11 @@ pub fn json_to_typed_params(
                     .ok_or_else(|| McpError::Protocol(format!("param `{k}` must be a string")))?
                     .to_owned(),
             ),
-            ParamType::StringList { .. } => TypedValue::StringList(
-                serde_json::from_value(v.clone()).map_err(|_| {
+            ParamType::StringList { .. } => {
+                TypedValue::StringList(serde_json::from_value(v.clone()).map_err(|_| {
                     McpError::Protocol(format!("param `{k}` must be an array of strings"))
-                })?,
-            ),
+                })?)
+            }
             ParamType::Bytes { .. } => {
                 let s = v.as_str().ok_or_else(|| {
                     McpError::Protocol(format!("bytes param `{k}` must be a hex string"))
@@ -256,19 +256,19 @@ pub fn json_to_typed_params(
                 v.as_bool()
                     .ok_or_else(|| McpError::Protocol(format!("param `{k}` must be a boolean")))?,
             ),
-            ParamType::AgentId => TypedValue::AgentId(AgentId::new(v.as_str().ok_or_else(
-                || McpError::Protocol(format!("param `{k}` must be an agent_id string")),
-            )?)),
-            ParamType::AgentIdList { .. } => TypedValue::AgentIdList(
-                serde_json::from_value(v.clone()).map_err(|_| {
+            ParamType::AgentId => {
+                TypedValue::AgentId(AgentId::new(v.as_str().ok_or_else(|| {
+                    McpError::Protocol(format!("param `{k}` must be an agent_id string"))
+                })?))
+            }
+            ParamType::AgentIdList { .. } => {
+                TypedValue::AgentIdList(serde_json::from_value(v.clone()).map_err(|_| {
                     McpError::Protocol(format!("param `{k}` must be an array of agent_ids"))
-                })?,
-            ),
+                })?)
+            }
             ParamType::EvidenceRefList => {
                 let arr = v.as_array().ok_or_else(|| {
-                    McpError::Protocol(format!(
-                        "param `{k}` must be a list of EvidenceRef objects"
-                    ))
+                    McpError::Protocol(format!("param `{k}` must be a list of EvidenceRef objects"))
                 })?;
                 TypedValue::EvidenceRefList(
                     arr.iter()
@@ -478,11 +478,8 @@ pub async fn handle_mcp_request(
         "notifications/initialized" | "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => {
             let st = runtime.state_snapshot();
-            let names = visible_tools_for_agent(
-                &st,
-                caller,
-                runtime.evidence_source().is_configured(),
-            );
+            let names =
+                visible_tools_for_agent(&st, caller, runtime.evidence_source().is_configured());
             let tools: Vec<JsonValue> = names.into_iter().map(tool_descriptor).collect();
             JsonRpcResponse::ok(id, json!({ "tools": tools }))
         }
@@ -499,8 +496,9 @@ async fn handle_tool_call(
 ) -> JsonRpcResponse {
     let parsed: ToolCallParams = match params
         .ok_or_else(|| "tools/call requires params object".to_owned())
-        .and_then(|v| serde_json::from_value(v).map_err(|e| format!("invalid tools/call params: {e}")))
-    {
+        .and_then(|v| {
+            serde_json::from_value(v).map_err(|e| format!("invalid tools/call params: {e}"))
+        }) {
         Ok(p) => p,
         Err(msg) => return JsonRpcResponse::err(id, -32602, msg, None),
     };

@@ -98,10 +98,7 @@ fn real_nist_pqc_ml_dsa_65_and_slh_dsa_end_to_end() {
     let srv_cp_pk = PublicKey::new(ALG_SLH_DSA, srv_cp_sk.verifying_key().to_vec());
 
     let srv_sk = MlSigningKey::<MlDsa65>::from_seed(&Seed::from([10u8; 32]));
-    let srv_pk = PublicKey::new(
-        ALG_ML_DSA_65,
-        srv_sk.verifying_key().to_bytes().to_vec(),
-    );
+    let srv_pk = PublicKey::new(ALG_ML_DSA_65, srv_sk.verifying_key().to_bytes().to_vec());
 
     let a1_sk = MlSigningKey::<MlDsa65>::from_seed(&Seed::from([11u8; 32]));
     let a1_pk = PublicKey::new(ALG_ML_DSA_65, a1_sk.verifying_key().to_bytes().to_vec());
@@ -343,14 +340,18 @@ fn real_ecdsa_p384_end_to_end_and_register_agent() {
         (
             "pubkey".into(),
             ParamFieldSpec {
-                ty: ParamType::Bytes { max_bytes: Some(2048) },
+                ty: ParamType::Bytes {
+                    max_bytes: Some(2048),
+                },
                 required: true,
             },
         ),
         (
             "pubkey_alg".into(),
             ParamFieldSpec {
-                ty: ParamType::String { max_bytes: Some(32) },
+                ty: ParamType::String {
+                    max_bytes: Some(32),
+                },
                 required: false,
             },
         ),
@@ -710,7 +711,8 @@ fn paper_scenario_coalition_capture_vs_independent_sequestered_jury() {
         )
         .unwrap();
     let ind_pid = ProposalId::new(format!("prop-{}", ind_ev.seq));
-    let seated: Vec<AgentId> = h.state.proposal(&ind_pid).unwrap().leaves[&SubPolicyId::new("leaf")]
+    let seated: Vec<AgentId> = h.state.proposal(&ind_pid).unwrap().leaves
+        [&SubPolicyId::new("leaf")]
         .weights
         .keys()
         .cloned()
@@ -758,7 +760,12 @@ fn paper_scenario_sociocratic_pod_federation_and_lazy_consent() {
         add_group(&mut graph, pod, GroupKind::Pod);
         for m in 0..2 {
             let id = format!("{pod}_a{m}");
-            add_agent(&mut graph, &id, MockSignatureScheme::ml_dsa_pubkey(&id), &[pod]);
+            add_agent(
+                &mut graph,
+                &id,
+                MockSignatureScheme::ml_dsa_pubkey(&id),
+                &[pod],
+            );
         }
     }
 

@@ -272,7 +272,11 @@ fn bench_voting_rules(c: &mut Criterion) {
                             .record_ballot(&soc_cfg, &tally, &input)
                             .unwrap();
                     }
-                    black_box(SociocracyRule.evaluate(&soc_cfg, &tally, &eval_ctx).unwrap())
+                    black_box(
+                        SociocracyRule
+                            .evaluate(&soc_cfg, &tally, &eval_ctx)
+                            .unwrap(),
+                    )
                 });
             },
         );
@@ -576,10 +580,15 @@ fn bench_guards_and_kv(c: &mut Criterion) {
         let fx = build_guards_and_kv_fixture(active_count, 10);
         let (aid, pk) = &fx.agent_pks[0];
         let mut params = TypedParams::new();
-        params.insert("item_id".into(), TypedValue::String("fresh-unique-item".into()));
+        params.insert(
+            "item_id".into(),
+            TypedValue::String("fresh-unique-item".into()),
+        );
         let mut cmd = SignedCommand {
             author: EventAuthor::Agent(aid.clone()),
-            author_nonce: fx.state.expected_next_nonce(&EventAuthor::Agent(aid.clone())),
+            author_nonce: fx
+                .state
+                .expected_next_nonce(&EventAuthor::Agent(aid.clone())),
             recent_checkpoint: fx.state.latest_checkpoint_hash().unwrap(),
             kind: EventKind::Proposal,
             payload: CanonicalBytes(
@@ -621,7 +630,9 @@ fn bench_guards_and_kv(c: &mut Criterion) {
         params.insert("value".into(), TypedValue::U64(42_000));
         let mut cmd = SignedCommand {
             author: EventAuthor::Agent(aid.clone()),
-            author_nonce: fx.state.expected_next_nonce(&EventAuthor::Agent(aid.clone())),
+            author_nonce: fx
+                .state
+                .expected_next_nonce(&EventAuthor::Agent(aid.clone())),
             recent_checkpoint: fx.state.latest_checkpoint_hash().unwrap(),
             kind: EventKind::Proposal,
             payload: CanonicalBytes(

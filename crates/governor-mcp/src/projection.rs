@@ -38,7 +38,8 @@ impl UntrustedText {
     }
 
     pub fn to_canonical_value(&self) -> CanonicalValue {
-        CanonicalValue::from_serialize(self).expect("UntrustedText always encodes to CanonicalValue")
+        CanonicalValue::from_serialize(self)
+            .expect("UntrustedText always encodes to CanonicalValue")
     }
 }
 
@@ -57,7 +58,10 @@ pub fn is_strict_mime_type(s: &str) -> bool {
     let valid_part = |part: &str| {
         part.bytes().all(|b| {
             b.is_ascii_alphanumeric()
-                || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                )
         })
     };
     valid_part(ty) && valid_part(sub)
@@ -256,9 +260,7 @@ pub enum BlockingReasonsView {
         reasons: Vec<AttributedBlockingReason>,
     },
     /// Stripped of `voter_id` and `timestamp`, sorted by BLAKE3 content hash (§6.3).
-    Anonymized {
-        reasons: Vec<UntrustedText>,
-    },
+    Anonymized { reasons: Vec<UntrustedText> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,7 +328,10 @@ pub fn visible_action_schemas_for_agent(
         .actions
         .iter()
         .filter(|(_, spec)| {
-            if !state.org_graph.is_active_member_of(agent_id, &spec.proposers) {
+            if !state
+                .org_graph
+                .is_active_member_of(agent_id, &spec.proposers)
+            {
                 return false;
             }
             if !OrgGraph::is_all_active(&spec.proposers)
@@ -365,10 +370,11 @@ pub fn visible_tools_for_agent(
 
     let mut tools = vec!["gov_status"];
 
-    let can_propose = constitution
-        .actions
-        .values()
-        .any(|spec| state.org_graph.is_active_member_of(agent_id, &spec.proposers));
+    let can_propose = constitution.actions.values().any(|spec| {
+        state
+            .org_graph
+            .is_active_member_of(agent_id, &spec.proposers)
+    });
     if can_propose {
         tools.push("gov_propose");
     }
@@ -434,8 +440,10 @@ pub fn build_agent_status_projection(
         let total_stages = spec.policy.stage_count();
 
         // Lazily computed once per proposal when referenced by seats and/or proposal list.
-        let mut framed_cache: Option<(BTreeMap<String, serde_json::Value>, Vec<FramedEvidenceRef>)> =
-            None;
+        let mut framed_cache: Option<(
+            BTreeMap<String, serde_json::Value>,
+            Vec<FramedEvidenceRef>,
+        )> = None;
         let mut get_framed = || {
             framed_cache
                 .get_or_insert_with(|| {
@@ -587,18 +595,12 @@ pub fn build_agent_status_projection(
     let mut module_views = BTreeMap::new();
     for (mod_id, module) in engine.action_modules() {
         let sanitized = match mod_id.as_str() {
-            ACTION_TYPED_KV => project_sanitized_typed_kv(
-                state,
-                constitution,
-                agent_id,
-                &isolated_from_agent,
-            )?,
-            ACTION_SANCTION => project_sanitized_sanction(
-                state,
-                constitution,
-                agent_id,
-                &isolated_from_agent,
-            )?,
+            ACTION_TYPED_KV => {
+                project_sanitized_typed_kv(state, constitution, agent_id, &isolated_from_agent)?
+            }
+            ACTION_SANCTION => {
+                project_sanitized_sanction(state, constitution, agent_id, &isolated_from_agent)?
+            }
             _ => match module.project_state(state)? {
                 Some(raw_view) => sanitize_generic_module_view(
                     state,
@@ -618,7 +620,11 @@ pub fn build_agent_status_projection(
     let registered_actions = constitution
         .actions
         .iter()
-        .filter(|(_, spec)| state.org_graph.is_active_member_of(agent_id, &spec.proposers))
+        .filter(|(_, spec)| {
+            state
+                .org_graph
+                .is_active_member_of(agent_id, &spec.proposers)
+        })
         .map(|(name, _)| name.as_str().to_owned())
         .collect();
 
@@ -720,17 +726,18 @@ fn project_sanitized_typed_kv(
                 let filtered: Vec<CanonicalValue> = items
                     .iter()
                     .filter(|s| {
-                        let item_hidden = per_item
-                            .and_then(|m| m.get(s.as_str()))
-                            .is_some_and(|origin_pid| {
-                                is_proposal_hidden_from_agent(
-                                    state,
-                                    constitution,
-                                    agent_id,
-                                    isolated_from_agent,
-                                    origin_pid,
-                                )
-                            });
+                        let item_hidden =
+                            per_item
+                                .and_then(|m| m.get(s.as_str()))
+                                .is_some_and(|origin_pid| {
+                                    is_proposal_hidden_from_agent(
+                                        state,
+                                        constitution,
+                                        agent_id,
+                                        isolated_from_agent,
+                                        origin_pid,
+                                    )
+                                });
                         !item_hidden
                     })
                     .map(|s| UntrustedText::new(s).to_canonical_value())
@@ -918,10 +925,7 @@ fn agent_participated(proposal: &ProposalState, agent_id: &AgentId) -> bool {
         .any(|ls| ls.ballots.contains_key(agent_id))
 }
 
-fn groups_isolated_from(
-    graph: &OrgGraph,
-    agent_groups: &BTreeSet<GroupId>,
-) -> BTreeSet<GroupId> {
+fn groups_isolated_from(graph: &OrgGraph, agent_groups: &BTreeSet<GroupId>) -> BTreeSet<GroupId> {
     let mut isolated = BTreeSet::new();
     for (ga, gb) in &graph.isolated_from {
         if agent_groups.contains(ga) {
@@ -1018,17 +1022,18 @@ fn build_resolved_leaves(
 ) -> McpResult<Vec<ResolvedLeafView>> {
     let mut out = Vec::with_capacity(proposal.leaves.len());
     for (sub_id, ls) in &proposal.leaves {
-        let leaf_spec = spec.policy.find_stage_leaf(ls.stage_idx, sub_id).ok_or_else(|| {
-            McpError::Protocol(format!(
-                "missing leaf policy `{sub_id}` in stage {}",
-                ls.stage_idx
-            ))
-        })?;
-        let rule = engine
-            .voting_rule(&leaf_spec.rule.kind)
+        let leaf_spec = spec
+            .policy
+            .find_stage_leaf(ls.stage_idx, sub_id)
             .ok_or_else(|| {
-                governor_core::GovernorError::MissingPlugin(leaf_spec.rule.kind.clone())
+                McpError::Protocol(format!(
+                    "missing leaf policy `{sub_id}` in stage {}",
+                    ls.stage_idx
+                ))
             })?;
+        let rule = engine.voting_rule(&leaf_spec.rule.kind).ok_or_else(|| {
+            governor_core::GovernorError::MissingPlugin(leaf_spec.rule.kind.clone())
+        })?;
         let tally = rule.summarize_tally(&leaf_spec.rule.config, &ls.tally)?;
 
         let ballots = (visibility == BallotVisibility::Public).then(|| {
@@ -1101,12 +1106,14 @@ fn build_blocking_reasons(
         BallotVisibility::Public => Ok(Some(BlockingReasonsView::Attributed {
             reasons: entries
                 .into_iter()
-                .map(|(voter_id, sub_policy_id, ballot, r)| AttributedBlockingReason {
-                    voter_id,
-                    sub_policy_id,
-                    ballot,
-                    reason: UntrustedText::new(&r),
-                })
+                .map(
+                    |(voter_id, sub_policy_id, ballot, r)| AttributedBlockingReason {
+                        voter_id,
+                        sub_policy_id,
+                        ballot,
+                        reason: UntrustedText::new(&r),
+                    },
+                )
                 .collect(),
         })),
         BallotVisibility::TallyOnly => {

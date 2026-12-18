@@ -92,7 +92,10 @@ impl MultiplexedSigner {
 
     /// Return the current in-RAM public key for a registered agent, if present.
     pub fn registered_agent_pubkey(&self, agent_id: &AgentId) -> Option<PublicKey> {
-        self.keypool.get_agent_key(agent_id).ok().map(|s| s.public_key())
+        self.keypool
+            .get_agent_key(agent_id)
+            .ok()
+            .map(|s| s.public_key())
     }
 
     /// Register an agent in the multiplexed signer with its own dedicated upstream `SigningClient`,

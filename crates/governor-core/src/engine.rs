@@ -260,21 +260,19 @@ impl GovernorEngine {
     ) -> Result<PluginManifest, GovernorError> {
         let mut manifest = PluginManifest::new();
         let mut categories: BTreeMap<String, &'static str> = BTreeMap::new();
-        let mut insert_entry = |category: &'static str,
-                                id: String,
-                                ver: &'static str|
-         -> Result<(), GovernorError> {
-            if let Some(&prev_cat) = categories.get(&id)
-                && prev_cat != category
-            {
-                return Err(GovernorError::InvalidConstitution(format!(
-                    "plugin ID `{id}` collides across `{prev_cat}` and `{category}` registries"
-                )));
-            }
-            categories.insert(id.clone(), category);
-            manifest.insert(id, ver.to_owned());
-            Ok(())
-        };
+        let mut insert_entry =
+            |category: &'static str, id: String, ver: &'static str| -> Result<(), GovernorError> {
+                if let Some(&prev_cat) = categories.get(&id)
+                    && prev_cat != category
+                {
+                    return Err(GovernorError::InvalidConstitution(format!(
+                        "plugin ID `{id}` collides across `{prev_cat}` and `{category}` registries"
+                    )));
+                }
+                categories.insert(id.clone(), category);
+                manifest.insert(id, ver.to_owned());
+                Ok(())
+            };
 
         // Always record the active WeightResolver so replay fails closed if switched.
         insert_entry(
@@ -289,7 +287,13 @@ impl GovernorEngine {
             .values()
             .chain(std::iter::once(&constitution.server_pubkey))
             .chain(std::iter::once(&constitution.server_checkpoint_pubkey))
-            .chain(constitution.swarm_graph_genesis.agents.values().map(|a| &a.pubkey))
+            .chain(
+                constitution
+                    .swarm_graph_genesis
+                    .agents
+                    .values()
+                    .map(|a| &a.pubkey),
+            )
         {
             let scheme = self.require_signature_scheme(&pk.alg)?;
             insert_entry("signature_scheme", pk.alg.clone(), scheme.version())?;
@@ -371,7 +375,13 @@ impl GovernorEngine {
             .values()
             .chain(std::iter::once(&constitution.server_pubkey))
             .chain(std::iter::once(&constitution.server_checkpoint_pubkey))
-            .chain(constitution.swarm_graph_genesis.agents.values().map(|a| &a.pubkey))
+            .chain(
+                constitution
+                    .swarm_graph_genesis
+                    .agents
+                    .values()
+                    .map(|a| &a.pubkey),
+            )
         {
             let scheme = self.require_signature_scheme(&pk.alg)?;
             check_pinned(&pk.alg, scheme.version())?;
@@ -424,24 +434,27 @@ impl GovernorEngine {
         }
         self.validate_pubkey_for_role(&constitution.server_pubkey, KeyRole::ServerOperational)
             .map_err(|e| match e {
-                GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
-                    format!(
+                GovernorError::SignatureAlgorithmMismatch => {
+                    GovernorError::InvalidConstitution(format!(
                         "server_pubkey algorithm `{}` is not permitted for server operational role",
                         constitution.server_pubkey.alg
-                    ),
-                ),
+                    ))
+                }
                 other => other,
             })?;
-        self.validate_pubkey_for_role(&constitution.server_checkpoint_pubkey, KeyRole::ServerCheckpoint)
-            .map_err(|e| match e {
-                GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
-                    format!(
-                        "server_checkpoint_pubkey algorithm `{}` is not permitted for checkpoint role",
-                        constitution.server_checkpoint_pubkey.alg
-                    ),
-                ),
-                other => other,
-            })?;
+        self.validate_pubkey_for_role(
+            &constitution.server_checkpoint_pubkey,
+            KeyRole::ServerCheckpoint,
+        )
+        .map_err(|e| match e {
+            GovernorError::SignatureAlgorithmMismatch => {
+                GovernorError::InvalidConstitution(format!(
+                    "server_checkpoint_pubkey algorithm `{}` is not permitted for checkpoint role",
+                    constitution.server_checkpoint_pubkey.alg
+                ))
+            }
+            other => other,
+        })?;
         for node in constitution.swarm_graph_genesis.agents.values() {
             self.validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
         }
@@ -718,7 +731,11 @@ impl GovernorEngine {
             }
             EventKind::RegisterAgent => {
                 let payload: RegisterAgentPayload = from_canonical_cbor(raw_payload)?;
-                self.validate_pinned_pubkey_for_role(constitution, &payload.pubkey, KeyRole::Agent)?;
+                self.validate_pinned_pubkey_for_role(
+                    constitution,
+                    &payload.pubkey,
+                    KeyRole::Agent,
+                )?;
                 next.register_agent(payload, None)?;
             }
             EventKind::Expel => {
@@ -877,12 +894,12 @@ impl GovernorEngine {
             .ok_or_else(|| GovernorError::UnknownHumanRootKey(key_id.clone()))?;
         self.validate_pubkey_for_role(root_pk, KeyRole::HumanRoot)
             .map_err(|e| match e {
-                GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
-                    format!(
+                GovernorError::SignatureAlgorithmMismatch => {
+                    GovernorError::InvalidConstitution(format!(
                         "human root key `{key_id}` algorithm `{}` is not permitted for human roots",
                         root_pk.alg
-                    ),
-                ),
+                    ))
+                }
                 other => other,
             })?;
         let root_scheme = self.require_signature_scheme(&root_pk.alg)?;
@@ -955,7 +972,10 @@ impl GovernorEngine {
         Ok(found.map(|(_, v)| v))
     }
 
-    fn require_signature_scheme(&self, id: &str) -> Result<&Arc<dyn SignatureScheme>, GovernorError> {
+    fn require_signature_scheme(
+        &self,
+        id: &str,
+    ) -> Result<&Arc<dyn SignatureScheme>, GovernorError> {
         self.signature_schemes
             .get(id)
             .ok_or_else(|| GovernorError::MissingPlugin(id.to_owned()))
@@ -1088,9 +1108,10 @@ fn verify_author_and_signature(
                 .ok_or_else(|| GovernorError::UnknownHumanRootKey(key_id.clone()))?;
             (pk, KeyRole::HumanRoot)
         }
-        (EventAuthor::Server, EventKind::Checkpoint) => {
-            (&constitution.server_checkpoint_pubkey, KeyRole::ServerCheckpoint)
-        }
+        (EventAuthor::Server, EventKind::Checkpoint) => (
+            &constitution.server_checkpoint_pubkey,
+            KeyRole::ServerCheckpoint,
+        ),
         (
             EventAuthor::Server,
             EventKind::ProposalExpired
@@ -1281,9 +1302,20 @@ fn apply_proposal(
     //    `spec.policy.contains_sortition()` (rejects `Some(ServerEventMeta { sortition_seed: None })`
     //    so one `SignedCommand` cannot have two distinct valid `event_hash` encodings).
     let sortition_seed = match (&ctx.event.server_meta, spec.policy.contains_sortition()) {
-        (Some(ServerEventMeta { sortition_seed: Some(seed) }), true) => Some(*seed),
+        (
+            Some(ServerEventMeta {
+                sortition_seed: Some(seed),
+            }),
+            true,
+        ) => Some(*seed),
         (None, false) => None,
-        (None, true) | (Some(ServerEventMeta { sortition_seed: None }), true) => {
+        (None, true)
+        | (
+            Some(ServerEventMeta {
+                sortition_seed: None,
+            }),
+            true,
+        ) => {
             return Err(GovernorError::InvalidServerMeta(
                 "sortition policy proposal requires server_meta.sortition_seed".into(),
             ));

@@ -130,12 +130,10 @@ impl ActionModule for RegisterAgentActionModule {
         action_type: &ActionType,
         spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
-        let cfg: RegisterAgentActionConfig =
-            from_canonical_cbor(spec.module.config.as_slice()).map_err(|e| {
-                GovernorError::InvalidPluginConfig {
-                    plugin: self.id().to_owned(),
-                    message: e.to_string(),
-                }
+        let cfg: RegisterAgentActionConfig = from_canonical_cbor(spec.module.config.as_slice())
+            .map_err(|e| GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: e.to_string(),
             })?;
         for g in &cfg.allowed_groups {
             constitution.swarm_graph_genesis.ensure_concrete_group(g)?;

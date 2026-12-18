@@ -315,7 +315,10 @@ impl State {
     }
 
     /// Install the immutable Genesis `Constitution` and cache its canonical hash once.
-    pub(crate) fn set_constitution(&mut self, constitution: Constitution) -> Result<(), GovernorError> {
+    pub(crate) fn set_constitution(
+        &mut self,
+        constitution: Constitution,
+    ) -> Result<(), GovernorError> {
         let hash = HashBytes(canonical_hash(&constitution)?);
         self.constitution = Some(Arc::new(constitution));
         self.constitution_hash = Some(hash);
@@ -375,9 +378,7 @@ impl State {
 
     /// Iterate over all archived `Resolved` proposals in ascending `ProposalId` order.
     pub fn resolved_proposals(&self) -> impl Iterator<Item = (&ProposalId, &ProposalState)> {
-        self.resolved_proposals
-            .iter()
-            .map(|(k, v)| (k, v.as_ref()))
+        self.resolved_proposals.iter().map(|(k, v)| (k, v.as_ref()))
     }
 
     /// Iterate over all proposals (pending + resolved) in ascending `ProposalId` order.
@@ -451,10 +452,7 @@ impl State {
     }
 
     /// Checked expected next nonce for `author` (`ArithmeticOverflow` if `last_nonce == u64::MAX`).
-    pub fn checked_expected_next_nonce(
-        &self,
-        author: &EventAuthor,
-    ) -> Result<u64, GovernorError> {
+    pub fn checked_expected_next_nonce(&self, author: &EventAuthor) -> Result<u64, GovernorError> {
         if !self.is_initialized() {
             Ok(0)
         } else {
@@ -513,7 +511,10 @@ impl State {
         if self.revoked_pubkeys.contains(pubkey)
             || pubkey == &constitution.server_pubkey
             || pubkey == &constitution.server_checkpoint_pubkey
-            || constitution.human_root_pubkeys.values().any(|rk| rk == pubkey)
+            || constitution
+                .human_root_pubkeys
+                .values()
+                .any(|rk| rk == pubkey)
         {
             return Err(GovernorError::DuplicateOrRevokedPublicKey);
         }
@@ -586,10 +587,7 @@ impl State {
         let rate = self.constitution()?.escalation_rate_limit();
         let window = rate.window_secs as i64;
         let cutoff = i128::from(now) - i128::from(rate.window_secs);
-        let history = self
-            .escalation_history
-            .entry(agent_id.clone())
-            .or_default();
+        let history = self.escalation_history.entry(agent_id.clone()).or_default();
         history.retain(|&ts| i128::from(ts) > cutoff);
         if history.len() >= rate.max_count as usize {
             let retry_after = history[0].saturating_add(window);

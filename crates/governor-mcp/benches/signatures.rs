@@ -412,10 +412,24 @@ fn bench_e2e_6_event_cycle(c: &mut Criterion) {
             b.iter(|| black_box(build_e2e_ledger(&pqc_root, &pqc_op, &pqc_cp, &pqc_agents)));
         });
         group.bench_function("hybrid_slh_root_and_p384", |b| {
-            b.iter(|| black_box(build_e2e_ledger(&pqc_root, &p384_op, &p384_cp, &p384_agents)));
+            b.iter(|| {
+                black_box(build_e2e_ledger(
+                    &pqc_root,
+                    &p384_op,
+                    &p384_cp,
+                    &p384_agents,
+                ))
+            });
         });
         group.bench_function("ecdsa_p384_all_roles", |b| {
-            b.iter(|| black_box(build_e2e_ledger(&p384_root, &p384_op, &p384_cp, &p384_agents)));
+            b.iter(|| {
+                black_box(build_e2e_ledger(
+                    &p384_root,
+                    &p384_op,
+                    &p384_cp,
+                    &p384_agents,
+                ))
+            });
         });
         group.finish();
     }

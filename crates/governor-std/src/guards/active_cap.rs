@@ -75,11 +75,12 @@ impl ProposalGuard for ActiveProposalCapGuard {
         _action_ctx: Option<(&ActionType, &ActionSpec)>,
         cfg: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let parsed: ActiveProposalCapConfig =
-            from_canonical_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+        let parsed: ActiveProposalCapConfig = from_canonical_cbor(cfg.as_slice()).map_err(|e| {
+            GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
-            })?;
+            }
+        })?;
         parsed.validate()
     }
 

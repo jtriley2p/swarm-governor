@@ -190,11 +190,12 @@ impl SanctionActionModule {
     }
 
     fn decode_genesis_cfg(bytes: &CanonicalBytes) -> Result<SanctionGenesisConfig, GovernorError> {
-        let val: CanonicalValue =
-            from_canonical_cbor(bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+        let val: CanonicalValue = from_canonical_cbor(bytes.as_slice()).map_err(|e| {
+            GovernorError::InvalidPluginConfig {
                 plugin: ACTION_SANCTION.to_owned(),
                 message: e.to_string(),
-            })?;
+            }
+        })?;
         if val.is_null() {
             return Ok(SanctionGenesisConfig::default());
         }
@@ -210,7 +211,10 @@ impl ActionModule for SanctionActionModule {
         ACTION_SANCTION
     }
 
-    fn compile_genesis_config(&self, raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+    fn compile_genesis_config(
+        &self,
+        raw: &CanonicalValue,
+    ) -> Result<CanonicalBytes, GovernorError> {
         let cfg: SanctionGenesisConfig = if raw.is_null() {
             SanctionGenesisConfig::default()
         } else {
@@ -250,7 +254,9 @@ impl ActionModule for SanctionActionModule {
         if !raw.is_null() && raw.as_map().is_none_or(|m| !m.is_empty()) {
             return Err(GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
-                message: "std.sanction does not take per-action module_config (use modules.std.sanction)".into(),
+                message:
+                    "std.sanction does not take per-action module_config (use modules.std.sanction)"
+                        .into(),
             });
         }
         Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))

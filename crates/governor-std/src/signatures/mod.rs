@@ -114,9 +114,7 @@ impl SignatureScheme for EcdsaP384Scheme {
     }
 
     fn validate_pubkey(&self, pubkey: &[u8]) -> Result<(), GovernorError> {
-        if pubkey.len() != ECDSA_P384_COMPRESSED_PUBKEY_LEN
-            || !matches!(pubkey[0], 0x02 | 0x03)
-        {
+        if pubkey.len() != ECDSA_P384_COMPRESSED_PUBKEY_LEN || !matches!(pubkey[0], 0x02 | 0x03) {
             return Err(GovernorError::InvalidSignature(
                 "ECDSA P-384 pubkey must be a 49-byte SEC1 compressed point".into(),
             ));
@@ -127,9 +125,7 @@ impl SignatureScheme for EcdsaP384Scheme {
     }
 
     fn verify(&self, pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), GovernorError> {
-        if pubkey.len() != ECDSA_P384_COMPRESSED_PUBKEY_LEN
-            || !matches!(pubkey[0], 0x02 | 0x03)
-        {
+        if pubkey.len() != ECDSA_P384_COMPRESSED_PUBKEY_LEN || !matches!(pubkey[0], 0x02 | 0x03) {
             return Err(GovernorError::InvalidSignature(
                 "ECDSA P-384 pubkey must be a 49-byte SEC1 compressed point".into(),
             ));

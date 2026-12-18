@@ -215,7 +215,10 @@ async fn run() -> McpResult<()> {
         } => {
             if let Some(tpl_path) = write_template {
                 fs::write(&tpl_path, default_constitution_template())?;
-                println!("Wrote starter constitution template to {}", tpl_path.display());
+                println!(
+                    "Wrote starter constitution template to {}",
+                    tpl_path.display()
+                );
                 return Ok(());
             }
             let const_path = constitution.ok_or_else(|| {
@@ -333,7 +336,10 @@ async fn run() -> McpResult<()> {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(skipped, "lifecycle watcher lagged; reconciling expelled and rotated agents against live state");
+                                warn!(
+                                    skipped,
+                                    "lifecycle watcher lagged; reconciling expelled and rotated agents against live state"
+                                );
                                 let snap = runtime_watch.state_snapshot();
                                 for (aid, node) in &snap.org_graph.agents {
                                     if node.status.is_expelled() {
@@ -345,7 +351,9 @@ async fn run() -> McpResult<()> {
                                         match FileKeyBackend::new(&keys_dir_watch)
                                             .and_then(|fk| fk.get_agent_key(aid))
                                         {
-                                            Ok(new_seed) if new_seed.public_key() == node.pubkey => {
+                                            Ok(new_seed)
+                                                if new_seed.public_key() == node.pubkey =>
+                                            {
                                                 if let Err(e) = signer_watch
                                                     .rotate_agent_key(aid, new_seed)
                                                     .await
@@ -753,8 +761,12 @@ async fn run_server(
     )?;
 
     let ui_dir_log = admin_cfg.ui_dir.as_ref().map(|p| p.display().to_string());
-    let ephemeral_token_to_write = ephemeral_admin_token_path
-        .zip(admin_cfg.admin_token.as_ref().map(|t| Zeroizing::new(t.clone())));
+    let ephemeral_token_to_write = ephemeral_admin_token_path.zip(
+        admin_cfg
+            .admin_token
+            .as_ref()
+            .map(|t| Zeroizing::new(t.clone())),
+    );
     let agent_router = build_agent_router(Arc::clone(&runtime));
     let admin_router = build_admin_router_with_config(Arc::clone(&runtime), admin_cfg);
 
@@ -770,7 +782,10 @@ async fn run_server(
     // Crash recovery: re-dispatch all remaining pending effects from replayed ledger.
     let recovered = runtime.spawn_pending_effect_recovery();
     if recovered > 0 {
-        info!(recovered, "re-dispatched pending effects from crash recovery");
+        info!(
+            recovered,
+            "re-dispatched pending effects from crash recovery"
+        );
     }
 
     let _scheduler = runtime.spawn_scheduler();
@@ -791,7 +806,11 @@ async fn run_server(
             .await
             .map_err(McpError::Io)
         },
-        async { axum::serve(admin_listener, admin_router).await.map_err(McpError::Io) },
+        async {
+            axum::serve(admin_listener, admin_router)
+                .await
+                .map_err(McpError::Io)
+        },
     )?;
     Ok(())
 }

@@ -63,12 +63,10 @@ impl ActionModule for ExternalHandlerActionModule {
         _action_type: &ActionType,
         spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
-        let cfg: ExternalHandlerConfig =
-            from_canonical_cbor(spec.module.config.as_slice()).map_err(|e| {
-                GovernorError::InvalidPluginConfig {
-                    plugin: self.id().to_owned(),
-                    message: e.to_string(),
-                }
+        let cfg: ExternalHandlerConfig = from_canonical_cbor(spec.module.config.as_slice())
+            .map_err(|e| GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: e.to_string(),
             })?;
         cfg.validate()
     }

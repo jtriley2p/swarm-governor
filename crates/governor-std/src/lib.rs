@@ -34,13 +34,13 @@ pub use guards::{
 };
 #[cfg(feature = "ecdsa-p384")]
 pub use signatures::EcdsaP384Scheme;
-#[cfg(feature = "pqc")]
-pub use signatures::{MlDsa65Scheme, SlhDsaScheme};
 pub use signatures::{
     ALG_ECDSA_P384, ALG_ML_DSA_65, ALG_SLH_DSA, ECDSA_P384_COMPRESSED_PUBKEY_LEN,
     ECDSA_P384_SIGNATURE_LEN, register_std_signatures, std_signature_scheme,
     verify_with_std_scheme,
 };
+#[cfg(feature = "pqc")]
+pub use signatures::{MlDsa65Scheme, SlhDsaScheme};
 pub use voting::{
     AbsoluteThresholdConfig, AbsoluteThresholdRule, ConsensusConfig, ConsensusRule, FAILURE_BLOCK,
     FAILURE_INSUFFICIENT_SUPPORT, FAILURE_NO_QUORUM, FAILURE_PARAMOUNT_OBJECTION,

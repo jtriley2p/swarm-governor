@@ -11,13 +11,7 @@ use governor_core::payloads::*;
 use governor_core::*;
 use governor_std::*;
 
-fn base_graph_and_constitution() -> (
-    Constitution,
-    KeyId,
-    PublicKey,
-    PublicKey,
-    PublicKey,
-) {
+fn base_graph_and_constitution() -> (Constitution, KeyId, PublicKey, PublicKey, PublicKey) {
     let root_id = KeyId::new("root-1");
     let root_pk = MockSignatureScheme::slh_dsa_pubkey("root-1");
     let server_pk = MockSignatureScheme::ml_dsa_pubkey("server");
@@ -59,7 +53,12 @@ fn base_graph_and_constitution() -> (
         ("j4", &["jury_pool"][..]),
         ("j5", &["jury_pool"][..]),
     ] {
-        add_agent(&mut graph, id, MockSignatureScheme::ml_dsa_pubkey(id), groups);
+        add_agent(
+            &mut graph,
+            id,
+            MockSignatureScheme::ml_dsa_pubkey(id),
+            groups,
+        );
     }
 
     // AuthorityOver: council has weight 3.0 over workers scoped to "ops"
@@ -461,7 +460,10 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
     ));
 
     // Seated jurors (k=3 from jury_pool) vote Approve (2/3 suffices to early-pass!).
-    let jurors: Vec<AgentId> = h.state.proposal(&prop_id).unwrap()
+    let jurors: Vec<AgentId> = h
+        .state
+        .proposal(&prop_id)
+        .unwrap()
         .leaves
         .values()
         .next()
@@ -586,7 +588,10 @@ fn graduated_sanctions_auto_expel_and_suspension_lifted() {
         )
         .unwrap();
     let prop2_id = ProposalId::new(format!("prop-{}", prop2_ev.seq));
-    let jurors2: Vec<AgentId> = h.state.proposal(&prop2_id).unwrap()
+    let jurors2: Vec<AgentId> = h
+        .state
+        .proposal(&prop2_id)
+        .unwrap()
         .leaves
         .values()
         .next()
@@ -718,8 +723,9 @@ fn juror_replacement_silent_and_sanctioned_plus_cast_ballot_immutability() {
     )
     .unwrap();
     // j0's cast Approve still stands in tally!
-    let tally = WeightedTally::from_bytes(&h.state.proposal(&prop_id).unwrap().leaves[&sub_id].tally)
-        .unwrap();
+    let tally =
+        WeightedTally::from_bytes(&h.state.proposal(&prop_id).unwrap().leaves[&sub_id].tally)
+            .unwrap();
     assert_eq!(tally.approve_weight, Weight::ONE.as_u128());
 
     h.submit(
@@ -1091,7 +1097,8 @@ fn multi_seat_sub_policy_targeting_and_sequential_stages() {
     assert_eq!(h.state.proposal(&spid).unwrap().active_stage, 1);
     assert_eq!(h.state.proposal(&spid).unwrap().stage_expires_at, 2_150);
 
-    let stage1_jurors: Vec<AgentId> = h.state.proposal(&spid).unwrap().leaves[&SubPolicyId::new("seq.1")]
+    let stage1_jurors: Vec<AgentId> = h.state.proposal(&spid).unwrap().leaves
+        [&SubPolicyId::new("seq.1")]
         .weights
         .keys()
         .cloned()
@@ -1317,7 +1324,10 @@ fn escalation_rate_limit_pause_rotate_key_checkpoint_and_typed_kv() {
         kv_state.last_updated_by.get("banned_keywords"),
         Some(&ProposalId::new(format!("prop-{}", up_ev.seq)))
     );
-    let kv_proj = TypedKvActionModule.project_state(&h.state).unwrap().unwrap();
+    let kv_proj = TypedKvActionModule
+        .project_state(&h.state)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         kv_proj.as_map().unwrap().get("banned_keywords"),
         Some(&CanonicalValue::Array(vec![CanonicalValue::String(
@@ -1445,7 +1455,10 @@ fn sec_review_cooldown_stale_supersedes_bypass_and_oscillation_rejected() {
                 supersedes: Some(p2),
             },
         ),
-        Err(GovernorError::GuardRejected { retry_after: Some(_), .. })
+        Err(GovernorError::GuardRejected {
+            retry_after: Some(_),
+            ..
+        })
     ));
 
     h.verify_full_replay();
@@ -1737,8 +1750,14 @@ fn sec_review_std_batch3_regressions() {
         TypedValue::AgentId(AgentId::new("new_agent_1")),
     );
     bad_reg_alg.insert("pubkey".into(), TypedValue::Bytes(new_pk.bytes));
-    bad_reg_alg.insert("pubkey_alg".into(), TypedValue::String(" ml-dsa-65 ".into()));
-    bad_reg_alg.insert("groups".into(), TypedValue::StringList(vec!["iso_x".into()]));
+    bad_reg_alg.insert(
+        "pubkey_alg".into(),
+        TypedValue::String(" ml-dsa-65 ".into()),
+    );
+    bad_reg_alg.insert(
+        "groups".into(),
+        TypedValue::StringList(vec!["iso_x".into()]),
+    );
     assert!(matches!(
         h.submit(
             EventAuthor::Agent(AgentId::new("w1")),
@@ -1841,7 +1860,9 @@ fn sec_review_std_batch3_regressions() {
     let abs_cfg = CanonicalBytes(
         to_canonical_cbor(&AbsoluteThresholdConfig::new(Ratio::new(1, 1).unwrap())).unwrap(),
     );
-    let mut abs_tally = AbsoluteThresholdRule.init_tally(&abs_cfg, &weights).unwrap();
+    let mut abs_tally = AbsoluteThresholdRule
+        .init_tally(&abs_cfg, &weights)
+        .unwrap();
     abs_tally = AbsoluteThresholdRule
         .record_ballot(
             &abs_cfg,
@@ -1856,7 +1877,12 @@ fn sec_review_std_batch3_regressions() {
         .unwrap();
     assert!(
         !AbsoluteThresholdRule
-            .can_still_pass(&abs_cfg, &abs_tally, 1_000 * Weight::ONE.as_u128(), &eval_ctx)
+            .can_still_pass(
+                &abs_cfg,
+                &abs_tally,
+                1_000 * Weight::ONE.as_u128(),
+                &eval_ctx
+            )
             .unwrap()
     );
 
@@ -1882,7 +1908,12 @@ fn sec_review_std_batch3_regressions() {
         .unwrap();
     assert!(
         !RelativeMajorityRule
-            .can_still_pass(&rel_cfg, &rel_tally, 1_000 * Weight::ONE.as_u128(), &eval_ctx)
+            .can_still_pass(
+                &rel_cfg,
+                &rel_tally,
+                1_000 * Weight::ONE.as_u128(),
+                &eval_ctx
+            )
             .unwrap()
     );
 
@@ -1908,7 +1939,12 @@ fn sec_review_std_batch3_regressions() {
         .unwrap();
     assert!(
         !ConsensusRule
-            .can_still_pass(&con_cfg, &con_tally, 1_000 * Weight::ONE.as_u128(), &eval_ctx)
+            .can_still_pass(
+                &con_cfg,
+                &con_tally,
+                1_000 * Weight::ONE.as_u128(),
+                &eval_ctx
+            )
             .unwrap()
     );
 
@@ -2017,7 +2053,10 @@ fn sec_diff_audit_cooldown_concurrent_block_and_non_canonical_genesis_and_untrim
 
     // Attempting to bypass prop1's non-blocking cooldown by superseding prop2 MUST fail!
     let mut a3 = TypedParams::new();
-    a3.insert("artifact_id".into(), TypedValue::String("bypass_art".into()));
+    a3.insert(
+        "artifact_id".into(),
+        TypedValue::String("bypass_art".into()),
+    );
     a3.insert("patch".into(), TypedValue::String("bypass_attempt".into()));
     let err = h2
         .submit(

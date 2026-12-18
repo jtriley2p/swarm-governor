@@ -57,8 +57,8 @@ pub use types::{
     ActionCommand, ActionOutcomeStatus, ActionType, AgentId, BallotVisibility, CanonicalBytes,
     CheckpointBody, CommandId, DigestAlg, Effect, Event, EventAuthor, EventKind, EvidenceRef,
     GroupId, Hash, HashBytes, JurorReplacementReason, KeyId, ParamFieldSpec, ParamType,
-    ParamsSchema, PendingEffect, ProposalId, PublicKey, ServerEventMeta, Signature,
-    SignedCommand, SubPolicyId, TypedParams, TypedValue, ZERO_HASH,
+    ParamsSchema, PendingEffect, ProposalId, PublicKey, ServerEventMeta, Signature, SignedCommand,
+    SubPolicyId, TypedParams, TypedValue, ZERO_HASH,
 };
 pub use voting::{
     FAILURE_COMPOUND_NOT_MET, FAILURE_EXECUTION_FAILED, FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS,

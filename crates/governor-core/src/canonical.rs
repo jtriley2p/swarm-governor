@@ -68,8 +68,8 @@ impl CanonicalValue {
 
     /// Convert any `Serialize` value into a float-free `CanonicalValue`.
     pub fn from_serialize<T: Serialize>(value: &T) -> Result<Self, GovernorError> {
-        let val =
-            Value::serialized(value).map_err(|e| GovernorError::CanonicalEncoding(e.to_string()))?;
+        let val = Value::serialized(value)
+            .map_err(|e| GovernorError::CanonicalEncoding(e.to_string()))?;
         Self::from_ciborium_value(val, 0)
     }
 
@@ -309,10 +309,7 @@ impl<'de> Visitor<'de> for CanonicalValueVisitor {
         Ok(CanonicalValue::Null)
     }
 
-    fn visit_some<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         CanonicalValueSeed(self.0).deserialize(deserializer)
     }
 
@@ -352,11 +349,15 @@ impl<'de> Visitor<'de> for CanonicalValueVisitor {
     }
 
     fn visit_f32<E: de::Error>(self, _v: f32) -> Result<Self::Value, E> {
-        Err(E::custom("floating-point values are forbidden in CanonicalValue"))
+        Err(E::custom(
+            "floating-point values are forbidden in CanonicalValue",
+        ))
     }
 
     fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
-        Err(E::custom("floating-point values are forbidden in CanonicalValue"))
+        Err(E::custom(
+            "floating-point values are forbidden in CanonicalValue",
+        ))
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -536,9 +537,9 @@ fn read_cbor_uint(bytes: &[u8], pos: &mut usize, ai: u8) -> Result<u64, Governor
     match ai {
         0..=23 => Ok(u64::from(ai)),
         24 => {
-            let b = *bytes
-                .get(*pos)
-                .ok_or_else(|| GovernorError::CanonicalDecoding("unexpected end of CBOR input".into()))?;
+            let b = *bytes.get(*pos).ok_or_else(|| {
+                GovernorError::CanonicalDecoding("unexpected end of CBOR input".into())
+            })?;
             *pos += 1;
             Ok(u64::from(b))
         }
@@ -546,7 +547,9 @@ fn read_cbor_uint(bytes: &[u8], pos: &mut usize, ai: u8) -> Result<u64, Governor
             let end = pos
                 .checked_add(2)
                 .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| GovernorError::CanonicalDecoding("unexpected end of CBOR input".into()))?;
+                .ok_or_else(|| {
+                    GovernorError::CanonicalDecoding("unexpected end of CBOR input".into())
+                })?;
             let val = u16::from_be_bytes([bytes[*pos], bytes[*pos + 1]]);
             *pos = end;
             Ok(u64::from(val))
@@ -555,7 +558,9 @@ fn read_cbor_uint(bytes: &[u8], pos: &mut usize, ai: u8) -> Result<u64, Governor
             let end = pos
                 .checked_add(4)
                 .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| GovernorError::CanonicalDecoding("unexpected end of CBOR input".into()))?;
+                .ok_or_else(|| {
+                    GovernorError::CanonicalDecoding("unexpected end of CBOR input".into())
+                })?;
             let val = u32::from_be_bytes([
                 bytes[*pos],
                 bytes[*pos + 1],
@@ -569,7 +574,9 @@ fn read_cbor_uint(bytes: &[u8], pos: &mut usize, ai: u8) -> Result<u64, Governor
             let end = pos
                 .checked_add(8)
                 .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| GovernorError::CanonicalDecoding("unexpected end of CBOR input".into()))?;
+                .ok_or_else(|| {
+                    GovernorError::CanonicalDecoding("unexpected end of CBOR input".into())
+                })?;
             let val = u64::from_be_bytes([
                 bytes[*pos],
                 bytes[*pos + 1],
@@ -642,9 +649,9 @@ fn validate_cbor_depth(bytes: &[u8], max_depth: usize) -> Result<(), GovernorErr
     let mut top_done = false;
 
     while !top_done {
-        let head = *bytes
-            .get(pos)
-            .ok_or_else(|| GovernorError::CanonicalDecoding("unexpected end of CBOR input".into()))?;
+        let head = *bytes.get(pos).ok_or_else(|| {
+            GovernorError::CanonicalDecoding("unexpected end of CBOR input".into())
+        })?;
         pos += 1;
         let major = head >> 5;
         let ai = head & 0x1f;
@@ -681,7 +688,9 @@ fn validate_cbor_depth(bytes: &[u8], max_depth: usize) -> Result<(), GovernorErr
             pos = pos
                 .checked_add(len_usize)
                 .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| GovernorError::CanonicalDecoding("unexpected end of CBOR input".into()))?;
+                .ok_or_else(|| {
+                    GovernorError::CanonicalDecoding("unexpected end of CBOR input".into())
+                })?;
             continue;
         }
 
@@ -700,8 +709,9 @@ fn validate_cbor_depth(bytes: &[u8], max_depth: usize) -> Result<(), GovernorErr
                     stack.push(CborScanFrame::IndefString(major));
                 } else {
                     let len = read_cbor_uint(bytes, &mut pos, ai)?;
-                    let len_usize = usize::try_from(len)
-                        .map_err(|_| GovernorError::CanonicalDecoding("CBOR length overflow".into()))?;
+                    let len_usize = usize::try_from(len).map_err(|_| {
+                        GovernorError::CanonicalDecoding("CBOR length overflow".into())
+                    })?;
                     pos = pos
                         .checked_add(len_usize)
                         .filter(|&e| e <= bytes.len())

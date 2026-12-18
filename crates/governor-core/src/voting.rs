@@ -499,7 +499,12 @@ fn aggregate_failures(
     } else {
         non_block_override
             .map(str::to_owned)
-            .or_else(|| failed.iter().find(|f| !f.block_driven).map(|f| f.code.clone()))
+            .or_else(|| {
+                failed
+                    .iter()
+                    .find(|f| !f.block_driven)
+                    .map(|f| f.code.clone())
+            })
             .or_else(|| failed.first().map(|f| f.code.clone()))
             .unwrap_or_else(|| FAILURE_COMPOUND_NOT_MET.to_owned())
     };

@@ -454,7 +454,9 @@ impl SessionManager {
             .get(&token_key)
             .ok_or_else(|| McpError::Auth("invalid or terminated MCP session token".into()))?;
         if now.saturating_sub(session.created_at) > SESSION_TTL_SECS {
-            return Err(McpError::Auth("MCP session expired; re-authenticate".into()));
+            return Err(McpError::Auth(
+                "MCP session expired; re-authenticate".into(),
+            ));
         }
         let agent = state
             .org_graph
@@ -685,7 +687,8 @@ impl GovernorRuntime {
             }
         }
 
-        let header = AgentCheckpointHeader::sign(last_cp_id, last_cp_hash, last_cp_ts, &server_op_key)?;
+        let header =
+            AgentCheckpointHeader::sign(last_cp_id, last_cp_hash, last_cp_ts, &server_op_key)?;
         let (lifecycle_tx, _) = broadcast::channel(256);
         let (admin_tx, _) = broadcast::channel(4096);
 
@@ -941,7 +944,9 @@ impl GovernorRuntime {
         };
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
-            runtime.execute_and_record_action_with_guard(cmd, guard).await;
+            runtime
+                .execute_and_record_action_with_guard(cmd, guard)
+                .await;
         });
         true
     }
@@ -1289,8 +1294,8 @@ impl GovernorRuntime {
         if proposal_resolved {
             *self.latest_resolution.lock().unwrap() = event.seq;
         }
-        let resumed_from_pause = current.mode == GovernanceMode::Paused
-            && next_state.mode == GovernanceMode::Active;
+        let resumed_from_pause =
+            current.mode == GovernanceMode::Paused && next_state.mode == GovernanceMode::Active;
         let sanctioned_agents_changed = next_state.org_graph.agents.iter().any(|(aid, na)| {
             current
                 .org_graph
@@ -1469,8 +1474,7 @@ impl GovernorRuntime {
                     return Ok(None);
                 }
                 let delta = st.last_seq.saturating_sub(last_cp_seq);
-                let resolved_uncovered =
-                    resolved_event_seq.is_some_and(|seq| seq > last_cp_seq);
+                let resolved_uncovered = resolved_event_seq.is_some_and(|seq| seq > last_cp_seq);
                 let threshold_reached = every_n > 0 && delta >= every_n;
                 if !resolved_uncovered && !threshold_reached {
                     return Ok(None);
@@ -1572,7 +1576,9 @@ impl GovernorRuntime {
     pub async fn emit_checkpoint(self: &Arc<Self>, now: i64) -> McpResult<CommitResult> {
         let cp_key = Arc::clone(&self.server_cp_key);
         let outcome = self
-            .commit_locked(now, move |st| Self::build_checkpoint_cmd(&cp_key, st).map(Some))
+            .commit_locked(now, move |st| {
+                Self::build_checkpoint_cmd(&cp_key, st).map(Some)
+            })
             .await?
             .expect("unconditional checkpoint commit");
         Ok(outcome.result)
@@ -1920,7 +1926,8 @@ fn find_next_juror_replacement(
                         Some(JurorReplacementReason::VoterSanctioned)
                     }
                     Some(_) if !sanctioned_only => {
-                        let assigned_at = sort.seat_assigned_at.get(old_juror).copied().unwrap_or(now);
+                        let assigned_at =
+                            sort.seat_assigned_at.get(old_juror).copied().unwrap_or(now);
                         if now.saturating_sub(assigned_at) >= t_replace {
                             Some(JurorReplacementReason::SilentTimeout)
                         } else {

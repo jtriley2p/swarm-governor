@@ -21,8 +21,7 @@ use tokio::sync::Mutex;
 
 use crate::error::{McpError, McpResult};
 use crate::keys::{
-    AgentCheckpointHeader, KeyBackend, RevocationReceipt, decode_hash32,
-    session_auth_signing_bytes,
+    AgentCheckpointHeader, KeyBackend, RevocationReceipt, decode_hash32, session_auth_signing_bytes,
 };
 use crate::mcp::{
     ChallengeRequest, ChallengeResponse, ERR_AUTH_REQUIRED, ERR_FORBIDDEN,
@@ -162,13 +161,11 @@ impl SigningClient {
     /// server-signed [`RevocationReceipt`] bound to `self.agent_id` (and current pubkey if still
     /// present in `self.keys`) before allowing destructive key zeroization.
     fn verify_revocation_receipt_value(&self, val: &JsonValue) -> bool {
-        let receipt_val = val
-            .get("revocation_receipt")
-            .or_else(|| {
-                val.get("error")
-                    .and_then(|e| e.get("data"))
-                    .and_then(|d| d.get("revocation_receipt"))
-            });
+        let receipt_val = val.get("revocation_receipt").or_else(|| {
+            val.get("error")
+                .and_then(|e| e.get("data"))
+                .and_then(|d| d.get("revocation_receipt"))
+        });
         let Some(receipt_val) = receipt_val else {
             return false;
         };
@@ -409,9 +406,7 @@ impl SigningClient {
                     self.trigger_expelled_hook();
                     JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, Some(json!({ "expelled": true })))
                 }
-                Err(McpError::Forbidden(msg)) => {
-                    JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, None)
-                }
+                Err(McpError::Forbidden(msg)) => JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, None),
                 Err(McpError::CheckpointInvalid(msg)) => {
                     JsonRpcResponse::err(id, -32000, msg, None)
                 }
@@ -419,7 +414,12 @@ impl SigningClient {
             };
         }
 
-        JsonRpcResponse::err(id, ERR_AUTH_REQUIRED, "authentication failed after retry", None)
+        JsonRpcResponse::err(
+            id,
+            ERR_AUTH_REQUIRED,
+            "authentication failed after retry",
+            None,
+        )
     }
 
     fn auth_err_response(&self, id: JsonValue, err: McpError) -> JsonRpcResponse {
@@ -481,9 +481,7 @@ impl SigningClient {
                     };
 
                     let next_nonce = inner.last_nonce.checked_add(1).ok_or_else(|| {
-                        McpError::Protocol(
-                            "agent author_nonce overflow (reached u64::MAX)".into(),
-                        )
+                        McpError::Protocol("agent author_nonce overflow (reached u64::MAX)".into())
                     })?;
                     let seed = self.key_backend.get_agent_key(&self.agent_id)?;
                     let mut cmd = SignedCommand {
@@ -660,10 +658,7 @@ impl SigningClient {
                 .unwrap_or("tool call error");
             return Err(McpError::Protocol(msg.to_owned()));
         }
-        Ok(result
-            .get("structuredContent")
-            .cloned()
-            .unwrap_or(result))
+        Ok(result.get("structuredContent").cloned().unwrap_or(result))
     }
 
     /// Convenience helper to list visible tools for this agent.

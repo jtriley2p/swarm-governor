@@ -306,7 +306,9 @@ impl<'de> Deserialize<'de> for Ratio {
             type Value = Ratio;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a ratio string (e.g. \"2/3\" or \"0.6\"), integer 0 or 1, or { num, den } map")
+                f.write_str(
+                    "a ratio string (e.g. \"2/3\" or \"0.6\"), integer 0 or 1, or { num, den } map",
+                )
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -317,7 +319,9 @@ impl<'de> Deserialize<'de> for Ratio {
                 match v {
                     0 => Ok(Ratio::ZERO),
                     1 => Ok(Ratio::ONE),
-                    other => Err(E::custom(format!("ratio integer must be 0 or 1, got {other}"))),
+                    other => Err(E::custom(format!(
+                        "ratio integer must be 0 or 1, got {other}"
+                    ))),
                 }
             }
 
@@ -325,7 +329,9 @@ impl<'de> Deserialize<'de> for Ratio {
                 match v {
                     0 => Ok(Ratio::ZERO),
                     1 => Ok(Ratio::ONE),
-                    other => Err(E::custom(format!("ratio integer must be 0 or 1, got {other}"))),
+                    other => Err(E::custom(format!(
+                        "ratio integer must be 0 or 1, got {other}"
+                    ))),
                 }
             }
 

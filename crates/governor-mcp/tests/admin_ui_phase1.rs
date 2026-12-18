@@ -261,7 +261,13 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
         ]),
         supersedes: None,
     };
-    let prop_cmd = sign_agent_cmd(&runtime, &keys, "worker_1", EventKind::Proposal, &prop_payload);
+    let prop_cmd = sign_agent_cmd(
+        &runtime,
+        &keys,
+        "worker_1",
+        EventKind::Proposal,
+        &prop_payload,
+    );
     let prop_commit = runtime.submit_signed_command(prop_cmd, now).await.unwrap();
     let pid = ProposalId::from_seq(prop_commit.event.seq);
 
@@ -276,7 +282,10 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
             evidence_refs: vec![],
         },
     );
-    runtime.submit_signed_command(esc_cmd, now + 1).await.unwrap();
+    runtime
+        .submit_signed_command(esc_cmd, now + 1)
+        .await
+        .unwrap();
 
     // Verify /admin/proposals?status=pending shows sortition jurors & replace_at
     let pending_json: JsonValue = client
@@ -365,11 +374,26 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
             _ => break,
         }
     }
-    assert!(sse_buf.contains("event: event_committed"), "missing event_committed: {sse_buf}");
-    assert!(sse_buf.contains("event: checkpoint"), "missing checkpoint: {sse_buf}");
-    assert!(sse_buf.contains("event: human_alert"), "missing human_alert: {sse_buf}");
-    assert!(sse_buf.contains("event: revocation"), "missing revocation: {sse_buf}");
-    assert!(sse_buf.contains("event: effect_status"), "missing effect_status: {sse_buf}");
+    assert!(
+        sse_buf.contains("event: event_committed"),
+        "missing event_committed: {sse_buf}"
+    );
+    assert!(
+        sse_buf.contains("event: checkpoint"),
+        "missing checkpoint: {sse_buf}"
+    );
+    assert!(
+        sse_buf.contains("event: human_alert"),
+        "missing human_alert: {sse_buf}"
+    );
+    assert!(
+        sse_buf.contains("event: revocation"),
+        "missing revocation: {sse_buf}"
+    );
+    assert!(
+        sse_buf.contains("event: effect_status"),
+        "missing effect_status: {sse_buf}"
+    );
 
     // 4. Test SSE catch-up via Last-Event-ID header
     let mut catchup_resp = client
@@ -394,9 +418,18 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
         catchup_buf.contains("\"caught_up_from\":0"),
         "expected caught_up_from=0 in catchup sync: {catchup_buf}"
     );
-    assert!(catchup_buf.contains("event: checkpoint"), "catchup missing checkpoint");
-    assert!(catchup_buf.contains("event: human_alert"), "catchup missing human_alert");
-    assert!(catchup_buf.contains("event: revocation"), "catchup missing revocation");
+    assert!(
+        catchup_buf.contains("event: checkpoint"),
+        "catchup missing checkpoint"
+    );
+    assert!(
+        catchup_buf.contains("event: human_alert"),
+        "catchup missing human_alert"
+    );
+    assert!(
+        catchup_buf.contains("event: revocation"),
+        "catchup missing revocation"
+    );
 
     // 5. Verify /admin/org/summary (including transitive SubGroupOf counts & exact weight strings)
     let org: JsonValue = client
@@ -425,7 +458,9 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
 
     // 6. Verify /admin/agents filtering & cursor pagination
     let agents_p1: JsonValue = client
-        .get(format!("{admin_url}/admin/agents?group=independent_jury&limit=2"))
+        .get(format!(
+            "{admin_url}/admin/agents?group=independent_jury&limit=2"
+        ))
         .bearer_auth(ADMIN_TOKEN)
         .send()
         .await
@@ -466,7 +501,9 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
 
     // 7. Verify /admin/events filtering, order, decoded JSON, and opt-in include_cbor
     let prop_events: JsonValue = client
-        .get(format!("{admin_url}/admin/events?proposal_id={pid}&order=asc"))
+        .get(format!(
+            "{admin_url}/admin/events?proposal_id={pid}&order=asc"
+        ))
         .bearer_auth(ADMIN_TOKEN)
         .send()
         .await
@@ -476,7 +513,10 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
         .unwrap();
     let evs = prop_events["events"].as_array().unwrap();
     assert_eq!(evs.len(), 3, "expected 1 Proposal + 2 Vote events: {evs:?}");
-    assert!(evs[0].get("cbor_hex").is_none(), "cbor_hex should be opt-in");
+    assert!(
+        evs[0].get("cbor_hex").is_none(),
+        "cbor_hex should be opt-in"
+    );
     assert_eq!(evs[0]["payload"]["action_type"], "update_jobs");
 
     let ev_with_cbor: JsonValue = client
@@ -490,8 +530,20 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
         .json()
         .await
         .unwrap();
-    assert!(ev_with_cbor["events"][0]["cbor_hex"].as_str().unwrap().len() > 20);
-    assert!(ev_with_cbor["events"][0]["signature"]["hex"].as_str().unwrap().len() > 20);
+    assert!(
+        ev_with_cbor["events"][0]["cbor_hex"]
+            .as_str()
+            .unwrap()
+            .len()
+            > 20
+    );
+    assert!(
+        ev_with_cbor["events"][0]["signature"]["hex"]
+            .as_str()
+            .unwrap()
+            .len()
+            > 20
+    );
 
     // 8. Verify /admin/alerts includes escalation alert & per-agent rate-limit saturation
     let alerts_json: JsonValue = client
@@ -551,7 +603,10 @@ async fn phase1_cors_allowlist_and_static_ui_hosting() {
 
     // 1. CORS preflight for allowed origin succeeds WITHOUT bearer token
     let preflight = client
-        .request(reqwest::Method::OPTIONS, format!("{admin_url}/admin/health"))
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{admin_url}/admin/health"),
+        )
         .header("Origin", "http://localhost:5173")
         .header("Access-Control-Request-Method", "GET")
         .send()
@@ -575,7 +630,12 @@ async fn phase1_cors_allowlist_and_static_ui_hosting() {
         .await
         .unwrap();
     assert_eq!(bad_origin.status(), reqwest::StatusCode::OK);
-    assert!(bad_origin.headers().get("access-control-allow-origin").is_none());
+    assert!(
+        bad_origin
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
 
     // 3. Static UI root & SPA routes are accessible without admin bearer token
     let root_resp = client.get(format!("{admin_url}/")).send().await.unwrap();
@@ -589,7 +649,13 @@ async fn phase1_cors_allowlist_and_static_ui_hosting() {
             .unwrap()
             .contains("text/html")
     );
-    assert!(root_resp.text().await.unwrap().contains("Swarm Governor UI"));
+    assert!(
+        root_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("Swarm Governor UI")
+    );
 
     let asset_resp = client
         .get(format!("{admin_url}/assets/app.js"))
@@ -613,7 +679,13 @@ async fn phase1_cors_allowlist_and_static_ui_hosting() {
         .await
         .unwrap();
     assert_eq!(spa_route.status(), reqwest::StatusCode::OK);
-    assert!(spa_route.text().await.unwrap().contains("Swarm Governor UI"));
+    assert!(
+        spa_route
+            .text()
+            .await
+            .unwrap()
+            .contains("Swarm Governor UI")
+    );
 
     // 4. Unknown `/admin/*` endpoint must return 404 JSON, never index.html
     let missing_admin = client
@@ -684,9 +756,10 @@ async fn phase1_thousand_agent_org_summary_and_pagination_performance() {
                 metadata: BTreeMap::from([("tier".into(), format!("t{}", i % 4))]),
             },
         );
-        graph
-            .member_of
-            .insert(aid, BTreeSet::from([GroupId::new(format!("pod_{}", i % 10))]));
+        graph.member_of.insert(
+            aid,
+            BTreeSet::from([GroupId::new(format!("pod_{}", i % 10))]),
+        );
     }
 
     let mut actions = BTreeMap::new();

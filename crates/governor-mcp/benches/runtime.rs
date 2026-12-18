@@ -147,7 +147,9 @@ fn build_cluster(
                 metadata: BTreeMap::new(),
             },
         );
-        let mut groups = [GroupId::new("pod")].into_iter().collect::<std::collections::BTreeSet<_>>();
+        let mut groups = [GroupId::new("pod")]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
         if include_sortition && i % 2 == 1 {
             groups.insert(GroupId::new("jury_pool"));
         }
@@ -339,7 +341,9 @@ fn build_cluster(
             author_sig: proposer_seed.empty_signature(),
         };
         proposer_seed.sign_command(&mut prop_cmd).unwrap();
-        let ev = engine.ingest(&state, prop_cmd, ts, [(p & 0xFF) as u8; 32]).unwrap();
+        let ev = engine
+            .ingest(&state, prop_cmd, ts, [(p & 0xFF) as u8; 32])
+            .unwrap();
         let pid = ProposalId::from_seq(ev.seq);
         store.append_event(&ev).unwrap();
         let (next, _) = engine.apply_event(&state, &ev).unwrap();
@@ -444,7 +448,14 @@ fn bench_gov_status_projection(c: &mut Criterion) {
     group.sample_size(25);
 
     for proposal_count in [20usize, 200, 1_000] {
-        let cluster = build_cluster(CryptoSuite::EcdsaP384, 6, proposal_count, true, 3_600, false);
+        let cluster = build_cluster(
+            CryptoSuite::EcdsaP384,
+            6,
+            proposal_count,
+            true,
+            3_600,
+            false,
+        );
         let viewer = cluster.agent_seeds[0].0.clone();
 
         let sample = build_agent_status_projection(&cluster.state, &engine, &viewer).unwrap();
@@ -655,11 +666,7 @@ fn bench_e2e_mcp_swarm(c: &mut Criterion) {
                                             }),
                                         ))
                                         .await;
-                                    assert!(
-                                        resp.error.is_none(),
-                                        "vote failed: {:?}",
-                                        resp.error
-                                    );
+                                    assert!(resp.error.is_none(), "vote failed: {:?}", resp.error);
                                     resp
                                 });
                             }
@@ -814,7 +821,14 @@ fn bench_scheduler_tick(c: &mut Criterion) {
 
     // 5a. Idle tick with many pending proposals (including sortition leaves)
     for pending_count in [50usize, 300] {
-        let cluster = build_cluster(CryptoSuite::EcdsaP384, 10, pending_count, false, 3_600, true);
+        let cluster = build_cluster(
+            CryptoSuite::EcdsaP384,
+            10,
+            pending_count,
+            false,
+            3_600,
+            true,
+        );
         let runtime = open_runtime(
             &cluster,
             SchedulerConfig {

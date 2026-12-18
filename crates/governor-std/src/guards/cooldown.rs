@@ -148,7 +148,8 @@ impl CooldownAndRevisionsGuard {
         let mut max_w: u64 = 0;
         let consider = |spec: &PluginSpec, acc: &mut u64| {
             if spec.kind == GUARD_COOLDOWN_AND_REVISIONS
-                && let Ok(c) = from_canonical_cbor::<CooldownAndRevisionsConfig>(spec.config.as_slice())
+                && let Ok(c) =
+                    from_canonical_cbor::<CooldownAndRevisionsConfig>(spec.config.as_slice())
             {
                 *acc = (*acc).max(c.revision_window_secs);
             }
@@ -239,12 +240,10 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
         _action_ctx: Option<(&ActionType, &ActionSpec)>,
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let parsed: CooldownAndRevisionsConfig =
-            from_canonical_cbor(cfg_bytes.as_slice()).map_err(|e| {
-                GovernorError::InvalidPluginConfig {
-                    plugin: self.id().to_owned(),
-                    message: e.to_string(),
-                }
+        let parsed: CooldownAndRevisionsConfig = from_canonical_cbor(cfg_bytes.as_slice())
+            .map_err(|e| GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: e.to_string(),
             })?;
         parsed.validate()
     }
@@ -351,11 +350,8 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
                     None,
                 ));
             }
-            let prev_dedup_key = compute_effective_dedup_key(
-                ctx.effective_guards,
-                &prev.action_type,
-                &prev.params,
-            )?;
+            let prev_dedup_key =
+                compute_effective_dedup_key(ctx.effective_guards, &prev.action_type, &prev.params)?;
             if prev_dedup_key != dedup_key {
                 return Err(reject(
                     "supersedes target has a different dedup_key".into(),

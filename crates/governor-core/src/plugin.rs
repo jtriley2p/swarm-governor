@@ -276,7 +276,10 @@ pub trait ActionModule: Send + Sync {
     }
 
     /// Compile module-level genesis config (optional, e.g. `max_strikes`, initial KV params).
-    fn compile_genesis_config(&self, raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+    fn compile_genesis_config(
+        &self,
+        raw: &CanonicalValue,
+    ) -> Result<CanonicalBytes, GovernorError> {
         if !raw.is_null() && raw.as_map().is_none_or(|m| !m.is_empty()) {
             return Err(GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
@@ -293,8 +296,7 @@ pub trait ActionModule: Send + Sync {
         constitution: &Constitution,
     ) -> Result<(), GovernorError> {
         let _ = constitution;
-        let val: CanonicalValue =
-            crate::canonical::from_canonical_cbor(genesis_cfg.as_slice())?;
+        let val: CanonicalValue = crate::canonical::from_canonical_cbor(genesis_cfg.as_slice())?;
         if !val.is_null() {
             return Err(GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),

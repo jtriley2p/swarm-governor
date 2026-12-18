@@ -54,11 +54,12 @@ impl VotingRulePlugin for AbsoluteThresholdRule {
     }
 
     fn validate_config(&self, cfg: &CanonicalBytes) -> Result<(), GovernorError> {
-        let parsed: AbsoluteThresholdConfig =
-            from_canonical_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+        let parsed: AbsoluteThresholdConfig = from_canonical_cbor(cfg.as_slice()).map_err(|e| {
+            GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
-            })?;
+            }
+        })?;
         parsed.validate()
     }
 
@@ -85,9 +86,7 @@ impl VotingRulePlugin for AbsoluteThresholdRule {
         ballot: &BallotInput<'_>,
     ) -> Result<CanonicalBytes, GovernorError> {
         let tag = ballot.value.as_choice().ok_or_else(|| {
-            GovernorError::InvalidBallot(
-                "std.absolute_threshold requires a discrete choice".into(),
-            )
+            GovernorError::InvalidBallot("std.absolute_threshold requires a discrete choice".into())
         })?;
         let mut tally = WeightedTally::from_bytes(tally_bytes)?;
         let w = ballot.weight.as_u128();

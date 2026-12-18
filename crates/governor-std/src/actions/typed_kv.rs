@@ -216,11 +216,12 @@ impl TypedKvActionModule {
     }
 
     fn decode_genesis_cfg(bytes: &CanonicalBytes) -> Result<TypedKvGenesisConfig, GovernorError> {
-        let val: CanonicalValue =
-            from_canonical_cbor(bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+        let val: CanonicalValue = from_canonical_cbor(bytes.as_slice()).map_err(|e| {
+            GovernorError::InvalidPluginConfig {
                 plugin: ACTION_TYPED_KV.to_owned(),
                 message: e.to_string(),
-            })?;
+            }
+        })?;
         if val.is_null() {
             return Ok(TypedKvGenesisConfig::default());
         }
@@ -236,7 +237,10 @@ impl ActionModule for TypedKvActionModule {
         ACTION_TYPED_KV
     }
 
-    fn compile_genesis_config(&self, raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+    fn compile_genesis_config(
+        &self,
+        raw: &CanonicalValue,
+    ) -> Result<CanonicalBytes, GovernorError> {
         if raw.is_null() {
             return TypedKvGenesisConfig::default().to_bytes();
         }
@@ -395,7 +399,9 @@ impl ActionModule for TypedKvActionModule {
         let key_ty = kv_state
             .schema
             .get(&key_owned)
-            .ok_or_else(|| GovernorError::InvalidParams(format!("unknown typed_kv key `{key_owned}`")))?
+            .ok_or_else(|| {
+                GovernorError::InvalidParams(format!("unknown typed_kv key `{key_owned}`"))
+            })?
             .clone();
 
         match mutation {
@@ -522,7 +528,9 @@ fn parse_initial_value(
             .map(|s| TypedKvValue::String(s.to_owned()))
             .ok_or_else(|| err("must be a string")),
         TypedKvKeyType::StringList { .. } => {
-            let arr = raw.as_array().ok_or_else(|| err("must be a string array"))?;
+            let arr = raw
+                .as_array()
+                .ok_or_else(|| err("must be a string array"))?;
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 let s = item

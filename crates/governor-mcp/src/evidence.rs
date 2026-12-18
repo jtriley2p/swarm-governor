@@ -13,9 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
-use governor_core::{
-    AgentId, DigestAlg, EvidenceRef, ProposalId, State, TypedValue, blake3_hash,
-};
+use governor_core::{AgentId, DigestAlg, EvidenceRef, ProposalId, State, TypedValue, blake3_hash};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -59,7 +57,10 @@ pub fn is_valid_media_type(s: &str) -> bool {
         bytes.first().is_some_and(u8::is_ascii_alphanumeric)
             && bytes.iter().all(|b| {
                 b.is_ascii_alphanumeric()
-                    || matches!(b, b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+')
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+'
+                    )
             })
     };
     is_rfc_token(ty) && is_rfc_token(sub)
@@ -329,9 +330,8 @@ fn open_confined_file_unix(root: &Path, rel_path: &Path, uri: &str) -> McpResult
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
-    let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
-        McpError::Evidence(format!("invalid evidence root path for `{uri}`"))
-    })?;
+    let root_c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| McpError::Evidence(format!("invalid evidence root path for `{uri}`")))?;
     // SAFETY: `root_c` is a valid NUL-terminated path string; returned fd is immediately wrapped in `OwnedFd`.
     let root_raw = unsafe {
         libc::open(
@@ -386,9 +386,8 @@ fn open_confined_file_unix(root: &Path, rel_path: &Path, uri: &str) -> McpResult
         dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
     }
 
-    let leaf_c = CString::new(comps[comps.len() - 1].as_bytes()).map_err(|_| {
-        McpError::Evidence(format!("invalid filename in evidence URI `{uri}`"))
-    })?;
+    let leaf_c = CString::new(comps[comps.len() - 1].as_bytes())
+        .map_err(|_| McpError::Evidence(format!("invalid filename in evidence URI `{uri}`")))?;
     // SAFETY: `dir_fd` is an open directory FD and `leaf_c` is a NUL-terminated filename.
     let leaf_raw = unsafe {
         libc::openat(
@@ -416,7 +415,10 @@ async fn read_confined_file(root: &Path, uri: &str, max_bytes: usize) -> McpResu
     let rel = validate_relative_evidence_path(rel, uri)?;
 
     let rel_path = Path::new(rel);
-    if !rel_path.components().all(|c| matches!(c, Component::Normal(_))) {
+    if !rel_path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
         return Err(McpError::Evidence(format!(
             "path traversal rejected in evidence URI `{uri}`"
         )));

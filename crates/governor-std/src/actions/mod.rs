@@ -12,8 +12,8 @@ pub use register_agent::{
     ACTION_REGISTER_AGENT, RegisterAgentActionConfig, RegisterAgentActionModule,
 };
 pub use sanction::{
-    ACTION_SANCTION, SanctionActionModule, SanctionGenesisConfig, SanctionMode, SanctionModuleState,
-    SanctionRecord,
+    ACTION_SANCTION, SanctionActionModule, SanctionGenesisConfig, SanctionMode,
+    SanctionModuleState, SanctionRecord,
 };
 pub use typed_kv::{
     ACTION_TYPED_KV, TypedKvActionConfig, TypedKvActionModule, TypedKvGenesisConfig,

@@ -104,13 +104,12 @@ impl ProposalGuard for DedupKeyGuard {
         action_ctx: Option<(&ActionType, &ActionSpec)>,
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let cfg: DedupKeyConfig =
-            from_canonical_cbor(cfg_bytes.as_slice()).map_err(|e| {
-                GovernorError::InvalidPluginConfig {
-                    plugin: self.id().to_owned(),
-                    message: e.to_string(),
-                }
-            })?;
+        let cfg: DedupKeyConfig = from_canonical_cbor(cfg_bytes.as_slice()).map_err(|e| {
+            GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: e.to_string(),
+            }
+        })?;
         if cfg.fields.is_empty() {
             return Err(GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),

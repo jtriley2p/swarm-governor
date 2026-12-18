@@ -60,7 +60,11 @@ impl ActionModule for EscalateActionModule {
         _proposer: &AgentId,
         _params: &TypedParams,
     ) -> Result<(), GovernorError> {
-        if !state.constitution()?.invariants.always_allow_human_escalation {
+        if !state
+            .constitution()?
+            .invariants
+            .always_allow_human_escalation
+        {
             return Err(GovernorError::EscalationDisabled);
         }
         Ok(())

@@ -174,8 +174,14 @@ impl VotingRulePlugin for CustomScoreRule {
     ) -> Result<CanonicalValue, GovernorError> {
         let t: ScoreTally = from_cbor(tally.as_slice())?;
         Ok(CanonicalValue::Map(BTreeMap::from([
-            ("total_score".into(), CanonicalValue::Int(t.total_score as i128)),
-            ("voters_cast".into(), CanonicalValue::Int(t.voters_cast as i128)),
+            (
+                "total_score".into(),
+                CanonicalValue::Int(t.total_score as i128),
+            ),
+            (
+                "voters_cast".into(),
+                CanonicalValue::Int(t.voters_cast as i128),
+            ),
         ])))
     }
 }
@@ -202,7 +208,10 @@ impl ActionModule for CustomBudgetModule {
         "custom.budget_ledger"
     }
 
-    fn compile_genesis_config(&self, raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+    fn compile_genesis_config(
+        &self,
+        raw: &CanonicalValue,
+    ) -> Result<CanonicalBytes, GovernorError> {
         let cfg: BudgetGenesis =
             raw.deserialize_into()
                 .map_err(|e| GovernorError::InvalidPluginConfig {
@@ -234,7 +243,10 @@ impl ActionModule for CustomBudgetModule {
         Ok(Some(CanonicalBytes(to_canonical_cbor(&st)?)))
     }
 
-    fn compile_action_config(&self, _raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+    fn compile_action_config(
+        &self,
+        _raw: &CanonicalValue,
+    ) -> Result<CanonicalBytes, GovernorError> {
         Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))
     }
 
@@ -403,18 +415,22 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
         },
         module_genesis: BTreeMap::from([(
             "custom.budget_ledger".into(),
-            CanonicalBytes(to_canonical_cbor(&BudgetGenesis { initial_credits: 500 }).unwrap()),
+            CanonicalBytes(
+                to_canonical_cbor(&BudgetGenesis {
+                    initial_credits: 500,
+                })
+                .unwrap(),
+            ),
         )]),
         default_guards: vec![],
         actions,
     };
 
-    let custom_engine = MockSignatureScheme::register_all(register_std_plugins(
-        GovernorEngine::builder(),
-    ))
-        .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
-        .with_action_module(Arc::new(CustomBudgetModule))
-        .build();
+    let custom_engine =
+        MockSignatureScheme::register_all(register_std_plugins(GovernorEngine::builder()))
+            .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
+            .with_action_module(Arc::new(CustomBudgetModule))
+            .build();
 
     let mut h = TestHarness::with_engine(
         custom_engine,
@@ -556,22 +572,19 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
     h.verify_full_replay();
 
     // Fail-closed test 1: stock engine missing custom plugins MUST fail with MissingPlugin.
-    let stock_engine = MockSignatureScheme::register_all(register_std_plugins(
-        GovernorEngine::builder(),
-    ))
-    .build();
+    let stock_engine =
+        MockSignatureScheme::register_all(register_std_plugins(GovernorEngine::builder())).build();
     assert!(matches!(
         stock_engine.verify_event_chain(&h.events),
         Err(GovernorError::MissingPlugin(_))
     ));
 
     // Fail-closed test 2: engine with mismatched plugin version ("2" vs "1") MUST fail with PluginVersionMismatch!
-    let wrong_ver_engine = MockSignatureScheme::register_all(register_std_plugins(
-        GovernorEngine::builder(),
-    ))
-    .with_voting_rule(Arc::new(CustomScoreRule { version: "2" }))
-    .with_action_module(Arc::new(CustomBudgetModule))
-    .build();
+    let wrong_ver_engine =
+        MockSignatureScheme::register_all(register_std_plugins(GovernorEngine::builder()))
+            .with_voting_rule(Arc::new(CustomScoreRule { version: "2" }))
+            .with_action_module(Arc::new(CustomBudgetModule))
+            .build();
     assert!(matches!(
         wrong_ver_engine.verify_event_chain(&h.events),
         Err(GovernorError::PluginVersionMismatch { ref id, ref expected, ref got })
@@ -579,26 +592,24 @@ fn custom_voting_rule_and_action_module_compose_and_fail_closed_on_manifest_mism
     ));
 
     // Fail-closed test 3: engine with different WeightResolver (`core.uniform` vs `std.authority_over`) MUST fail!
-    let wrong_weights_engine = MockSignatureScheme::register_all(register_std_plugins(
-        GovernorEngine::builder(),
-    ))
-    .with_weight_resolver(Arc::new(UniformWeightResolver))
-    .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
-    .with_action_module(Arc::new(CustomBudgetModule))
-    .build();
+    let wrong_weights_engine =
+        MockSignatureScheme::register_all(register_std_plugins(GovernorEngine::builder()))
+            .with_weight_resolver(Arc::new(UniformWeightResolver))
+            .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
+            .with_action_module(Arc::new(CustomBudgetModule))
+            .build();
     assert!(matches!(
         wrong_weights_engine.verify_event_chain(&h.events),
         Err(GovernorError::MissingPlugin(ref id)) if id == WEIGHT_RESOLVER_AUTHORITY_OVER
     ));
 
     // Fail-closed test 4: engine with mismatched SignatureScheme version MUST fail with PluginVersionMismatch!
-    let wrong_sig_ver_engine = MockSignatureScheme::register_all(register_std_plugins(
-        GovernorEngine::builder(),
-    ))
-    .with_signature_scheme(Arc::new(MockSignatureScheme::ml_dsa_65().with_version("2")))
-    .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
-    .with_action_module(Arc::new(CustomBudgetModule))
-    .build();
+    let wrong_sig_ver_engine =
+        MockSignatureScheme::register_all(register_std_plugins(GovernorEngine::builder()))
+            .with_signature_scheme(Arc::new(MockSignatureScheme::ml_dsa_65().with_version("2")))
+            .with_voting_rule(Arc::new(CustomScoreRule { version: "1" }))
+            .with_action_module(Arc::new(CustomBudgetModule))
+            .build();
     assert!(matches!(
         wrong_sig_ver_engine.verify_event_chain(&h.events),
         Err(GovernorError::PluginVersionMismatch { ref id, ref expected, ref got })

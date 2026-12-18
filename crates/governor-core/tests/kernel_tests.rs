@@ -143,7 +143,10 @@ fn canonical_cbor_and_canonical_value_roundtrip_and_forbid_floats() {
     nested.insert("neg".into(), CanonicalValue::Int(-42));
     nested.insert("big".into(), CanonicalValue::Int(i128::from(u64::MAX)));
     nested.insert("text".into(), CanonicalValue::String("hello".into()));
-    nested.insert("raw".into(), CanonicalValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]));
+    nested.insert(
+        "raw".into(),
+        CanonicalValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+    );
     nested.insert(
         "arr".into(),
         CanonicalValue::Array(vec![
@@ -400,9 +403,10 @@ fn resolved_proposals_running_digest_ordering_and_serde_roundtrip() {
             metadata: BTreeMap::new(),
         },
     );
-    graph
-        .member_of
-        .insert(AgentId::new("a1"), [GroupId::new("pod")].into_iter().collect());
+    graph.member_of.insert(
+        AgentId::new("a1"),
+        [GroupId::new("pod")].into_iter().collect(),
+    );
 
     let mut constitution = Constitution {
         constitution_version: CONSTITUTION_VERSION,
@@ -425,7 +429,10 @@ fn resolved_proposals_running_digest_ordering_and_serde_roundtrip() {
                 module: PluginSpec::empty("test.simple_action"),
                 scope: None,
                 proposers: GroupId::new("pod"),
-                policy: Policy::Leaf(LeafPolicy::group("pod", PluginSpec::empty("test.simple_rule"))),
+                policy: Policy::Leaf(LeafPolicy::group(
+                    "pod",
+                    PluginSpec::empty("test.simple_rule"),
+                )),
                 exclude_voters: vec![],
                 guards: vec![],
                 params_schema: BTreeMap::new(),
@@ -473,7 +480,9 @@ fn resolved_proposals_running_digest_ordering_and_serde_roundtrip() {
             author_sig: Signature::empty("ml-dsa-65"),
         };
         MockSignatureScheme::sign_command(&mut prop, &a1_pk).unwrap();
-        let ev = engine.ingest(&state, prop, 100 + seq_i as i64, [0u8; 32]).unwrap();
+        let ev = engine
+            .ingest(&state, prop, 100 + seq_i as i64, [0u8; 32])
+            .unwrap();
         let (next, _) = engine.apply_event(&state, &ev).unwrap();
         state = next;
         events.push(ev);
@@ -544,7 +553,10 @@ fn resolved_proposals_running_digest_ordering_and_serde_roundtrip() {
 
     // Full replay and Canonical CBOR serde roundtrip preserve identical state_root_hash.
     let replayed = engine.verify_event_chain(&events).unwrap();
-    assert_eq!(replayed.state_root_hash().unwrap(), state.state_root_hash().unwrap());
+    assert_eq!(
+        replayed.state_root_hash().unwrap(),
+        state.state_root_hash().unwrap()
+    );
     let cbor = to_canonical_cbor(&state).unwrap();
     let deserialized: State = from_cbor(&cbor).unwrap();
     assert_eq!(deserialized, state);
@@ -556,12 +568,12 @@ fn resolved_proposals_running_digest_ordering_and_serde_roundtrip() {
 
 #[test]
 fn manifest_weight_resolver_pinning_cross_role_keys_trailing_cbor_durations_and_vote_guards() {
-    use std::sync::Arc;
     use governor_core::crypto::MockSignatureScheme;
     use governor_core::payloads::{
         EmergencyPausePayload, EmergencyResumePayload, GenesisPayload, ProposalExpiredPayload,
         ProposalPayload, RotateAgentKeyPayload, VotePayload,
     };
+    use std::sync::Arc;
 
     #[derive(Debug, Default)]
     struct SimpleRule;
@@ -608,7 +620,9 @@ fn manifest_weight_resolver_pinning_cross_role_keys_trailing_cbor_durations_and_
             if votes >= 2 {
                 Ok(PolicyOutcome::Passed)
             } else if ctx.is_expired {
-                Ok(PolicyOutcome::Failed(FailureOutcome::non_blocking("expired")))
+                Ok(PolicyOutcome::Failed(FailureOutcome::non_blocking(
+                    "expired",
+                )))
             } else {
                 Ok(PolicyOutcome::Pending)
             }
@@ -903,7 +917,9 @@ fn manifest_weight_resolver_pinning_cross_role_keys_trailing_cbor_durations_and_
         author_nonce: 2,
         recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
         kind: EventKind::EmergencyPause,
-        payload: CanonicalBytes(to_canonical_cbor(&EmergencyPausePayload { reason: None }).unwrap()),
+        payload: CanonicalBytes(
+            to_canonical_cbor(&EmergencyPausePayload { reason: None }).unwrap(),
+        ),
         author_sig: Signature::empty("ecdsa-p384"),
     };
     MockSignatureScheme::sign_command(&mut pause, &root_pk).unwrap();
@@ -971,7 +987,9 @@ fn manifest_weight_resolver_pinning_cross_role_keys_trailing_cbor_durations_and_
 #[test]
 fn sec_review_core_high_severity_regressions() {
     use governor_core::crypto::MockSignatureScheme;
-    use governor_core::payloads::{GenesisPayload, ProposalPayload, RegisterAgentPayload, VotePayload};
+    use governor_core::payloads::{
+        GenesisPayload, ProposalPayload, RegisterAgentPayload, VotePayload,
+    };
     use governor_core::plugin::{
         ActionModule, BallotChoiceSpec, BallotInput, BallotPayloadKind, BallotSchema, BallotValue,
         EvalContext, ExecutionContext, PluginManifest, VotingRulePlugin,
@@ -1025,10 +1043,7 @@ fn sec_review_core_high_severity_regressions() {
         fn version(&self) -> &'static str {
             "1.0.0"
         }
-        fn compile_config(
-            &self,
-            _raw: &CanonicalValue,
-        ) -> Result<CanonicalBytes, GovernorError> {
+        fn compile_config(&self, _raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
             Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))
         }
         fn validate_config(&self, _cfg: &CanonicalBytes) -> Result<(), GovernorError> {
@@ -1239,7 +1254,9 @@ fn sec_review_core_high_severity_regressions() {
     let gen_ev = engine
         .ingest(&State::uninitialized(), gen_cmd, 100, [0u8; 32])
         .unwrap();
-    let (mut state, _) = engine.apply_event(&State::uninitialized(), &gen_ev).unwrap();
+    let (mut state, _) = engine
+        .apply_event(&State::uninitialized(), &gen_ev)
+        .unwrap();
 
     // --- Finding #4: Unpinned SignatureScheme (`ecdsa-p384`) rejected post-Genesis ---
     let mut reg_ecdsa = SignedCommand {
@@ -1275,7 +1292,10 @@ fn sec_review_core_high_severity_regressions() {
     };
     assert!(matches!(
         engine.ingest(&state, bad_nonce_cbor, 101, [0u8; 32]),
-        Err(GovernorError::NonceMismatch { expected: 1, got: 0 })
+        Err(GovernorError::NonceMismatch {
+            expected: 1,
+            got: 0
+        })
     ));
 
     let unauthed_bad_cbor = SignedCommand {
@@ -1284,7 +1304,7 @@ fn sec_review_core_high_severity_regressions() {
         recent_checkpoint: state.latest_checkpoint_hash().unwrap(),
         kind: EventKind::Proposal,
         payload: CanonicalBytes(vec![0xff, 0xff, 0xff]), // invalid CBOR!
-        author_sig: Signature::empty("ml-dsa-65"),      // invalid signature!
+        author_sig: Signature::empty("ml-dsa-65"),       // invalid signature!
     };
     assert!(matches!(
         engine.ingest(&state, unauthed_bad_cbor, 101, [0u8; 32]),
@@ -1374,8 +1394,8 @@ fn sec_review_core_batch3_regressions() {
     };
     use governor_core::voting::{LeafPolicy, Policy, PolicyOutcome, VoterTarget};
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     // 1. CanonicalValue out-of-range i128 rejected consistently by Serialize, Deserialize, and to_canonical_cbor.
     let too_high = CanonicalValue::Int(i128::from(u64::MAX) + 1);
@@ -1873,7 +1893,9 @@ fn sec_review_core_batch3_regressions() {
     let gen_ev = engine
         .ingest(&State::uninitialized(), gen_cmd, 1000, [0u8; 32])
         .unwrap();
-    let (mut state, _) = engine.apply_event(&State::uninitialized(), &gen_ev).unwrap();
+    let (mut state, _) = engine
+        .apply_event(&State::uninitialized(), &gen_ev)
+        .unwrap();
 
     // 6. Unknown `supersedes` rejected by kernel `apply_proposal`.
     let mut bad_sup = SignedCommand {
@@ -1915,7 +1937,9 @@ fn sec_review_core_batch3_regressions() {
         author_sig: Signature::empty("ml-dsa-65"),
     };
     MockSignatureScheme::sign_command(&mut imm_cmd, &a1_pk).unwrap();
-    let mut forged_meta_ev = engine.ingest(&state, imm_cmd.clone(), 1001, [0u8; 32]).unwrap();
+    let mut forged_meta_ev = engine
+        .ingest(&state, imm_cmd.clone(), 1001, [0u8; 32])
+        .unwrap();
     forged_meta_ev.server_meta = Some(governor_core::types::ServerEventMeta {
         sortition_seed: None,
     });
@@ -2147,16 +2171,19 @@ fn sec_review_core_batch3_regressions() {
 
 #[test]
 fn sec_diff_audit_post_exec_revoked_and_cross_role_pubkey_rejected() {
-    use std::sync::Arc;
     use governor_core::crypto::MockSignatureScheme;
     use governor_core::payloads::{GenesisPayload, ProposalPayload};
+    use std::sync::Arc;
 
     struct InjectPubkeyModule(PublicKey);
     impl ActionModule for InjectPubkeyModule {
         fn id(&self) -> &'static str {
             "test.inject_pubkey"
         }
-        fn compile_action_config(&self, _raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+        fn compile_action_config(
+            &self,
+            _raw: &CanonicalValue,
+        ) -> Result<CanonicalBytes, GovernorError> {
             Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))
         }
         fn validate_action_spec(
@@ -2234,9 +2261,10 @@ fn sec_diff_audit_post_exec_revoked_and_cross_role_pubkey_rejected() {
                 metadata: BTreeMap::new(),
             },
         );
-        graph
-            .member_of
-            .insert(AgentId::new("a1"), [GroupId::new("pod")].into_iter().collect());
+        graph.member_of.insert(
+            AgentId::new("a1"),
+            [GroupId::new("pod")].into_iter().collect(),
+        );
 
         let mut constitution = Constitution {
             constitution_version: CONSTITUTION_VERSION,

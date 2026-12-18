@@ -49,7 +49,10 @@ impl std::fmt::Display for DispatchError {
 /// Statically registered action handler trait. Implementations MUST be idempotent keyed by `command.command_id`.
 #[async_trait]
 pub trait ActionHandler: Send + Sync {
-    async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError>;
+    async fn execute(
+        &self,
+        dispatch: &SignedActionDispatch,
+    ) -> Result<Option<String>, DispatchError>;
 }
 
 /// Configuration for enshrined bounded exponential backoff retries.
@@ -272,7 +275,10 @@ impl Drop for HandlerFlightGuard<'_> {
 
 #[async_trait]
 impl ActionHandler for WebhookActionHandler {
-    async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
+    async fn execute(
+        &self,
+        dispatch: &SignedActionDispatch,
+    ) -> Result<Option<String>, DispatchError> {
         let cmd_id = dispatch.command.command_id;
         {
             let processed = self.processed.lock().unwrap();
@@ -333,7 +339,10 @@ impl EscalateHandler {
 
 #[async_trait]
 impl ActionHandler for EscalateHandler {
-    async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
+    async fn execute(
+        &self,
+        dispatch: &SignedActionDispatch,
+    ) -> Result<Option<String>, DispatchError> {
         self.0.execute(dispatch).await
     }
 }
@@ -354,7 +363,10 @@ impl SanctionHandler {
 
 #[async_trait]
 impl ActionHandler for SanctionHandler {
-    async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
+    async fn execute(
+        &self,
+        dispatch: &SignedActionDispatch,
+    ) -> Result<Option<String>, DispatchError> {
         self.0.execute(dispatch).await
     }
 }
@@ -375,7 +387,10 @@ impl HttpWebhookHandler {
 
 #[async_trait]
 impl ActionHandler for HttpWebhookHandler {
-    async fn execute(&self, dispatch: &SignedActionDispatch) -> Result<Option<String>, DispatchError> {
+    async fn execute(
+        &self,
+        dispatch: &SignedActionDispatch,
+    ) -> Result<Option<String>, DispatchError> {
         self.0.execute(dispatch).await
     }
 }
@@ -413,7 +428,10 @@ async fn post_signed_dispatch(
     }
     let resp = client
         .post(url)
-        .header("X-Governor-Command-Id", dispatch.command.command_id.to_string())
+        .header(
+            "X-Governor-Command-Id",
+            dispatch.command.command_id.to_string(),
+        )
         .json(dispatch)
         .send()
         .await

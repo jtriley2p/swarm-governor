@@ -33,10 +33,9 @@ impl TestHarness {
         server_cp_pk: PublicKey,
         start_now: i64,
     ) -> Self {
-        let engine = MockSignatureScheme::register_all(register_std_plugins(
-            GovernorEngine::builder(),
-        ))
-        .build();
+        let engine =
+            MockSignatureScheme::register_all(register_std_plugins(GovernorEngine::builder()))
+                .build();
         Self::with_engine(
             engine,
             constitution,

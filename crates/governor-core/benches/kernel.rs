@@ -142,7 +142,10 @@ impl ActionModule for BenchNoopAction {
         "bench.noop"
     }
 
-    fn compile_action_config(&self, _raw: &CanonicalValue) -> Result<CanonicalBytes, GovernorError> {
+    fn compile_action_config(
+        &self,
+        _raw: &CanonicalValue,
+    ) -> Result<CanonicalBytes, GovernorError> {
         Ok(CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?))
     }
 
@@ -217,11 +220,7 @@ fn build_layered_org_graph(agent_count: usize, dag_depth: usize) -> OrgGraph {
             );
             if d > 0 {
                 let child = GroupId::new(format!("{chain}_l{}", d - 1));
-                graph
-                    .sub_group_of
-                    .entry(child)
-                    .or_default()
-                    .insert(gid);
+                graph.sub_group_of.entry(child).or_default().insert(gid);
             }
         }
     }
@@ -232,9 +231,9 @@ fn build_layered_org_graph(agent_count: usize, dag_depth: usize) -> OrgGraph {
             metadata: BTreeMap::new(),
         },
     );
-    graph
-        .isolated_from
-        .insert(OrgGraph::canonical_pair(GroupId::new("alpha_l0"), GroupId::new("beta_l0")).unwrap());
+    graph.isolated_from.insert(
+        OrgGraph::canonical_pair(GroupId::new("alpha_l0"), GroupId::new("beta_l0")).unwrap(),
+    );
     graph.isolated_from.insert(
         OrgGraph::canonical_pair(
             GroupId::new(format!("alpha_l{}", dag_depth - 1)),
@@ -268,7 +267,11 @@ fn build_layered_org_graph(agent_count: usize, dag_depth: usize) -> OrgGraph {
     graph
 }
 
-fn build_fixture(agent_count: usize, proposal_count: usize, checkpoint_every: usize) -> KernelFixture {
+fn build_fixture(
+    agent_count: usize,
+    proposal_count: usize,
+    checkpoint_every: usize,
+) -> KernelFixture {
     let engine = bench_engine();
     let root_pk = MockSignatureScheme::slh_dsa_pubkey("root");
     let server_op_pk = MockSignatureScheme::ml_dsa_pubkey("server_op");
@@ -316,7 +319,10 @@ fn build_fixture(agent_count: usize, proposal_count: usize, checkpoint_every: us
             module: PluginSpec::empty("bench.noop"),
             scope: None,
             proposers: GroupId::new("pod"),
-            policy: Policy::Leaf(LeafPolicy::group("pod", PluginSpec::empty("bench.majority"))),
+            policy: Policy::Leaf(LeafPolicy::group(
+                "pod",
+                PluginSpec::empty("bench.majority"),
+            )),
             exclude_voters: vec![],
             guards: vec![],
             params_schema: schema,
@@ -514,7 +520,9 @@ fn bench_engine_transitions(c: &mut Criterion) {
         params.insert("doc".into(), TypedValue::String("bench-new-doc".into()));
         let mut prop_cmd = SignedCommand {
             author: EventAuthor::Agent(proposer_id.clone()),
-            author_nonce: fx.state.expected_next_nonce(&EventAuthor::Agent(proposer_id.clone())),
+            author_nonce: fx
+                .state
+                .expected_next_nonce(&EventAuthor::Agent(proposer_id.clone())),
             recent_checkpoint: fx.state.latest_checkpoint_hash().unwrap(),
             kind: EventKind::Proposal,
             payload: CanonicalBytes(
@@ -536,7 +544,10 @@ fn bench_engine_transitions(c: &mut Criterion) {
                 b.iter_batched(
                     || cmd.clone(),
                     |c| {
-                        let ev = fx.engine.ingest(&fx.state, c, fx.next_ts, [7u8; 32]).unwrap();
+                        let ev = fx
+                            .engine
+                            .ingest(&fx.state, c, fx.next_ts, [7u8; 32])
+                            .unwrap();
                         black_box(fx.engine.apply_event(&fx.state, &ev).unwrap())
                     },
                     BatchSize::SmallInput,
@@ -556,7 +567,9 @@ fn bench_engine_transitions(c: &mut Criterion) {
         let (voter_id, voter_pk) = fx.agent_pks.last().unwrap();
         let mut vote_cmd = SignedCommand {
             author: EventAuthor::Agent(voter_id.clone()),
-            author_nonce: fx.state.expected_next_nonce(&EventAuthor::Agent(voter_id.clone())),
+            author_nonce: fx
+                .state
+                .expected_next_nonce(&EventAuthor::Agent(voter_id.clone())),
             recent_checkpoint: fx.state.latest_checkpoint_hash().unwrap(),
             kind: EventKind::Vote,
             payload: CanonicalBytes(
@@ -579,7 +592,10 @@ fn bench_engine_transitions(c: &mut Criterion) {
                 b.iter_batched(
                     || cmd.clone(),
                     |c| {
-                        let ev = fx.engine.ingest(&fx.state, c, fx.next_ts, [0u8; 32]).unwrap();
+                        let ev = fx
+                            .engine
+                            .ingest(&fx.state, c, fx.next_ts, [0u8; 32])
+                            .unwrap();
                         black_box(fx.engine.apply_event(&fx.state, &ev).unwrap())
                     },
                     BatchSize::SmallInput,
@@ -611,7 +627,10 @@ fn bench_engine_transitions(c: &mut Criterion) {
                 b.iter_batched(
                     || cmd.clone(),
                     |c| {
-                        let ev = fx.engine.ingest(&fx.state, c, fx.next_ts, [0u8; 32]).unwrap();
+                        let ev = fx
+                            .engine
+                            .ingest(&fx.state, c, fx.next_ts, [0u8; 32])
+                            .unwrap();
                         black_box(fx.engine.apply_event(&fx.state, &ev).unwrap())
                     },
                     BatchSize::SmallInput,
@@ -651,7 +670,10 @@ fn bench_engine_transitions(c: &mut Criterion) {
                 b.iter_batched(
                     || cmd.clone(),
                     |c| {
-                        let ev = fx.engine.ingest(&fx.state, c, fx.next_ts, [0u8; 32]).unwrap();
+                        let ev = fx
+                            .engine
+                            .ingest(&fx.state, c, fx.next_ts, [0u8; 32])
+                            .unwrap();
                         black_box(fx.engine.apply_event(&fx.state, &ev).unwrap())
                     },
                     BatchSize::SmallInput,

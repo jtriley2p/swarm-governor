@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::any;
-use axum::Router;
 use governor_core::graph::HumanGraphMutation;
 use governor_core::payloads::{HumanGraphMutationPayload, ProposalPayload, VotePayload};
 use governor_core::{
@@ -21,6 +21,7 @@ use governor_mcp::client::SigningClient;
 use governor_mcp::config::{
     default_constitution_template, init_workspace, parse_constitution_yaml,
 };
+use governor_mcp::default_engine;
 use governor_mcp::dispatcher::{DispatcherConfig, HandlerRegistry};
 use governor_mcp::error::McpError;
 use governor_mcp::evidence::EvidenceSource;
@@ -33,7 +34,6 @@ use governor_mcp::projection::{
 use governor_mcp::runtime::{GovernorRuntime, SchedulerConfig};
 use governor_mcp::signer::MultiplexedSigner;
 use governor_mcp::store::{EventQuery, EventStore};
-use governor_mcp::default_engine;
 use serde_json::Value as JsonValue;
 use tempfile::TempDir;
 
@@ -44,7 +44,10 @@ async fn http_req(
     headers: &[(&str, &str)],
     body: Vec<u8>,
 ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder().method(method).uri(uri).header("host", "127.0.0.1");
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1");
     for (k, v) in headers {
         builder = builder.header(*k, *v);
     }
@@ -180,7 +183,11 @@ fn batch3_keys_atomic_permissions_and_safe_filename_rejects_dot() {
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
-        assert_eq!(entries.len(), 1, "expected 1 key file with no stray temp files: {entries:?}");
+        assert_eq!(
+            entries.len(),
+            1,
+            "expected 1 key file with no stray temp files: {entries:?}"
+        );
         let file_mode = fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600);
     }
@@ -306,7 +313,10 @@ actions:
     );
     assert!(
         !orphan_dir.join("keys").exists()
-            || fs::read_dir(orphan_dir.join("keys")).unwrap().next().is_none(),
+            || fs::read_dir(orphan_dir.join("keys"))
+                .unwrap()
+                .next()
+                .is_none(),
         "init_workspace must not leave orphan keys on missing external root key"
     );
 }
@@ -452,7 +462,10 @@ actions:
             supersedes: None,
         },
     );
-    let prop_all_res = runtime.submit_signed_command(prop_all_cmd, 10_001).await.unwrap();
+    let prop_all_res = runtime
+        .submit_signed_command(prop_all_cmd, 10_001)
+        .await
+        .unwrap();
     let pid_all = ProposalId::from_seq(prop_all_res.event.seq);
     // `a` votes approve on child 0 (`all.0`, div_a has 2 members: a and a_flood, threshold > 1/2 -> wait need both or reject!).
     // Have `a_flood` vote reject so `all.0` finalizes as Failed(threshold_not_met) — actually on `All` that fails the whole proposal!
@@ -474,7 +487,10 @@ actions:
             supersedes: None,
         },
     );
-    let prop_seq_res = runtime.submit_signed_command(prop_seq_cmd, 10_002).await.unwrap();
+    let prop_seq_res = runtime
+        .submit_signed_command(prop_seq_cmd, 10_002)
+        .await
+        .unwrap();
     let pid_seq = ProposalId::from_seq(prop_seq_res.event.seq);
 
     let block_s0 = sign_agent_cmd(
@@ -489,7 +505,10 @@ actions:
             reason: Some("STAGE0_PASSED_BRANCH_SECRET_BLOCK".into()),
         },
     );
-    runtime.submit_signed_command(block_s0, 10_003).await.unwrap();
+    runtime
+        .submit_signed_command(block_s0, 10_003)
+        .await
+        .unwrap();
 
     // Check Medium #16: `a_flood` has NOT voted on `seq.0.any.0`, but `seq.0.any.0` is already Failed -> MUST NOT appear in `my_pending_votes`!
     let proj_a_flood =
@@ -516,7 +535,10 @@ actions:
             reason: None,
         },
     );
-    runtime.submit_signed_command(pass_s0, 10_004).await.unwrap();
+    runtime
+        .submit_signed_command(pass_s0, 10_004)
+        .await
+        .unwrap();
 
     // Low (`admin_org_summary`): `seq_blocking` is now in Stage 1 (only targets `div_a`, NOT `stage_two`).
     // `compound_all` is in Stage 0 (targets `div_a` and `stage_two`).
@@ -567,7 +589,10 @@ actions:
             reason: Some("STAGE1_ACTIVE_BLOCK_REASON".into()),
         },
     );
-    runtime.submit_signed_command(block_s1, 10_005).await.unwrap();
+    runtime
+        .submit_signed_command(block_s1, 10_005)
+        .await
+        .unwrap();
 
     // Check Medium #17: `build_blocking_reasons` under TallyOnly must ONLY include Stage 1's reason,
     // NEVER Stage 0's superseded branch reason!
@@ -638,14 +663,8 @@ actions:
     assert!(rev_json.get("has_more").is_some());
 
     // Low (`serve_static_ui`): HEAD returns empty body with Content-Length + nosniff + X-Frame-Options.
-    let (st_head, hdr_head, body_head) = http_req(
-        &admin_router,
-        Method::HEAD,
-        "/index.html",
-        &[],
-        vec![],
-    )
-    .await;
+    let (st_head, hdr_head, body_head) =
+        http_req(&admin_router, Method::HEAD, "/index.html", &[], vec![]).await;
     assert_eq!(st_head, StatusCode::OK);
     assert!(body_head.is_empty());
     assert_eq!(hdr_head.get("x-content-type-options").unwrap(), "nosniff");
@@ -674,7 +693,10 @@ actions:
             supersedes: None,
         },
     );
-    let prop_b_res = runtime.submit_signed_command(prop_b_cmd, 10_006).await.unwrap();
+    let prop_b_res = runtime
+        .submit_signed_command(prop_b_cmd, 10_006)
+        .await
+        .unwrap();
     let pid_b = ProposalId::from_seq(prop_b_res.event.seq);
     let mut_cmd = sign_root_cmd(
         &runtime,
@@ -687,12 +709,18 @@ actions:
             },
         },
     );
-    runtime.submit_signed_command(mut_cmd, 10_007).await.unwrap();
+    runtime
+        .submit_signed_command(mut_cmd, 10_007)
+        .await
+        .unwrap();
     let proj_a_after =
         build_agent_status_projection(&runtime.state_snapshot(), &engine, &AgentId::new("a"))
             .unwrap();
     assert!(
-        !proj_a_after.proposals.iter().any(|p| p.proposal_id == pid_b),
+        !proj_a_after
+            .proposals
+            .iter()
+            .any(|p| p.proposal_id == pid_b),
         "proposal from isolated spec.proposers group must remain hidden after proposer leaves group"
     );
 
@@ -738,9 +766,12 @@ actions:
     assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
 
     // Low (`mcp.rs`): internal 500 errors must not leak internal details in HTTP response.
-    let resp_500 = McpError::Storage("secret_internal_sqlite_path_/var/lib/secret.db".into()).into_response();
+    let resp_500 =
+        McpError::Storage("secret_internal_sqlite_path_/var/lib/secret.db".into()).into_response();
     assert_eq!(resp_500.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let body_500 = axum::body::to_bytes(resp_500.into_body(), 1024).await.unwrap();
+    let body_500 = axum::body::to_bytes(resp_500.into_body(), 1024)
+        .await
+        .unwrap();
     let text_500 = String::from_utf8_lossy(&body_500);
     assert!(!text_500.contains("secret_internal_sqlite_path"));
     assert!(text_500.contains("internal server error"));
@@ -785,8 +816,15 @@ actions:
         let ddir = tmp.path().join("ev_data");
         fs::write(&cpath, ev_yaml).unwrap();
         let engine = default_engine();
-        init_workspace(&cpath, &ddir, "http://127.0.0.1:0", "http://127.0.0.1:0", 1000, &engine)
-            .unwrap();
+        init_workspace(
+            &cpath,
+            &ddir,
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:0",
+            1000,
+            &engine,
+        )
+        .unwrap();
         let store = Arc::new(EventStore::open(ddir.join("ledger.db")).unwrap());
         let fkeys = FileKeyBackend::new(ddir.join("keys")).unwrap();
         let src = EvidenceSource::from_options(Some(ev_dir), None).unwrap();
@@ -866,7 +904,10 @@ actions:
             )
             .is_err()
     );
-    assert!(regular_file.exists(), "regular file must not be unlinked by signer");
+    assert!(
+        regular_file.exists(),
+        "regular file must not be unlinked by signer"
+    );
 
     // Low (`client.rs`): SigningClient does NOT follow 307 redirects.
     let redir_router = Router::new().fallback(any(|| async {
@@ -882,7 +923,8 @@ actions:
     });
     let keys = Arc::new(InMemoryKeyBackend::new());
     let agent_seed = MlDsa65Seed::generate().unwrap();
-    keys.set_agent_key(&AgentId::new("c1"), agent_seed.into()).unwrap();
+    keys.set_agent_key(&AgentId::new("c1"), agent_seed.into())
+        .unwrap();
     let client = SigningClient::new(
         AgentId::new("c1"),
         format!("http://{addr}"),
@@ -968,7 +1010,8 @@ async fn sec_medium_followup_regressions() {
     let keys_dir = tmp.path().join("ro_keys");
     let fk = FileKeyBackend::new(&keys_dir).unwrap();
     let disk_seed = MlDsa65Seed::generate().unwrap();
-    fk.set_agent_key(&AgentId::new("expel_me"), disk_seed.into()).unwrap();
+    fk.set_agent_key(&AgentId::new("expel_me"), disk_seed.into())
+        .unwrap();
     // Remove `roots/` and verify delete_and_zeroize_agent_key_in_dir does NOT recreate it.
     fs::remove_dir_all(keys_dir.join("roots")).unwrap();
     assert!(
@@ -992,7 +1035,9 @@ async fn sec_medium_followup_regressions() {
     });
     let ckeys = Arc::new(InMemoryKeyBackend::new());
     let cseed = MlDsa65Seed::generate().unwrap();
-    ckeys.set_agent_key(&AgentId::new("c_big"), cseed.into()).unwrap();
+    ckeys
+        .set_agent_key(&AgentId::new("c_big"), cseed.into())
+        .unwrap();
     let client = SigningClient::new(
         AgentId::new("c_big"),
         format!("http://{addr}"),

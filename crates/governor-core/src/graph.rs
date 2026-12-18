@@ -256,8 +256,10 @@ impl OrgGraph {
         // Iterative 3-color DFS (0 = unvisited, 1 = visiting, 2 = visited) to avoid stack overflow
         // on deep `sub_group_of` chains.
         let mut color: BTreeMap<&GroupId, u8> = BTreeMap::new();
-        let mut stack: Vec<(&GroupId, Option<std::collections::btree_set::Iter<'_, GroupId>>)> =
-            Vec::new();
+        let mut stack: Vec<(
+            &GroupId,
+            Option<std::collections::btree_set::Iter<'_, GroupId>>,
+        )> = Vec::new();
 
         for gid in self.groups.keys() {
             if color.get(gid).copied().unwrap_or(0) != 0 {

@@ -76,12 +76,8 @@ where
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(e) => {
-                let err_resp = JsonRpcResponse::err(
-                    serde_json::Value::Null,
-                    -32600,
-                    e.to_string(),
-                    None,
-                );
+                let err_resp =
+                    JsonRpcResponse::err(serde_json::Value::Null, -32600, e.to_string(), None);
                 if let Ok(mut out) = serde_json::to_string(&err_resp) {
                     out.push('\n');
                     let _ = writer.write_all(out.as_bytes()).await;

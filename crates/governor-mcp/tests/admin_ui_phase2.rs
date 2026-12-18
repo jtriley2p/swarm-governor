@@ -245,7 +245,10 @@ async fn phase2_org_summary_agents_filters_and_agent_detail() {
             supersedes: None,
         },
     );
-    let prop1_commit = runtime.submit_signed_command(prop_cmd_1, now).await.unwrap();
+    let prop1_commit = runtime
+        .submit_signed_command(prop_cmd_1, now)
+        .await
+        .unwrap();
     let prop1_id = ProposalId::from_seq(prop1_commit.event.seq);
 
     // 2. Submit a proposal targeting virtual group `all_active` authored by `worker_1`.
@@ -263,7 +266,10 @@ async fn phase2_org_summary_agents_filters_and_agent_detail() {
             supersedes: None,
         },
     );
-    let prop2_commit = runtime.submit_signed_command(prop_cmd_2, now + 1).await.unwrap();
+    let prop2_commit = runtime
+        .submit_signed_command(prop_cmd_2, now + 1)
+        .await
+        .unwrap();
     let prop2_id = ProposalId::from_seq(prop2_commit.event.seq);
 
     // 3. `worker_1` casts a vote on `prop2` AND `worker_10` casts a vote on `prop2`
@@ -294,7 +300,10 @@ async fn phase2_org_summary_agents_filters_and_agent_detail() {
             reason: Some("prefer lower audit".to_owned()),
         },
     );
-    runtime.submit_signed_command(vote10, now + 3).await.unwrap();
+    runtime
+        .submit_signed_command(vote10, now + 3)
+        .await
+        .unwrap();
 
     // 4. `worker_1` submits a human escalation so escalation history is populated.
     let esc_cmd = sign_agent_cmd(
@@ -308,7 +317,10 @@ async fn phase2_org_summary_agents_filters_and_agent_detail() {
             evidence_refs: Vec::new(),
         },
     );
-    runtime.submit_signed_command(esc_cmd, now + 4).await.unwrap();
+    runtime
+        .submit_signed_command(esc_cmd, now + 4)
+        .await
+        .unwrap();
 
     // Check enriched `/admin/org/summary`.
     let summary: JsonValue = client
@@ -333,7 +345,9 @@ async fn phase2_org_summary_agents_filters_and_agent_detail() {
     assert_eq!(summary["actions"].as_array().unwrap().len(), 2);
     assert_eq!(summary["all_active"]["active"].as_u64().unwrap(), 6);
     assert_eq!(
-        summary["all_active"]["active_proposal_count"].as_u64().unwrap(),
+        summary["all_active"]["active_proposal_count"]
+            .as_u64()
+            .unwrap(),
         1
     );
 
@@ -428,12 +442,12 @@ async fn phase2_org_summary_agents_filters_and_agent_detail() {
         detail["direct_authority_edges"].as_array().unwrap().len(),
         1
     );
+    assert_eq!(detail["direct_authority_edges"][0]["weight"], "1.75");
     assert_eq!(
-        detail["direct_authority_edges"][0]["weight"],
-        "1.75"
-    );
-    assert_eq!(
-        detail["inherited_authority_edges"].as_array().unwrap().len(),
+        detail["inherited_authority_edges"]
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
 
@@ -442,7 +456,10 @@ async fn phase2_org_summary_agents_filters_and_agent_detail() {
     assert_eq!(detail["escalation"]["max_count"].as_u64().unwrap(), 3);
     assert_eq!(detail["escalation"]["window_secs"].as_u64().unwrap(), 600);
     assert_eq!(
-        detail["escalation"]["all_timestamps"].as_array().unwrap().len(),
+        detail["escalation"]["all_timestamps"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
 
