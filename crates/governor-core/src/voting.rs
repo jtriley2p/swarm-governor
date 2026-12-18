@@ -34,14 +34,21 @@ pub enum VoterTarget {
     /// All active members of `GroupId` (including virtual `all_active`), weighted via `WeightResolver`.
     Group(GroupId),
     /// Deterministic uniform-weight `k`-juror sample from a `GroupKind::JuryPool`.
-    Sortition { pool: GroupId, k: u32 },
+    Sortition {
+        /// Concrete `JuryPool` group from which jurors are sampled.
+        pool: GroupId,
+        /// Number of jurors seated (`k >= 1`).
+        k: u32,
+    },
 }
 
 /// Leaf decision mechanism operating over a single group or sortition jury pool,
 /// delegating ballot validation and tally evaluation to a registered [`crate::plugin::VotingRulePlugin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeafPolicy {
+    /// Eligible voter selection target (group or sortition jury pool).
     pub target: VoterTarget,
+    /// Registered [`crate::plugin::VotingRulePlugin`] ID and canonical CBOR rule config.
     pub rule: PluginSpec,
 }
 
@@ -139,7 +146,9 @@ pub enum Policy {
 /// Descriptor for a leaf policy with its auto-derived deterministic `SubPolicyId`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedLeaf<'a> {
+    /// Auto-derived deterministic path identifier (e.g. `"leaf"`, `"all.0"`, `"seq.1.wc.0"`).
     pub id: SubPolicyId,
+    /// Borrowed leaf policy specification.
     pub leaf: &'a LeafPolicy,
 }
 
@@ -363,8 +372,11 @@ impl FailureOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyOutcome {
+    /// Decision is still open and awaiting ballots or expiry.
     Pending,
+    /// Leaf or compound threshold has been satisfied.
     Passed,
+    /// Leaf or compound policy failed with structured reason metadata.
     Failed(FailureOutcome),
 }
 

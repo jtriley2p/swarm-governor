@@ -1,8 +1,9 @@
-//! Pluggable cryptographic [`SignatureScheme`] plugin trait, [`KeyRole`], and canonical command signing input.
+//! Pluggable signature verification ([`SignatureScheme`]), [`KeyRole`], and canonical command signing preimages.
 //!
-//! `governor-core` itself carries zero asymmetric cryptography dependencies; concrete schemes
-//! (e.g. `ml-dsa-65`, `slh-dsa-sha2-128s`, `ecdsa-p384`) live in `governor-std` or external crates
-//! and are registered on [`crate::EngineBuilder::with_signature_scheme`].
+//! `governor-core` carries no asymmetric cryptography dependencies; concrete schemes (e.g.
+//! `ml-dsa-65`, `slh-dsa-sha2-128s`, `ecdsa-p384`) are registered via
+//! [`crate::EngineBuilder::with_signature_scheme`]. [`verify_signed_command`] enforces strict
+//! algorithm-to-key binding to prevent algorithm-confusion attacks.
 
 use serde::{Deserialize, Serialize};
 

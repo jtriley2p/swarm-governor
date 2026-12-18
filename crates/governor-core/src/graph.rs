@@ -1,4 +1,9 @@
-//! Organizational Graph (`OrgGraph`), hard structural invariants, `WeightResolver`, and deterministic sortition.
+//! Organizational multigraph ([`OrgGraph`]), structural invariants, [`WeightResolver`], and deterministic sortition.
+//!
+//! Enforces five hard graph invariants on Genesis and every [`HumanGraphMutation`]: reserved
+//! [`ALL_ACTIVE_GROUP`] exclusion, endpoint existence and unique agent pubkeys, acyclic `SubGroupOf`
+//! DAG, transitive `IsolatedFrom` disjointness, and bounded `AuthorityOver` weights.
+//! Deterministic jury selection uses [`sortition_rank_hash`] and [`rank_sortition_candidates`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -17,17 +22,25 @@ pub const ALL_ACTIVE_GROUP: &str = "all_active";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
+    /// Eligible to propose, vote, escalate, and fetch evidence according to group memberships.
     Active,
-    Suspended { until: i64 },
+    /// Temporarily barred from operational mutations until Unix timestamp `until` (seconds).
+    Suspended {
+        /// Unix timestamp (seconds) when the suspension becomes eligible for lifting.
+        until: i64,
+    },
+    /// Permanently removed from governance with its verifying key revoked.
     Expelled,
 }
 
 impl AgentStatus {
+    /// Returns `true` iff the agent is [`AgentStatus::Active`].
     #[inline]
     pub const fn is_active(self) -> bool {
         matches!(self, Self::Active)
     }
 
+    /// Returns `true` iff the agent is [`AgentStatus::Expelled`].
     #[inline]
     pub const fn is_expelled(self) -> bool {
         matches!(self, Self::Expelled)
@@ -37,9 +50,13 @@ impl AgentStatus {
 /// Operational agent node in `OrgGraph` (keyed by `AgentId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentNode {
+    /// Active verifying key bound to this agent.
     pub pubkey: PublicKey,
+    /// Current operational lifecycle status.
     pub status: AgentStatus,
+    /// Cumulative disciplinary strike count (incremented by `std.sanction`, reset by `HumanRoot`).
     pub strikes: u32,
+    /// Arbitrary key-value agent metadata.
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -47,16 +64,22 @@ pub struct AgentNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupKind {
+    /// Operational team or working pod.
     Pod,
+    /// Functional capability or privilege role.
     Role,
+    /// Eligible pool for sortition juror sampling (`HumanRoot`-only membership).
     JuryPool,
+    /// Deliberative or oversight council.
     Council,
 }
 
 /// Organizational group node in `OrgGraph` (keyed by `GroupId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupNode {
+    /// Structural classification of this group.
     pub kind: GroupKind,
+    /// Arbitrary key-value group metadata.
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -64,16 +87,22 @@ pub struct GroupNode {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthoritySource {
+    /// Direct authority granted to a single agent.
     Agent(AgentId),
+    /// Authority fanned out to every effective member of a group.
     Group(GroupId),
 }
 
 /// Weighted authority edge `(Agent | Group) -> Group` with optional static constitutional `scope`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AuthorityEdge {
+    /// Agent or group holding authority.
     pub source: AuthoritySource,
+    /// Concrete target group (also applies to its `SubGroupOf` descendants).
     pub target: GroupId,
+    /// Fixed-point weight satisfying `0 < weight <= Constitution::max_weight()`.
     pub weight: Weight,
+    /// Optional static action scope filter (`None` matches any action scope).
     pub scope: Option<String>,
 }
 
@@ -81,34 +110,57 @@ pub struct AuthorityEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HumanGraphMutation {
+    /// Create a new concrete group node.
     AddGroup {
+        /// New unique group identifier (cannot be [`ALL_ACTIVE_GROUP`]).
         id: GroupId,
+        /// Group kind and metadata.
         group: GroupNode,
     },
+    /// Add a direct `MemberOf` edge for a non-expelled agent.
     AddMemberOf {
+        /// Target agent identifier.
         agent_id: AgentId,
+        /// Target concrete group identifier.
         group_id: GroupId,
     },
+    /// Remove a direct `MemberOf` edge.
     RemoveMemberOf {
+        /// Target agent identifier.
         agent_id: AgentId,
+        /// Target concrete group identifier.
         group_id: GroupId,
     },
+    /// Add a directed `SubGroupOf` edge (`child` inherits into `parent`), enforcing DAG acyclicity.
     AddSubGroupOf {
+        /// Subordinate group identifier.
         child: GroupId,
+        /// Parent group identifier.
         parent: GroupId,
     },
+    /// Remove a directed `SubGroupOf` edge.
     RemoveSubGroupOf {
+        /// Subordinate group identifier.
         child: GroupId,
+        /// Parent group identifier.
         parent: GroupId,
     },
+    /// Add a weighted `AuthorityOver` edge.
     AddAuthorityOver(AuthorityEdge),
+    /// Remove an existing `AuthorityOver` edge.
     RemoveAuthorityOver(AuthorityEdge),
+    /// Enforce mutual isolation between two concrete groups (rejects if any agent belongs to both).
     AddIsolatedFrom {
+        /// First group in the isolated pair.
         group_a: GroupId,
+        /// Second group in the isolated pair.
         group_b: GroupId,
     },
+    /// Remove an existing `IsolatedFrom` constraint.
     RemoveIsolatedFrom {
+        /// First group in the isolated pair.
         group_a: GroupId,
+        /// Second group in the isolated pair.
         group_b: GroupId,
     },
 }
@@ -116,7 +168,9 @@ pub enum HumanGraphMutation {
 /// Typed directed multigraph representing the swarm's organizational structure.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgGraph {
+    /// Registered agents keyed by [`AgentId`].
     pub agents: BTreeMap<AgentId, AgentNode>,
+    /// Concrete organizational groups keyed by [`GroupId`].
     pub groups: BTreeMap<GroupId, GroupNode>,
     /// `MemberOf`: `Agent -> Set<Group>`.
     pub member_of: BTreeMap<AgentId, BTreeSet<GroupId>>,
@@ -456,7 +510,9 @@ impl OrgGraph {
 /// Context passed into `WeightResolver` when snapshotting voter weights for a leaf policy.
 #[derive(Debug, Clone, Copy)]
 pub struct WeightContext<'a> {
+    /// Group targeted by the leaf policy (may be [`ALL_ACTIVE_GROUP`]).
     pub target_group: &'a GroupId,
+    /// Optional static scope from [`crate::ActionSpec::scope`].
     pub action_scope: Option<&'a str>,
 }
 
@@ -470,6 +526,7 @@ pub trait WeightResolver: Send + Sync {
         "1"
     }
 
+    /// Compute positive voter weights for a subset of `eligible` agents (must not return agents outside `eligible`).
     fn resolve_weights(
         &self,
         graph: &OrgGraph,

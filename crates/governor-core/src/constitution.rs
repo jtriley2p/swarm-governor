@@ -1,4 +1,8 @@
-//! Immutable Genesis `Constitution` (v2), kernel-owned defaults, and generic `params_schema` validation.
+//! Immutable Genesis `#0` [`Constitution`] (v2), 3-tier kernel defaults, and parameter validation.
+//!
+//! Kernel settings resolve in 3 tiers (highest precedence first): per-action [`ActionOverrides`],
+//! constitution-wide [`ConstitutionDefaults`], and core constants (`CORE_DEFAULT_*`).
+//! Parameter validation ([`validate_action_params`], [`validate_evidence_refs`]) is pure and zero-I/O.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,19 +23,29 @@ use crate::voting::Policy;
 pub const CONSTITUTION_VERSION: u32 = 2;
 
 // --- Tier 1: Core Enshrined Kernel Defaults ---
+/// Tier-1 default proposal stage TTL in seconds (`300s`).
 pub const CORE_DEFAULT_TTL_SECS: u64 = 300;
+/// Tier-1 default voting quorum (`1/2`).
 pub const CORE_DEFAULT_QUORUM: Ratio = Ratio::HALF;
+/// Tier-1 default post-close ballot visibility (`TallyOnly`).
 pub const CORE_DEFAULT_VISIBILITY: BallotVisibility = BallotVisibility::TallyOnly;
+/// Tier-1 default early finalization setting (`true`).
 pub const CORE_DEFAULT_EARLY_FINALIZE: bool = true;
+/// Tier-1 default sortition silent-juror replacement timeout in seconds (`60s`).
 pub const CORE_DEFAULT_T_REPLACE_SECS: u64 = 60;
+/// Tier-1 default cap on `AuthorityOver` edge weights (`10.0`).
 pub const CORE_DEFAULT_MAX_WEIGHT: Weight = Weight::DEFAULT_MAX;
+/// Tier-1 default max human escalations per agent per rolling window (`3`).
 pub const CORE_DEFAULT_ESCALATION_MAX_COUNT: u32 = 3;
+/// Tier-1 default rolling escalation rate-limit window in seconds (`600s`).
 pub const CORE_DEFAULT_ESCALATION_WINDOW_SECS: u64 = 600;
 
 /// Rolling-window anti-DoS rate limit for human escalations (per `AgentId`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscalationRateLimit {
+    /// Maximum escalations allowed per agent within `window_secs` (must be `> 0`).
     pub max_count: u32,
+    /// Rolling lookback window duration in seconds (`0 < window_secs <= i64::MAX`).
     pub window_secs: u64,
 }
 
@@ -48,11 +62,17 @@ impl Default for EscalationRateLimit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PayloadCaps {
+    /// Maximum UTF-8 byte length of a ballot rationale (`VotePayload.reason`).
     pub max_reason_bytes: usize,
+    /// Maximum UTF-8 byte length of escalation summaries and unbounded `ParamType::String` fields.
     pub max_summary_bytes: usize,
+    /// Maximum number of `EvidenceRef` entries per proposal parameter or escalation.
     pub max_evidence_refs: usize,
+    /// Maximum byte size fetched for a single evidence artifact by host evidence fetchers.
     pub max_evidence_bytes: usize,
+    /// Default maximum item count for unbounded list parameters.
     pub max_list_items: usize,
+    /// Default maximum UTF-8 byte length per item in unbounded string lists.
     pub max_list_item_bytes: usize,
 }
 
@@ -72,17 +92,23 @@ impl Default for PayloadCaps {
 /// Shared Tier-2 (constitution-wide) and Tier-3 (per-action) kernel-owned policy overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionOverrides {
+    /// Stage voting window duration in seconds (`0 < ttl <= i64::MAX`).
     pub ttl: Option<u64>,
+    /// Ballot and blocking-reason disclosure mode after proposal resolution.
     pub ballot_visibility_after_close: Option<BallotVisibility>,
+    /// Whether mathematically decided leaves/trees resolve before `stage_expires_at`.
     pub early_finalize: Option<bool>,
+    /// Silence duration in seconds before an unvoted sortition juror can be swapped (`0 < t_replace <= i64::MAX`).
     pub t_replace: Option<u64>,
 }
 
 /// Optional Tier-2 constitution-wide overrides over core kernel defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConstitutionDefaults {
+    /// Constitution-wide defaults for `ttl`, visibility, `early_finalize`, and `t_replace`.
     #[serde(flatten)]
     pub overrides: ActionOverrides,
+    /// Default voting quorum passed to voting rules when a leaf omits its own quorum.
     pub quorum: Option<Ratio>,
     /// Global-only cap on `AuthorityOver` weights (`0 < weight <= max_weight`).
     pub max_weight: Option<Weight>,
@@ -133,10 +159,13 @@ pub struct ActionSpec {
     pub scope: Option<String>,
     /// Group permitted to propose this action (may be `all_active`).
     pub proposers: GroupId,
+    /// Decision policy tree governing proposal passage.
     pub policy: Policy,
+    /// Declarative voter exclusion selectors applied in addition to module exclusions.
     pub exclude_voters: Vec<VoterExclusion>,
     /// Per-action [`crate::plugin::ProposalGuard`] overrides/additions over `Constitution.default_guards`.
     pub guards: Vec<PluginSpec>,
+    /// Closed parameter schema validated on every proposal submission.
     pub params_schema: ParamsSchema,
     /// Tier-3 per-action optional kernel overrides.
     #[serde(flatten)]
@@ -146,6 +175,7 @@ pub struct ActionSpec {
 /// Immutable Deployment Constitution recorded inside Genesis Event #0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Constitution {
+    /// Schema version (must equal [`CONSTITUTION_VERSION`]).
     pub constitution_version: u32,
     /// Fail-closed manifest mapping each required plugin ID to its exact expected version.
     pub plugin_manifest: PluginManifest,
@@ -155,41 +185,51 @@ pub struct Constitution {
     pub server_pubkey: PublicKey,
     /// Checkpoint verifying key for long-lived ledger `EventKind::Checkpoint` events.
     pub server_checkpoint_pubkey: PublicKey,
+    /// Initial organizational graph installed at Genesis `#0`.
     pub swarm_graph_genesis: OrgGraph,
+    /// Tier-2 constitution-wide overrides over core kernel defaults.
     pub defaults: ConstitutionDefaults,
+    /// Immutable safety invariants enforced by the kernel.
     pub invariants: ConstitutionInvariants,
     /// Module-level genesis configs keyed by `ActionModule::id()`.
     pub module_genesis: BTreeMap<String, CanonicalBytes>,
     /// Default proposal guards applied to all actions (overridable per action by matching `kind`).
     pub default_guards: Vec<PluginSpec>,
+    /// Closed registry of proposal action types permitted in this deployment.
     pub actions: BTreeMap<ActionType, ActionSpec>,
 }
 
 impl Constitution {
     // --- Effective Global Kernel Setting Accessors ---
 
+    /// Effective cap on `AuthorityOver` edge weights.
     pub fn max_weight(&self) -> Weight {
         self.defaults.max_weight.unwrap_or(CORE_DEFAULT_MAX_WEIGHT)
     }
 
+    /// Effective per-agent rolling rate limit for human escalations.
     pub fn escalation_rate_limit(&self) -> EscalationRateLimit {
         self.defaults.escalation_rate_limit.unwrap_or_default()
     }
 
+    /// Effective structural payload size caps.
     pub fn payload_caps(&self) -> PayloadCaps {
         self.defaults.payload_caps.unwrap_or_default()
     }
 
+    /// Effective default voting quorum when a leaf omits its own quorum.
     pub fn default_quorum(&self) -> Ratio {
         self.defaults.quorum.unwrap_or(CORE_DEFAULT_QUORUM)
     }
 
     // --- 3-Tier Per-Action Kernel Setting Accessors ---
 
+    /// Effective stage TTL in seconds for `action` (Tier 3 -> Tier 2 -> Tier 1).
     pub fn resolved_ttl(&self, action: &ActionSpec) -> u64 {
         self.resolve_override(action, |o| o.ttl, CORE_DEFAULT_TTL_SECS)
     }
 
+    /// Effective post-close [`BallotVisibility`] for `action` (Tier 3 -> Tier 2 -> Tier 1).
     pub fn resolved_visibility(&self, action: &ActionSpec) -> BallotVisibility {
         self.resolve_override(
             action,
@@ -198,10 +238,12 @@ impl Constitution {
         )
     }
 
+    /// Effective early-finalization flag for `action` (Tier 3 -> Tier 2 -> Tier 1).
     pub fn resolved_early_finalize(&self, action: &ActionSpec) -> bool {
         self.resolve_override(action, |o| o.early_finalize, CORE_DEFAULT_EARLY_FINALIZE)
     }
 
+    /// Effective sortition juror replacement timeout in seconds for `action` (Tier 3 -> Tier 2 -> Tier 1).
     pub fn resolved_t_replace(&self, action: &ActionSpec) -> u64 {
         self.resolve_override(action, |o| o.t_replace, CORE_DEFAULT_T_REPLACE_SECS)
     }

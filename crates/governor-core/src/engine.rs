@@ -1,7 +1,11 @@
-//! Registry-driven, pure two-stage deterministic governance transition engine:
-//! - [`GovernorEngine::ingest`]
-//! - [`GovernorEngine::apply_event`]
-//! - [`GovernorEngine::verify_event_chain`]
+//! Registry-driven, pure two-stage deterministic governance transition engine.
+//!
+//! Configure a [`GovernorEngine`] via [`EngineBuilder`] with signature schemes, a weight resolver,
+//! voting rules, action modules, and proposal guards, then drive transitions with:
+//! - [`GovernorEngine::ingest`] — authenticate, validate, attach `seq`/`prev_hash`/`timestamp`/`sortition_seed`, return [`Event`].
+//! - [`GovernorEngine::apply_event`] — pure replay with no clock or RNG, returning `(State, Vec<Effect>)`.
+//! - [`GovernorEngine::verify_event_chain`] — full linear ledger replay from Genesis `#0`.
+//! - Deterministic hash helpers: [`event_hash`], [`compute_params_hash`], [`derive_command_id`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -155,10 +159,12 @@ impl GovernorEngine {
         EngineBuilder::new()
     }
 
+    /// Look up a registered [`SignatureScheme`] by algorithm ID.
     pub fn signature_scheme(&self, id: &str) -> Option<&Arc<dyn SignatureScheme>> {
         self.signature_schemes.get(id)
     }
 
+    /// Borrow all registered [`SignatureScheme`]s keyed by algorithm ID.
     pub fn signature_schemes(&self) -> &BTreeMap<String, Arc<dyn SignatureScheme>> {
         &self.signature_schemes
     }
@@ -224,30 +230,37 @@ impl GovernorEngine {
         scheme.verify(&expected_pubkey.bytes, msg, sig_bytes)
     }
 
+    /// Borrow the active [`WeightResolver`] configured on this engine.
     pub fn weight_resolver(&self) -> &Arc<dyn WeightResolver> {
         &self.weight_resolver
     }
 
+    /// Look up a registered [`VotingRulePlugin`] by plugin ID.
     pub fn voting_rule(&self, id: &str) -> Option<&Arc<dyn VotingRulePlugin>> {
         self.voting_rules.get(id)
     }
 
+    /// Look up a registered [`ActionModule`] by plugin ID.
     pub fn action_module(&self, id: &str) -> Option<&Arc<dyn ActionModule>> {
         self.action_modules.get(id)
     }
 
+    /// Look up a registered [`ProposalGuard`] by plugin ID.
     pub fn proposal_guard(&self, id: &str) -> Option<&Arc<dyn ProposalGuard>> {
         self.proposal_guards.get(id)
     }
 
+    /// Borrow all registered [`VotingRulePlugin`]s keyed by plugin ID.
     pub fn voting_rules(&self) -> &BTreeMap<String, Arc<dyn VotingRulePlugin>> {
         &self.voting_rules
     }
 
+    /// Borrow all registered [`ActionModule`]s keyed by plugin ID.
     pub fn action_modules(&self) -> &BTreeMap<String, Arc<dyn ActionModule>> {
         &self.action_modules
     }
 
+    /// Borrow all registered [`ProposalGuard`]s keyed by plugin ID.
     pub fn proposal_guards(&self) -> &BTreeMap<String, Arc<dyn ProposalGuard>> {
         &self.proposal_guards
     }

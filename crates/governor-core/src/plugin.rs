@@ -33,12 +33,16 @@ pub enum BallotPayloadKind {
     /// Discrete string choice tag from [`BallotSchema::choices`] (`BallotValue::Choice`).
     DiscreteChoice,
     /// Structured float-free [`CanonicalValue`] (`BallotValue::Structured`) with a human-readable hint.
-    Structured { description: String },
+    Structured {
+        /// Human-readable description of the expected structured ballot shape.
+        description: String,
+    },
 }
 
 /// Specification for a single discrete ballot choice tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BallotChoiceSpec {
+    /// Canonical discrete ballot tag (e.g. `"approve"`, `"reject"`, `"block"`).
     pub tag: String,
     /// If `true`, casting this choice requires a non-empty `reason`.
     pub requires_reason: bool,
@@ -47,6 +51,7 @@ pub struct BallotChoiceSpec {
 }
 
 impl BallotChoiceSpec {
+    /// Construct a non-blocking choice tag that does not require a rationale.
     pub fn simple(tag: impl Into<String>) -> Self {
         Self {
             tag: tag.into(),
@@ -55,6 +60,7 @@ impl BallotChoiceSpec {
         }
     }
 
+    /// Construct a blocking choice tag that requires a rationale and surfaces in `blocking_reasons`.
     pub fn blocking(tag: impl Into<String>) -> Self {
         Self {
             tag: tag.into(),
@@ -140,17 +146,24 @@ impl BallotValue {
 /// Evaluation context passed into [`VotingRulePlugin::evaluate`] and [`VotingRulePlugin::can_still_pass`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvalContext {
+    /// Fallback constitutional quorum when the leaf rule config omits its own quorum.
     pub default_quorum: Ratio,
+    /// Whether mathematically decided outcomes may finalize before stage expiry.
     pub early_finalize: bool,
+    /// `true` when evaluating at or after `stage_expires_at` (`ProposalExpired`).
     pub is_expired: bool,
 }
 
 /// Single voter ballot passed into [`VotingRulePlugin::record_ballot`].
 #[derive(Debug, Clone, Copy)]
 pub struct BallotInput<'a> {
+    /// Voter agent identifier.
     pub voter: &'a AgentId,
+    /// Snapshotted fixed-point voter weight for this leaf.
     pub weight: Weight,
+    /// Submitted discrete or structured ballot value.
     pub value: &'a BallotValue,
+    /// Optional validated and trimmed rationale text.
     pub reason: Option<&'a str>,
 }
 
@@ -220,9 +233,13 @@ pub trait VotingRulePlugin: Send + Sync {
 /// Execution context passed into [`ActionModule::execute`] when a proposal passes.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionContext<'a> {
+    /// Immutable Genesis `#0` constitution.
     pub constitution: &'a Constitution,
+    /// Ledger sequence number of the event that resolved the proposal.
     pub resolving_seq: u64,
+    /// `event_hash` of the resolving event.
     pub resolving_event_hash: Hash,
+    /// Timestamp (Unix seconds) of the resolving event.
     pub timestamp: i64,
 }
 
@@ -381,26 +398,42 @@ pub trait ActionModule: Send + Sync {
 /// Context passed into [`ProposalGuard::on_propose`] when evaluating proposal admission.
 #[derive(Debug, Clone, Copy)]
 pub struct ProposalGuardCtx<'a> {
+    /// Immutable Genesis `#0` constitution.
     pub constitution: &'a Constitution,
+    /// Action type being proposed.
     pub action_type: &'a ActionType,
+    /// Constitutional specification for `action_type`.
     pub spec: &'a ActionSpec,
+    /// Effective ordered guards for this action (merged from `default_guards` and `spec.guards`).
     pub effective_guards: &'a [PluginSpec],
+    /// Deterministic ID assigned to the incoming proposal (`prop-<seq>`).
     pub proposal_id: &'a ProposalId,
+    /// Active agent submitting the proposal.
     pub proposer: &'a AgentId,
+    /// Validated typed action parameters.
     pub params: &'a TypedParams,
+    /// Canonical BLAKE3 hash of `params`.
     pub params_hash: Hash,
+    /// Optional prior proposal ID being superseded.
     pub supersedes: Option<&'a ProposalId>,
+    /// Event timestamp (Unix seconds).
     pub now: i64,
 }
 
 /// Context passed into [`ProposalGuard::on_resolved`] when a proposal resolves.
 #[derive(Debug, Clone, Copy)]
 pub struct ProposalResolvedCtx<'a> {
+    /// Immutable Genesis `#0` constitution.
     pub constitution: &'a Constitution,
+    /// Constitutional specification for `proposal.action_type`.
     pub spec: &'a ActionSpec,
+    /// Effective ordered guards for this action.
     pub effective_guards: &'a [PluginSpec],
+    /// Archived resolved proposal state.
     pub proposal: &'a ProposalState,
+    /// Final outcome (`Passed` or `Failed`).
     pub outcome: &'a ResolvedOutcome,
+    /// Resolution timestamp (Unix seconds).
     pub now: i64,
 }
 

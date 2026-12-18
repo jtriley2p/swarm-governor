@@ -31,12 +31,19 @@ const MAX_SEQ_PREALLOC: usize = 1024;
 /// and module state projections without exposing `ciborium::Value` in public APIs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CanonicalValue {
+    /// CBOR `null`.
     Null,
+    /// Boolean value.
     Bool(bool),
+    /// Signed/unsigned integer fitting CBOR's 64-bit major types `0` or `1`.
     Int(i128),
+    /// UTF-8 text string.
     String(String),
+    /// Raw byte string.
     Bytes(Vec<u8>),
+    /// Ordered sequence of canonical values.
     Array(Vec<CanonicalValue>),
+    /// String-keyed map with deterministic key ordering.
     Map(BTreeMap<String, CanonicalValue>),
 }
 
@@ -80,10 +87,12 @@ impl CanonicalValue {
             .map_err(|e| GovernorError::CanonicalDecoding(e.to_string()))
     }
 
+    /// Returns `true` if this value is [`CanonicalValue::Null`].
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
 
+    /// Returns the inner `bool` if this is [`CanonicalValue::Bool`].
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
@@ -91,6 +100,7 @@ impl CanonicalValue {
         }
     }
 
+    /// Returns the inner `i128` if this is [`CanonicalValue::Int`].
     pub fn as_i128(&self) -> Option<i128> {
         match self {
             Self::Int(n) => Some(*n),
@@ -98,6 +108,7 @@ impl CanonicalValue {
         }
     }
 
+    /// Returns the inner integer narrowed to `u64` if non-negative and in range.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Int(n) => u64::try_from(*n).ok(),
@@ -105,6 +116,7 @@ impl CanonicalValue {
         }
     }
 
+    /// Returns the inner string slice if this is [`CanonicalValue::String`].
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
@@ -112,6 +124,7 @@ impl CanonicalValue {
         }
     }
 
+    /// Returns the inner byte slice if this is [`CanonicalValue::Bytes`].
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Bytes(b) => Some(b.as_slice()),
@@ -119,6 +132,7 @@ impl CanonicalValue {
         }
     }
 
+    /// Returns the inner slice if this is [`CanonicalValue::Array`].
     pub fn as_array(&self) -> Option<&[CanonicalValue]> {
         match self {
             Self::Array(a) => Some(a.as_slice()),
@@ -126,6 +140,7 @@ impl CanonicalValue {
         }
     }
 
+    /// Returns the inner map if this is [`CanonicalValue::Map`].
     pub fn as_map(&self) -> Option<&BTreeMap<String, CanonicalValue>> {
         match self {
             Self::Map(m) => Some(m),
@@ -415,7 +430,9 @@ impl<'de> Deserialize<'de> for CanonicalValue {
 /// Self-describing plugin invocation stored inside Genesis #0 `Constitution`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginSpec {
+    /// Registered plugin identifier (e.g. `"std.relative_majority"`, `"std.sanction"`).
     pub kind: String,
+    /// Canonical CBOR-encoded plugin configuration owned by `kind`.
     pub config: CanonicalBytes,
 }
 

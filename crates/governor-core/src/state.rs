@@ -1,4 +1,8 @@
-//! Pure deterministic governance `State`, `ProposalState`, `LeafState`, and `state_root_hash`.
+//! Pure deterministic event-sourced governance [`State`], proposal/leaf lifecycles, and [`State::state_root_hash`].
+//!
+//! Resolved proposals move into an immutable persistent ordered archive and are incrementally folded
+//! into [`State::resolved_proposals_digest`], keeping cloning and state-root hashing proportional to
+//! active state rather than lifetime history.
 
 use std::collections::btree_map::Iter as BTreeMapIter;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -33,17 +37,23 @@ pub const RESOLVED_PROPOSALS_DIGEST_DOMAIN: &[u8] = b"governor.resolved_proposal
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GovernanceMode {
+    /// Normal operation: agent commands, timers, and action dispatch run normally.
     #[default]
     Active,
+    /// Emergency pause: agent commands and proposal/juror expiry events are blocked until `EmergencyResume`.
     Paused,
 }
 
 /// Recorded ballot inside a `LeafState` (keyed by voter `AgentId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BallotRecord {
+    /// Discrete choice or structured ballot payload.
     pub value: BallotValue,
+    /// Optional validated, trimmed rationale.
     pub reason: Option<String>,
+    /// Unix timestamp (seconds) when the ballot was recorded.
     pub cast_at: i64,
+    /// Snapshotted voter weight applied to the leaf tally.
     pub weight: Weight,
 }
 
@@ -59,6 +69,7 @@ pub struct SortitionLeafState {
 /// Snapshotted voting state for a single leaf policy within a proposal stage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeafState {
+    /// Zero-based sequential stage index to which this leaf belongs.
     pub stage_idx: usize,
     /// Snapshotted eligible voter weights (immutable for non-sortition; 1-for-1 swappable for sortition).
     pub weights: BTreeMap<AgentId, Weight>,
@@ -76,7 +87,9 @@ pub struct LeafState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolvedOutcome {
+    /// All required policy stages passed and action execution succeeded.
     Passed,
+    /// Proposal failed voting, stage-open eligibility, or action execution.
     Failed(FailureOutcome),
 }
 
@@ -84,15 +97,21 @@ pub enum ResolvedOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalStatus {
+    /// Open and accepting ballots or stage transitions.
     Pending,
+    /// Permanently finalized and archived.
     Resolved {
+        /// Final pass/fail outcome.
         outcome: ResolvedOutcome,
+        /// Unix timestamp (seconds) of the resolving event.
         resolved_at: i64,
+        /// Ledger sequence number of the resolving event.
         resolved_seq: u64,
     },
 }
 
 impl ProposalStatus {
+    /// Returns `true` iff this proposal is [`ProposalStatus::Pending`].
     #[inline]
     pub const fn is_pending(&self) -> bool {
         matches!(self, Self::Pending)
@@ -102,19 +121,33 @@ impl ProposalStatus {
 /// Complete deterministic state of a governance proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalState {
+    /// Deterministic proposal identifier (`prop-<created_seq>`).
     pub id: ProposalId,
+    /// Active agent that submitted the proposal.
     pub proposer: AgentId,
+    /// Registered action type from [`Constitution::actions`].
     pub action_type: ActionType,
+    /// Validated typed action parameters.
     pub params: TypedParams,
+    /// Canonical BLAKE3 hash of `params`.
     pub params_hash: HashBytes,
+    /// Ledger sequence number of the creating `Proposal` event.
     pub created_seq: u64,
+    /// Creation timestamp (Unix seconds).
     pub created_at: i64,
+    /// Host-supplied 32-byte sortition seed (`Some` iff the action's policy uses sortition).
     pub sortition_seed: Option<HashBytes>,
+    /// Union of constitutional and action-module excluded voters for this proposal.
     pub excluded_voters: BTreeSet<AgentId>,
+    /// Zero-based index of the currently active stage (`0` for non-`Sequential` policies).
     pub active_stage: usize,
+    /// Unix timestamp (seconds) when `active_stage` opened.
     pub stage_opened_at: i64,
+    /// Unix timestamp (seconds) when `active_stage` expires (shifted forward on `EmergencyResume`).
     pub stage_expires_at: i64,
+    /// Snapshotted leaves across opened stages, keyed by auto-derived [`SubPolicyId`].
     pub leaves: BTreeMap<SubPolicyId, LeafState>,
+    /// Current lifecycle status (`Pending` or `Resolved`).
     pub status: ProposalStatus,
     /// Optional lightweight lineage link to a prior proposal (validated/tracked by proposal guards).
     pub supersedes: Option<ProposalId>,
@@ -234,9 +267,13 @@ struct StateRootPreimage<'a> {
 /// pending-proposal scans bounded by active state rather than total lifetime proposal history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// Sequence number of the last applied event (`0` after Genesis `#0`).
     pub last_seq: u64,
+    /// `event_hash` of the last applied event (`ZERO_HASH` before Genesis `#0`).
     pub head_hash: HashBytes,
+    /// Non-decreasing Unix timestamp (seconds) of the last applied event.
     pub last_timestamp: i64,
+    /// Current global governance mode (`Active` or `Paused`).
     pub mode: GovernanceMode,
     /// Timestamp when the current `EmergencyPause` began (used on `EmergencyResume` to shift
     /// pending proposal/juror deadlines forward by the pause duration).
@@ -244,10 +281,15 @@ pub struct State {
     #[serde(with = "opt_arc_constitution")]
     constitution: Option<Arc<Constitution>>,
     constitution_hash: Option<HashBytes>,
+    /// Live organizational graph of agents, groups, hierarchy, authority, and isolation edges.
     pub org_graph: OrgGraph,
+    /// Permanently revoked public keys (from `Expel`, `std.sanction`, or `RotateAgentKey`).
     pub revoked_pubkeys: BTreeSet<PublicKey>,
+    /// Last committed sequential nonce per [`EventAuthor`].
     pub author_nonces: BTreeMap<EventAuthor, u64>,
+    /// Rolling 64-entry FIFO of accepted `recent_checkpoint` hashes (bootstrapped with Genesis `#0`).
     pub recent_checkpoints: VecDeque<HashBytes>,
+    /// Sequential ID of the last committed `EventKind::Checkpoint` (`0` before any checkpoint).
     pub last_checkpoint_id: u64,
     /// Active `PENDING` proposals (mutable until resolved).
     pub pending_proposals: BTreeMap<ProposalId, ProposalState>,
@@ -258,6 +300,7 @@ pub struct State {
     resolved_proposals_digest: HashBytes,
     /// Rolling escalation timestamps per agent for the kernel escalation safety valve.
     pub escalation_history: BTreeMap<AgentId, Vec<i64>>,
+    /// Unacknowledged outbox action commands awaiting `EventKind::ActionOutcome`.
     pub pending_effects: BTreeMap<CommandId, PendingEffect>,
     /// Plugin-owned canonical CBOR state entries (used by `ActionModule`s and `ProposalGuard`s).
     pub module_state: BTreeMap<String, CanonicalBytes>,

@@ -1,14 +1,27 @@
-//! `governor-core` — Minimal, pure, deterministic, trait-driven operational self-governance kernel.
+//! Pure, deterministic, trait-driven operational self-governance kernel.
 //!
-//! Zero network, disk, system clock, ambient RNG, or floating-point arithmetic.
+//! `governor-core` performs no network, disk, system-clock, ambient-RNG, or floating-point operations.
+//! Concrete cryptography, voting rules, action handlers, weight resolvers, and admission guards are
+//! supplied through pluggable traits and pinned in [`Constitution::plugin_manifest`].
 //!
-//! Registry-driven two-stage transition API via [`GovernorEngine`]:
-//! - [`GovernorEngine::ingest`] validates a [`SignedCommand`], attaches server sequence/timestamp/`sortition_seed`
-//!   metadata outside the verbatim signed payload, and returns an [`Event`].
-//! - [`GovernorEngine::apply_event`] deterministically replays an [`Event`] against [`State`] (with no wall clock
-//!   or entropy), verifying plugin manifest compatibility, chain linkage, signatures, and all kernel + plugin
-//!   invariants, returning `(State, Vec<Effect>)`.
-//! - [`GovernorEngine::verify_event_chain`] replays and verifies a full linear ledger from Genesis #0.
+//! # Two-Stage Transition Model
+//! - [`GovernorEngine::ingest`] validates a [`SignedCommand`], binds sequence, timestamp, and any
+//!   host-supplied `sortition_seed` outside the verbatim signed payload, and returns an [`Event`].
+//! - [`GovernorEngine::apply_event`] deterministically replays an [`Event`] against [`State`] without
+//!   clock or entropy inputs, returning `(State, Vec<Effect>)`.
+//! - [`GovernorEngine::verify_event_chain`] replays and verifies a full linear ledger from Genesis `#0`.
+//!
+//! # Modules
+//! - [`engine`] — [`GovernorEngine`] transition pipeline and [`EngineBuilder`] registry.
+//! - [`state`] — Event-sourced [`State`], [`ProposalState`], [`LeafState`], and [`State::state_root_hash`].
+//! - [`constitution`] — Immutable Genesis `#0` [`Constitution`], defaults, and parameter schema validation.
+//! - [`graph`] — Organizational multigraph ([`OrgGraph`]), [`WeightResolver`], and deterministic sortition.
+//! - [`voting`] — Depth-bounded composable [`Policy`] trees and compound evaluation.
+//! - [`plugin`] — Extension traits: [`VotingRulePlugin`], [`ActionModule`], and [`ProposalGuard`].
+//! - [`crypto`] — Pluggable [`SignatureScheme`] trait, [`KeyRole`], and canonical signing preimages.
+//! - [`canonical`] — RFC 8949 §4.2 deterministic CBOR, BLAKE3 hashing, and float-free [`CanonicalValue`].
+//! - [`math`] — Exact fixed-point [`Weight`] and GCD-normalized [`Ratio`].
+//! - [`types`], [`payloads`], [`error`] — Core identifiers, wire envelopes, command payloads, and [`GovernorError`].
 
 pub mod canonical;
 pub mod constitution;

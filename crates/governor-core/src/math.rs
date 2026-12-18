@@ -1,6 +1,7 @@
-//! Exact fixed-point weights (`Weight`) and exact GCD-normalized rational numbers (`Ratio`).
+//! Exact fixed-point weights ([`Weight`]) and GCD-normalized rationals ([`Ratio`]).
 //!
-//! Zero floating-point arithmetic is used anywhere in `governor-core`.
+//! All tally, quorum, and threshold arithmetic uses checked `u64`/`u128` cross-multiplication
+//! with zero floating-point operations.
 
 use core::fmt;
 use serde::de::{self, MapAccess, Visitor};
@@ -15,7 +16,10 @@ use crate::error::GovernorError;
 /// Floating-point inputs are strictly rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
-pub struct Weight(pub u64);
+pub struct Weight(
+    /// Raw integer scaled by [`Weight::SCALE`] (`10^6`).
+    pub u64,
+);
 
 impl Weight {
     /// Fixed-point scaling factor (`10^6`).
