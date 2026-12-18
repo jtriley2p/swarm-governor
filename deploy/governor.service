@@ -1,0 +1,45 @@
+[Unit]
+Description=Swarm Governor MCP Governance Server
+Documentation=https://github.com/jtriley2p/swarm-governor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=governor
+Group=governor
+StateDirectory=governor
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/governor
+# Provide GOVERNOR_ADMIN_TOKEN via an environment file readable only by root/governor (0600)
+EnvironmentFile=-/etc/governor/governor.env
+Environment=GOVERNOR_LOG_FORMAT=json
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/governor serve \
+  --data-dir /var/lib/governor \
+  --bind 127.0.0.1:8787 \
+  --admin-bind 127.0.0.1:8788
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Systemd sandboxing & privilege reduction
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

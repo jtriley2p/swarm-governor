@@ -157,13 +157,13 @@
 <text x="32" y="566" class="h2">Pure Deterministic Kernel</text>
 <text x="424" y="566" text-anchor="end" class="eyebrow" fill="#54cbb9">ZERO I/O · CLOCK · FLOATS</text>
 <rect x="32" y="578" width="392" height="58" fill="#141110" stroke="#ece9e4" stroke-opacity="0.20" stroke-width="2" />
-<text x="42" y="595" class="code-bold" fill="#54cbb9">governor-core</text>
-<text x="144" y="595" class="subtle">Engine, State &amp; Invariants</text>
+<text x="42" y="595" class="code-bold" fill="#54cbb9">swarm-governor-core</text>
+<text x="188" y="595" class="subtle">Engine, State &amp; Invariants</text>
 <text x="42" y="612" class="muted">GovernorEngine · OrgGraph (5 invariants) · Policy trees (depth ≤ 2)</text>
 <text x="42" y="627" class="subtle">imbl archive · state_root_hash · RFC 8949 CBOR · BLAKE3 · Weight</text>
 <rect x="32" y="644" width="392" height="58" fill="#141110" stroke="#ece9e4" stroke-opacity="0.20" stroke-width="2" />
-<text x="42" y="661" class="code-bold" fill="#54cbb9">governor-std</text>
-<text x="136" y="661" class="subtle">Constitution-Pinned Plugins</text>
+<text x="42" y="661" class="code-bold" fill="#54cbb9">swarm-governor-std</text>
+<text x="182" y="661" class="subtle">Constitution-Pinned Plugins</text>
 <text x="42" y="678" class="muted">ML-DSA-65 · SLH-DSA-128s · ECDSA P-384 · 4 voting rules</text>
 <text x="42" y="693" class="subtle">5 action modules · 3 proposal guards · authority_over weights</text>
 <rect x="454" y="544" width="210" height="170" fill="#221f1d" stroke="#4d8bce" stroke-width="2" />

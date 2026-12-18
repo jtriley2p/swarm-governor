@@ -1,6 +1,6 @@
 # Swarm Governor MCP Server
 
-`governor` (`crates/governor-mcp`) is an authenticated MCP governance server, local signing proxy/daemon, persistent SQLite ledger, and offline auditor supporting post-quantum signatures (`ML-DSA-65` / `SLH-DSA`) and lightweight `ECDSA P-384` (`secp384r1` + SHA-384).
+`governor` (`crates/swarm-governor-mcp`) is an authenticated MCP governance server, local signing proxy/daemon, persistent SQLite ledger, and offline auditor supporting post-quantum signatures (`ML-DSA-65` / `SLH-DSA`) and lightweight `ECDSA P-384` (`secp384r1` + SHA-384).
 
 **Security model:** Agents never see private keys, nonces, or raw ledger sequence/checkpoint metadata (`seq`, `covers_seq`, `resolved_seq`; note `proposal_id` is derived as `prop-<seq>`). Every agent connects through a host-side signer (`governor proxy` or `governor signer`) that binds the agent's identity at the transport boundary, authenticates via cryptographic challenge-response, signs mutations (`gov_propose`, `gov_vote`, `gov_escalate`), and verifies server checkpoints locally.
 
@@ -8,7 +8,7 @@
 
 ### Build
 ```bash
-cargo build --release -p governor-mcp
+cargo build --release -p swarm-governor-mcp
 # Binary: target/release/governor
 ```
 
@@ -37,8 +37,8 @@ To initialize without starting the server, use `governor init --constitution con
 Swarm Governor splits untrusted agent execution, host-side signing, runtime I/O, and deterministic governance state into explicit trust boundaries:
 
 - **Host signing boundary (`governor proxy` / `governor signer`):** LLM agents sit outside the signing boundary and never touch private keys, nonces, or raw ledger sequence numbers. The host-side signer binds each agent's transport identity (`stdio`, per-agent Unix socket, or localhost bearer HTTP), performs challenge-response authentication, wraps mutations in canonical `SignedCommand` envelopes, and monotonically verifies server checkpoints against the pinned `server_pubkey`.
-- **Runtime & serialized commit pipeline (`crates/governor-mcp`):** `GovernorRuntime` separates the agent-facing MCP router (`:8787`, with live role/status gating and secret-ballot redaction) from the operator/auditor API (`:8788`, bearer-authenticated REST + SSE stream, optional `web/` admin SPA, and `HumanRoot`-signed commands). Every state mutation flows through a cancel-safe `commit_lock` pipeline (`engine.ingest` → atomic SQLite WAL append → `engine.apply_event`) that releases the lock before external I/O. Confined read-only evidence fetching, background scheduling (suspensions, juror swaps, expirations, checkpoints), and at-least-once signed effect dispatch (`DispatchProof` + `X-Governor-Command-Id`) run around that core.
-- **Pure deterministic kernel (`crates/governor-core` + `crates/governor-std`):** All state transitions execute in a pure, float-free kernel with zero disk, network, system-clock, or ambient-RNG access. Events are canonical RFC 8949 CBOR chained with BLAKE3, governing an `OrgGraph` (with 5 structural invariants), composable depth-bounded voting policies, incremental `state_root_hash`, and constitution-pinned plugins (`ML-DSA-65`, `SLH-DSA-128s`, `ECDSA P-384`, voting rules, action modules, and proposal guards).
+- **Runtime & serialized commit pipeline (`crates/swarm-governor-mcp`):** `GovernorRuntime` separates the agent-facing MCP router (`:8787`, with live role/status gating and secret-ballot redaction) from the operator/auditor API (`:8788`, bearer-authenticated REST + SSE stream, optional `web/` admin SPA, and `HumanRoot`-signed commands). Every state mutation flows through a cancel-safe `commit_lock` pipeline (`engine.ingest` → atomic SQLite WAL append → `engine.apply_event`) that releases the lock before external I/O. Confined read-only evidence fetching, background scheduling (suspensions, juror swaps, expirations, checkpoints), and at-least-once signed effect dispatch (`DispatchProof` + `X-Governor-Command-Id`) run around that core.
+- **Pure deterministic kernel (`crates/swarm-governor-core` + `crates/swarm-governor-std`):** All state transitions execute in a pure, float-free kernel with zero disk, network, system-clock, or ambient-RNG access. Events are canonical RFC 8949 CBOR chained with BLAKE3, governing an `OrgGraph` (with 5 structural invariants), composable depth-bounded voting policies, incremental `state_root_hash`, and constitution-pinned plugins (`ML-DSA-65`, `SLH-DSA-128s`, `ECDSA P-384`, voting rules, action modules, and proposal guards).
 - **Durable ledger & offline verification:** SQLite WAL stores the hash-chained `events` log alongside `staged_outcomes`, `human_alerts`, and `revocation_receipts`. Any auditor can run `governor verify` read-only against the database to deterministically replay and verify the full chain from Genesis `#0`.
 
 ## Connecting Agents
@@ -88,7 +88,7 @@ Tool visibility is dynamically filtered per agent by live `OrgGraph` role and st
 | --- | --- | --- | --- | --- |
 | `gov_status` | Active & Suspended | — | — | Role-scoped, secret-ballot-redacted status: `governor_health`, `my_pending_votes` (with `allowed_choices`, `ballot_schema`, `requires_reason_for`), `my_completed_votes`, redacted `proposals`, `module_views`, `protected_rules`, `registered_actions`. |
 | `gov_propose` | Active proposers | `action_type`, `params` | `supersedes` | Submit a proposal matching the action's `params_schema`. Never auto-casts a ballot. |
-| `gov_vote` | Active voters / seated jurors | `proposal_id`, `choice` | `sub_policy_id`, `reason` | Cast a discrete string choice or float-free structured JSON ballot. `sub_policy_id` is required only if eligible in >=2 concurrent leaves; `reason` is required for choices in `requires_reason_for`. |
+| `gov_vote` | Active voters / seated jurors | `proposal_id`, `choice` | `sub_policy_id`, `reason`, `params_hash` | Cast a discrete string choice or float-free structured JSON ballot. `sub_policy_id` is required only if eligible in >=2 concurrent leaves; `reason` is required for choices in `requires_reason_for`; optional `params_hash` binds the ballot to the reviewed proposal parameters. |
 | `gov_fetch_evidence` | Active voters (if evidence source is configured) | `proposal_id`, `digest` | — | Fetch digest-verified (`BLAKE3`/`SHA-256`) read-only evidence for a `PENDING` proposal you are eligible to vote on. Returned in untrusted-data framing. |
 | `gov_escalate` | Active (when `always_allow_human_escalation: true`) | `summary` | `severity` (`low`\|`medium`\|`high`\|`critical`, default `high`), `evidence_refs` | Alert human operators directly (subject to `escalation_rate_limit`). |
 
@@ -100,10 +100,10 @@ Tool visibility is dynamically filtered per agent by live `OrgGraph` role and st
 
 ## Configuring `constitution.yaml`
 
-See the starter template at [`crates/governor-mcp/templates/constitution.yaml`](crates/governor-mcp/templates/constitution.yaml). Key authoring rules:
+See the starter template at [`crates/swarm-governor-mcp/templates/constitution.yaml`](crates/swarm-governor-mcp/templates/constitution.yaml). Key authoring rules:
 - **No bare floats:** IEEE-754 float literals are rejected; quote decimals and ratios (e.g., `"2/3"`, `"10.0"`).
 - **Key minting & signature suites:** Omit pubkeys (or set them to `"auto"`) to auto-generate keys during `init`, or supply hex pubkeys from `governor keygen`. Set `signature_suite: ecdsa-p384` (default: `pqc`) at the top level of `constitution.yaml` to mint lightweight NIST P-384 ECDSA keys across all roles, or override individual keys with `<alg>:auto` / `<alg>:<hex>` (e.g., `ecdsa-p384:auto`, `ml-dsa-65:<hex>`, `slh-dsa:<hex>`).
-- **Built-in `governor-std` plugins** ([`crates/governor-std/src/lib.rs`](crates/governor-std/src/lib.rs)):
+- **Built-in `swarm-governor-std` plugins** ([`crates/swarm-governor-std/src/lib.rs`](crates/swarm-governor-std/src/lib.rs)):
   - **Voting rules:** `std.relative_majority`, `std.absolute_threshold`, `std.consensus`, `std.sociocracy`
   - **Action modules:** `std.sanction`, `std.register_agent`, `std.escalate`, `std.typed_kv`, `std.external_handler`
   - **Proposal guards:** `std.active_proposal_cap`, `std.dedup_key`, `std.cooldown_and_revisions`
@@ -126,7 +126,9 @@ Opening a writable ledger automatically adds the SQLite `staged_outcomes` table.
 
 ### Admin / Auditor HTTP API (`--admin-bind`, default `127.0.0.1:8788`)
 Set `--admin-token <token>` or `GOVERNOR_ADMIN_TOKEN` (required if binding non-loopback) and pass `Authorization: Bearer <token>`:
+- `GET /livez`, `GET /readyz` — unauthenticated liveness & readiness probes (return minimal status only)
 - `GET /admin/health` — mode, head hash, state root, counts
+- `GET /admin/metrics` — Prometheus (`0.0.4`) runtime counters & live state gauges
 - `GET /admin/analytics?window=24h` — decision flow, outcomes, latency, participation and jury health
 - `GET /admin/proposals?status=pending&order=deadline` — soonest deadlines first. Pass `next_cursor` as `cursor` for the next page. Omitting `order` keeps newest-first ordering.
 - `GET /admin/events` — full ledger event stream (with canonical CBOR hex)
@@ -182,11 +184,12 @@ governor keygen --id root_1   --alg slh-dsa    --keys-dir .governor/keys
 | `governor init --write-template <path>` | Write starter `constitution.yaml`. |
 | `governor init --constitution <path>` | Compile constitution, mint keys, sign Genesis `#0`, emit manifests. |
 | `governor up --constitution <path> [--with-signer]` | Initialize (if needed) and start agent/admin servers (+ optional signer). |
-| `governor serve [--checkpoint-every 50] [--checkpoint-interval-secs 60]` | Run agent MCP server (`:8787`), admin API (`:8788`), scheduler, and dispatcher. |
+| `governor serve [--checkpoint-every 50] [--checkpoint-interval-secs 60] [--max-concurrent-dispatches 32]` | Run agent MCP server (`:8787`), admin API (`:8788`), scheduler, and dispatcher (pass `--log-format json` for structured logs). |
 | `governor proxy --agent <id> --keys-dir <dir> --server-pubkey-file <path>` | Single-agent `stdio` MCP signing proxy. |
 | `governor signer --manifest <path> --keys-dir <dir>` | Multi-agent Unix socket + localhost bearer-token HTTP signer (`:8789`). |
 | `governor keygen --id <id> [--alg ml-dsa-65\|slh-dsa\|ecdsa-p384] [--role agent\|root]` | Generate a keypair into `--keys-dir`. |
 | `governor verify [--ledger <path> \| --data-dir .governor]` | Offline full hash-chain, PQC signature, and state-root audit. |
+| `governor backup [--ledger <path> \| --data-dir .governor] --out <path>` | Create a consistent online single-file SQLite snapshot (`VACUUM INTO`). |
 
 ## Verification
 

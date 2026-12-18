@@ -186,7 +186,7 @@ export function computeGroupDescendants(
 
 /**
  * Computes full constitutional Isolation Focus context for `selectedGroupId`, matching
- * `governor-core::OrgGraph::validate` transitive disjointness semantics.
+ * `swarm-governor-core::OrgGraph::validate` transitive disjointness semantics.
  */
 export function computeIsolationAnalysis(
   selectedGroupId: string,

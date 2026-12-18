@@ -9,11 +9,11 @@ paths = [m["executable"] for m in map(json.loads,sys.stdin)
 assert len(paths)==1, paths
 print(paths[0])'
 }
-kernel=$(bench_binary kernel -p governor-core --features allocation-stats)
+kernel=$(bench_binary kernel -p swarm-governor-core --features allocation-stats)
 for size in 1000 10000 100000; do
     ARCHIVE_SIZE=$size /usr/bin/time -f '%M KiB' "$kernel"
 done
-bin=$(bench_binary runtime -p governor-mcp)
+bin=$(bench_binary runtime -p swarm-governor-mcp)
 while read -r workload size variant; do
     echo "$workload $size $variant"
     SCALE_CASE=$workload SIZE=$size VARIANT=$variant /usr/bin/time -f '%M KiB' "$bin"

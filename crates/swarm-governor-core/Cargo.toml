@@ -1,0 +1,37 @@
+[package]
+name = "swarm-governor-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["cryptography", "algorithms"]
+documentation = "https://docs.rs/swarm-governor-core"
+description = "Pure, deterministic operational self-governance core for AI agent swarms."
+
+[features]
+default = []
+test-utils = []
+allocation-stats = []
+
+[dependencies]
+blake3.workspace = true
+ciborium.workspace = true
+imbl = "7.1.0"
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+stats_alloc = "0.1.10"
+swarm-governor-core = { path = ".", features = ["test-utils"] }
+
+[[bench]]
+name = "kernel"
+harness = false

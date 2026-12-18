@@ -1,0 +1,34 @@
+[package]
+name = "swarm-governor-std"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["cryptography", "algorithms"]
+documentation = "https://docs.rs/swarm-governor-std"
+description = "Standard library of deterministic governance plugins (signature schemes, voting rules, action modules, weight resolvers, and proposal guards) for swarm-governor-core."
+
+[features]
+default = ["pqc", "ecdsa-p384"]
+pqc = ["dep:ml-dsa", "dep:slh-dsa"]
+ecdsa-p384 = ["dep:p384"]
+
+[dependencies]
+ml-dsa = { workspace = true, default-features = false, features = ["alloc"], optional = true }
+p384 = { workspace = true, default-features = false, features = ["ecdsa", "alloc"], optional = true }
+serde.workspace = true
+slh-dsa = { workspace = true, optional = true }
+swarm-governor-core.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+swarm-governor-core = { workspace = true, features = ["test-utils"] }
+
+[[bench]]
+name = "plugins"
+harness = false
