@@ -60,12 +60,7 @@ describe("orgTopology graph semantics", () => {
   it("computes transitive isolation focus matching OrgGraph::validate semantics", () => {
     // Selecting `alpha_pod` (child of `ops_division`) must flag both `independent_jury` AND `sub_jury`
     // as transitively isolated because `ops_division` is isolated from `independent_jury`.
-    const analysis = computeIsolationAnalysis(
-      "alpha_pod",
-      ALL_GROUPS,
-      SUB_GROUP_OF,
-      ISOLATED_FROM,
-    );
+    const analysis = computeIsolationAnalysis("alpha_pod", ALL_GROUPS, SUB_GROUP_OF, ISOLATED_FROM);
 
     expect(Array.from(analysis.ancestors).sort()).toEqual(["executive_council", "ops_division"]);
     expect(Array.from(analysis.descendants)).toEqual([]);
@@ -155,7 +150,12 @@ describe("orgTopology graph semantics", () => {
     }));
 
     const run1 = await computeOrgDagLayout(groups, SUB_GROUP_OF, "TB", true);
-    const run2 = await computeOrgDagLayout([...groups].reverse(), [...SUB_GROUP_OF].reverse(), "TB", true);
+    const run2 = await computeOrgDagLayout(
+      [...groups].reverse(),
+      [...SUB_GROUP_OF].reverse(),
+      "TB",
+      true,
+    );
 
     expect(run1.size).toBe(ALL_GROUPS.length + 1);
     expect(run1.has(ALL_ACTIVE_GROUP_ID)).toBe(true);
@@ -331,7 +331,11 @@ describe("orgTopology graph semantics", () => {
     expect(bez.labelX).toBeGreaterThan(200);
     expect(bez.labelX).toBeLessThan(400);
 
-    const layered = computeLayeredHierarchyPath(center, { x: 0, y: 300, width: 200, height: 100 }, "TB");
+    const layered = computeLayeredHierarchyPath(
+      center,
+      { x: 0, y: 300, width: 200, height: 100 },
+      "TB",
+    );
     expect(layered.path.startsWith("M 100.0 100.0 C ")).toBe(true);
 
     const bowed = computeBowedEdgePath(center, { x: 400, y: 0, width: 200, height: 100 }, 40);
@@ -529,7 +533,12 @@ describe("orgTopology graph semantics", () => {
     expect(containment.overflowSubGroupEdges.length).toBe(1);
 
     // Compound ELK layout must include every group including the cycle and its descendant leaf.
-    const compoundPos = await computeMembershipCompoundLayout(cycleGroups, cyclicEdges, "TB", false);
+    const compoundPos = await computeMembershipCompoundLayout(
+      cycleGroups,
+      cyclicEdges,
+      "TB",
+      false,
+    );
     expect(compoundPos.size).toBe(cycleGroups.length);
     for (const g of cycleGroups) {
       expect(compoundPos.has(g.id)).toBe(true);

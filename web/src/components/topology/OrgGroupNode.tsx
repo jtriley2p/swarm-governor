@@ -1,9 +1,6 @@
 import { memo } from "react";
 import type { GroupKind, GroupSummary } from "../../api/types";
-import type {
-  AggregatedAgentOverrides,
-  IsolationZoneDescriptor,
-} from "../../lib/orgTopology";
+import type { AggregatedAgentOverrides, IsolationZoneDescriptor } from "../../lib/orgTopology";
 import { FlintIcon } from "../FlintIcon";
 
 export type FocusRole =
@@ -289,8 +286,7 @@ function OrgGroupContainerComponent({
   const strikeHeat = strikeHeatLabel(group.counts.total_strikes);
   const activeProposals = group.active_proposal_count ?? 0;
   const focusCls = getFocusClasses(focusRole, selected);
-  const surfaceBg =
-    depth === 0 ? "bg-[var(--color-bg-canvas)]" : "bg-[var(--color-bg-surface)]";
+  const surfaceBg = depth === 0 ? "bg-[var(--color-bg-canvas)]" : "bg-[var(--color-bg-surface)]";
 
   return (
     <div
@@ -424,8 +420,8 @@ function IsolationZoneFrameComponent({
         </div>
 
         <div className="flint-code shrink-0 text-[var(--color-text-subtle)]">
-          {descriptor.groupIds.length}{" "}
-          {descriptor.groupIds.length === 1 ? "group" : "groups"} · {activeAgents} act
+          {descriptor.groupIds.length} {descriptor.groupIds.length === 1 ? "group" : "groups"} ·{" "}
+          {activeAgents} act
         </div>
       </div>
     </div>

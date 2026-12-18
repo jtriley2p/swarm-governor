@@ -105,10 +105,7 @@ interface ParsedSseFrame {
   data: string;
 }
 
-export function parseSseChunk(
-  buffer: string,
-  onFrame: (frame: ParsedSseFrame) => void,
-): string {
+export function parseSseChunk(buffer: string, onFrame: (frame: ParsedSseFrame) => void): string {
   // Defer normalizing a single trailing `\r` (not `\r\r`) so a CRLF (`\r\n`) split across
   // stream chunks is never converted to `\n\n` (which would prematurely split a frame or drop `id:`).
   const deferTrailingCr = buffer.endsWith("\r") && !buffer.endsWith("\r\r");

@@ -102,9 +102,7 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
               seq #{seq}
             </span>
             {badge && <span className={badge.className}>{badge.label}</span>}
-            {ev?.proposal_id && (
-              <span className="flint-badge">{ev.proposal_id}</span>
-            )}
+            {ev?.proposal_id && <span className="flint-badge">{ev.proposal_id}</span>}
           </div>
           <button
             type="button"
@@ -183,7 +181,9 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
               <div className="flint-sunken grid grid-cols-2 gap-[var(--space-4)] p-[var(--space-4)]">
                 <div>
                   <div className="flint-eyebrow text-[var(--color-text-subtle)]">Author</div>
-                  <div className="flint-code mt-1 text-[var(--color-text-default)]">{ev.author}</div>
+                  <div className="flint-code mt-1 text-[var(--color-text-default)]">
+                    {ev.author}
+                  </div>
                 </div>
                 <div>
                   <div className="flint-eyebrow text-[var(--color-text-subtle)]">Timestamp UTC</div>

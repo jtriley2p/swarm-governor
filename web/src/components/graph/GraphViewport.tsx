@@ -275,53 +275,46 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       [syncMinimap],
     );
 
-    const animateZoomTo = useCallback(
-      (target: ZoomTransform, durationMs = 240) => {
-        const el = containerRef.current;
-        const zb = zoomBehaviorRef.current;
-        if (!el || !zb) return;
+    const animateZoomTo = useCallback((target: ZoomTransform, durationMs = 240) => {
+      const el = containerRef.current;
+      const zb = zoomBehaviorRef.current;
+      if (!el || !zb) return;
 
-        if (zoomAnimFrameRef.current !== null) {
-          cancelAnimationFrame(zoomAnimFrameRef.current);
+      if (zoomAnimFrameRef.current !== null) {
+        cancelAnimationFrame(zoomAnimFrameRef.current);
+        zoomAnimFrameRef.current = null;
+      }
+
+      if (durationMs <= 0) {
+        select(el).call(zb.transform, target);
+        return;
+      }
+
+      const start = zoomTransformRef.current;
+      const t0 = performance.now();
+      const step = (now: number) => {
+        const raw = Math.min(1, (now - t0) / durationMs);
+        const ease = 1 - Math.pow(1 - raw, 3);
+        const next = zoomIdentity
+          .translate(start.x + (target.x - start.x) * ease, start.y + (target.y - start.y) * ease)
+          .scale(start.k + (target.k - start.k) * ease);
+        select(el).call(zb.transform, next);
+        if (raw < 1) {
+          zoomAnimFrameRef.current = requestAnimationFrame(step);
+        } else {
           zoomAnimFrameRef.current = null;
         }
-
-        if (durationMs <= 0) {
-          select(el).call(zb.transform, target);
-          return;
-        }
-
-        const start = zoomTransformRef.current;
-        const t0 = performance.now();
-        const step = (now: number) => {
-          const raw = Math.min(1, (now - t0) / durationMs);
-          const ease = 1 - Math.pow(1 - raw, 3);
-          const next = zoomIdentity
-            .translate(start.x + (target.x - start.x) * ease, start.y + (target.y - start.y) * ease)
-            .scale(start.k + (target.k - start.k) * ease);
-          select(el).call(zb.transform, next);
-          if (raw < 1) {
-            zoomAnimFrameRef.current = requestAnimationFrame(step);
-          } else {
-            zoomAnimFrameRef.current = null;
-          }
-        };
-        zoomAnimFrameRef.current = requestAnimationFrame(step);
-      },
-      [],
-    );
+      };
+      zoomAnimFrameRef.current = requestAnimationFrame(step);
+    }, []);
 
     const fitToContent = useCallback(
       (durationMs = 240) => {
         const el = containerRef.current;
         const posMap =
-          targetPositionsRef.current.size > 0
-            ? targetPositionsRef.current
-            : positionsRef.current;
+          targetPositionsRef.current.size > 0 ? targetPositionsRef.current : positionsRef.current;
         const zMap =
-          targetZoneBoxesRef.current.size > 0
-            ? targetZoneBoxesRef.current
-            : zoneBoxesRef.current;
+          targetZoneBoxesRef.current.size > 0 ? targetZoneBoxesRef.current : zoneBoxesRef.current;
         if (!el || (posMap.size === 0 && zMap.size === 0)) return;
 
         const rect = el.getBoundingClientRect();
@@ -658,10 +651,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         />
 
         {/* Transformed World Container */}
-        <div
-          ref={worldRef}
-          className="absolute left-0 top-0 origin-top-left will-change-transform"
-        >
+        <div ref={worldRef} className="absolute left-0 top-0 origin-top-left will-change-transform">
           {/* Backdrop Isolation Zone Frames (z-0) */}
           {zones.map((zone) => (
             <div
@@ -897,7 +887,9 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
                   }}
                   rx={0}
                   fill="none"
-                  stroke={z.isUnconstrained ? "var(--color-border-default)" : "var(--color-status-danger)"}
+                  stroke={
+                    z.isUnconstrained ? "var(--color-border-default)" : "var(--color-status-danger)"
+                  }
                   strokeDasharray="3 2"
                   strokeWidth={1}
                 />

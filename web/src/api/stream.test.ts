@@ -1,7 +1,13 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { committedQueryKeys } from "./stream";
 import { describe, expect, test } from "bun:test";
-import { ApiError, buildAdminUrl, buildAuthHeaders, validateAdminToken, validateBaseUrl } from "./client";
+import {
+  ApiError,
+  buildAdminUrl,
+  buildAuthHeaders,
+  validateAdminToken,
+  validateBaseUrl,
+} from "./client";
 import {
   isEventStreamContentType,
   isValidSseEventId,
@@ -80,7 +86,14 @@ describe("Phase 1 web API client & SSE parser", () => {
     expect(buildAuthHeaders("  tok_abc  ")).toEqual({ Authorization: "Bearer tok_abc" });
     expect(buildAuthHeaders("")).toEqual({});
 
-    for (const bad of ["tok\nEvil: 1", "tok\r\n", "tok with space", "tok\x00null", "toké", "tok🔑"]) {
+    for (const bad of [
+      "tok\nEvil: 1",
+      "tok\r\n",
+      "tok with space",
+      "tok\x00null",
+      "toké",
+      "tok🔑",
+    ]) {
       const res = validateAdminToken(bad);
       expect(res.ok).toBe(false);
       expect(() => buildAuthHeaders(bad)).toThrow(ApiError);
@@ -277,7 +290,9 @@ describe("Phase 1 web API client & SSE parser", () => {
     expect(parseAdminStreamFrame('{"type":"sync"}')).toBeNull();
     expect(parseAdminStreamFrame('{"type":"resync_required","last_seq":"nope"}')).toBeNull();
     expect(parseAdminStreamFrame('{"type":"human_alert"}')).toBeNull();
-    expect(parseAdminStreamFrame('{"type":"human_alert","alert":{"id":"toString","code":"x"}}')).toBeNull();
+    expect(
+      parseAdminStreamFrame('{"type":"human_alert","alert":{"id":"toString","code":"x"}}'),
+    ).toBeNull();
     expect(parseAdminStreamFrame('{"type":"revocation"}')).toBeNull();
     expect(parseAdminStreamFrame('{"type":"unknown_event"}')).toBeNull();
     expect(
@@ -326,9 +341,7 @@ describe("Phase 1 web API client & SSE parser", () => {
       parseAdminStreamFrame('{"type":"effect_status","command_id":"c1","status":"ok"}'),
     ).toBeNull();
     expect(
-      parseAdminStreamFrame(
-        '{"type":"event_committed","seq":1,"kind":"vote","author":"a1"}',
-      ),
+      parseAdminStreamFrame('{"type":"event_committed","seq":1,"kind":"vote","author":"a1"}'),
     ).not.toBeNull();
     expect(
       parseAdminStreamFrame('{"type":"checkpoint","seq":2,"checkpoint_id":1,"covers_seq":2}'),
@@ -384,9 +397,11 @@ test("a sanction finalized at expiry refreshes active organization and agent vie
   await Promise.all(views.map(({ observer }) => observer.refetch()));
   // With early finalization off the vote doesn't change status. Only expiry does.
   suspended = true;
-  await Promise.all(committedQueryKeys("proposal_expired").map((key) =>
-    client.invalidateQueries({ queryKey: [key] })
-  ));
+  await Promise.all(
+    committedQueryKeys("proposal_expired").map((key) =>
+      client.invalidateQueries({ queryKey: [key] }),
+    ),
+  );
   for (const { observer, unsubscribe } of views) {
     expect(observer.getCurrentResult().data).toBe(true);
     unsubscribe();

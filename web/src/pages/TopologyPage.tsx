@@ -108,15 +108,11 @@ export function TopologyPage() {
   }, [agentOverridesByTarget]);
 
   const consolidatedGroupAuth = useMemo(
-    () =>
-      org ? consolidateGroupAuthorityEdges(filteredAuthority, org.sub_group_of) : [],
+    () => (org ? consolidateGroupAuthorityEdges(filteredAuthority, org.sub_group_of) : []),
     [org, filteredAuthority],
   );
 
-  const concreteGroupIds = useMemo(
-    () => (org ? org.groups.map((g) => g.id) : []),
-    [org],
-  );
+  const concreteGroupIds = useMemo(() => (org ? org.groups.map((g) => g.id) : []), [org]);
 
   const membershipContainment = useMemo(
     () => (org ? extractMembershipContainment(org.groups, org.sub_group_of) : null),
@@ -442,12 +438,9 @@ export function TopologyPage() {
     const list: GraphViewportEdge[] = [];
     const groupSet = new Set(concreteGroupIds);
     const isEdgesMode = topology.frameMode === "edges";
-    const layeredDir =
-      isEdgesMode && topology.layoutMode !== "force" ? topology.layoutMode : null;
-    const hierarchyLayeredDir =
-      topology.layoutFocusEdge === "hierarchy" ? layeredDir : null;
-    const authorityLayeredDir =
-      topology.layoutFocusEdge === "authority" ? layeredDir : null;
+    const layeredDir = isEdgesMode && topology.layoutMode !== "force" ? topology.layoutMode : null;
+    const hierarchyLayeredDir = topology.layoutFocusEdge === "hierarchy" ? layeredDir : null;
+    const authorityLayeredDir = topology.layoutFocusEdge === "authority" ? layeredDir : null;
 
     // 1. Membership (`SubGroupOf`) edges.
     // In `Frame: Membership` mode, primary edges are shown by physical containment; only
@@ -501,8 +494,7 @@ export function TopologyPage() {
           strokeDasharray: hasExactScope ? undefined : "4 4",
           opacity: dimmed ? 0.16 : hasExactScope ? 0.96 : 0.78,
           markerEndId: "gv-arrow-authority",
-          layeredDirection:
-            authorityLayeredDir && !item.hasReverse ? authorityLayeredDir : null,
+          layeredDirection: authorityLayeredDir && !item.hasReverse ? authorityLayeredDir : null,
           bowPx: item.hasReverse
             ? 54
             : !authorityLayeredDir && item.overlapsSubGroup && topology.frameMode !== "membership"
@@ -540,8 +532,7 @@ export function TopologyPage() {
     // 3. Isolation (`IsolatedFrom`) dashed firewall edges.
     // In `Frame: Isolation` mode, zone walls carry the firewall by default; implicated edges
     // still surface on selection so you can trace exact constitutional rules.
-    const showAllIsoEdges =
-      topology.frameMode !== "isolation" && topology.showIsolationLayer;
+    const showAllIsoEdges = topology.frameMode !== "isolation" && topology.showIsolationLayer;
     if (showAllIsoEdges || isolationAnalysis !== null) {
       const showLabelsByDefault = org.isolated_from.length <= 8;
       for (const [a, b] of org.isolated_from) {
@@ -774,9 +765,7 @@ export function TopologyPage() {
           <div className="flex flex-wrap items-center justify-end gap-[var(--space-2)]">
             <button
               type="button"
-              onClick={() =>
-                setTopologyState({ showHierarchyLayer: !topology.showHierarchyLayer })
-              }
+              onClick={() => setTopologyState({ showHierarchyLayer: !topology.showHierarchyLayer })}
               className={`flint-btn-secondary ${
                 topology.showHierarchyLayer
                   ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
@@ -788,9 +777,7 @@ export function TopologyPage() {
 
             <button
               type="button"
-              onClick={() =>
-                setTopologyState({ showAuthorityLayer: !topology.showAuthorityLayer })
-              }
+              onClick={() => setTopologyState({ showAuthorityLayer: !topology.showAuthorityLayer })}
               className={`flint-btn-secondary ${
                 topology.showAuthorityLayer
                   ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"
@@ -805,9 +792,7 @@ export function TopologyPage() {
 
             <button
               type="button"
-              onClick={() =>
-                setTopologyState({ showIsolationLayer: !topology.showIsolationLayer })
-              }
+              onClick={() => setTopologyState({ showIsolationLayer: !topology.showIsolationLayer })}
               className={`flint-btn-secondary ${
                 topology.showIsolationLayer
                   ? "!border-[var(--color-status-danger)] !bg-[var(--color-status-danger-tint)] !text-[var(--color-status-danger)]"
@@ -820,9 +805,7 @@ export function TopologyPage() {
 
             <button
               type="button"
-              onClick={() =>
-                setTopologyState({ showAllActiveNode: !topology.showAllActiveNode })
-              }
+              onClick={() => setTopologyState({ showAllActiveNode: !topology.showAllActiveNode })}
               className={`flint-btn-secondary ${
                 topology.showAllActiveNode
                   ? "!border-[var(--color-border-bright)] !bg-[var(--color-bg-active)]"

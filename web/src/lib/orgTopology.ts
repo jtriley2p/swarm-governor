@@ -217,7 +217,12 @@ export function computeIsolationAnalysis(
     } else if (b === selectedGroupId) {
       directlyIsolated.add(a);
       implicatedPairKeys.add(canonicalPairKey(a, b));
-    } else if (ancWithSelf.has(a) || ancWithSelf.has(b) || descWithSelf.has(a) || descWithSelf.has(b)) {
+    } else if (
+      ancWithSelf.has(a) ||
+      ancWithSelf.has(b) ||
+      descWithSelf.has(a) ||
+      descWithSelf.has(b)
+    ) {
       implicatedPairKeys.add(canonicalPairKey(a, b));
     }
   }
@@ -271,9 +276,7 @@ export function filterAuthorityEdges(
     return edges.map((e) => ({ ...e, matchKind: "all" }));
   }
   if (scopeFilter === "__unscoped__") {
-    return edges
-      .filter((e) => e.scope === null)
-      .map((e) => ({ ...e, matchKind: "exact" }));
+    return edges.filter((e) => e.scope === null).map((e) => ({ ...e, matchKind: "exact" }));
   }
   return edges
     .filter((e) => e.scope === null || e.scope === scopeFilter)
@@ -349,9 +352,7 @@ export function consolidateGroupAuthorityEdges(
   return sortedKeys.map((key) => {
     const list = byPair.get(key)!;
     list.sort(
-      (a, b) =>
-        b.weight_raw - a.weight_raw ||
-        (a.scope ?? "").localeCompare(b.scope ?? ""),
+      (a, b) => b.weight_raw - a.weight_raw || (a.scope ?? "").localeCompare(b.scope ?? ""),
     );
     const source = list[0].source.id;
     const target = list[0].target;
@@ -544,8 +545,7 @@ export function computeIsolationZoneDescriptors(
     lanes[laneIdx].push(g.id);
   }
 
-  const zoneLetter = (idx: number) =>
-    idx < 26 ? String.fromCharCode(65 + idx) : String(idx + 1);
+  const zoneLetter = (idx: number) => (idx < 26 ? String.fromCharCode(65 + idx) : String(idx + 1));
 
   const zones: IsolationZoneDescriptor[] = lanes.map((memberIds, idx) => {
     const sortedMembers = [...memberIds].sort((a, b) => a.localeCompare(b));
@@ -799,12 +799,7 @@ export function computeIsolationZonesLayout(
   // Compute each zone's internal local card layout first.
   const measured = descriptors.map((desc) => {
     const count = desc.groupIds.length;
-    const cols =
-      direction === "TB"
-        ? Math.min(count, count > 4 ? 3 : count)
-        : count > 3
-          ? 2
-          : 1;
+    const cols = direction === "TB" ? Math.min(count, count > 4 ? 3 : count) : count > 3 ? 2 : 1;
     const rows = Math.max(1, Math.ceil(count / Math.max(1, cols)));
     const innerW = cols * GROUP_NODE_WIDTH + Math.max(0, cols - 1) * innerGapX;
     const innerH = rows * GROUP_NODE_HEIGHT + Math.max(0, rows - 1) * innerGapY;
@@ -945,8 +940,7 @@ function computeIsolationPartitionLayout(
   if (direction === "TB") {
     let cursorY = 24;
     for (const lane of lanes) {
-      const totalW =
-        lane.length * GROUP_NODE_WIDTH + Math.max(0, lane.length - 1) * intraGapX;
+      const totalW = lane.length * GROUP_NODE_WIDTH + Math.max(0, lane.length - 1) * intraGapX;
       let cursorX = Math.round(-totalW / 2);
       for (const gid of lane) {
         positions.set(gid, {
@@ -963,8 +957,7 @@ function computeIsolationPartitionLayout(
   } else {
     let cursorX = 24;
     for (const lane of lanes) {
-      const totalH =
-        lane.length * GROUP_NODE_HEIGHT + Math.max(0, lane.length - 1) * intraGapY;
+      const totalH = lane.length * GROUP_NODE_HEIGHT + Math.max(0, lane.length - 1) * intraGapY;
       let cursorY = Math.round(-totalH / 2);
       for (const gid of lane) {
         positions.set(gid, {
@@ -1029,10 +1022,7 @@ export async function computeOrgDagLayout(
             groupIdSet.has(e.target) &&
             e.source.id !== e.target,
         )
-        .sort(
-          (a, b) =>
-            a.source.id.localeCompare(b.source.id) || a.target.localeCompare(b.target),
-        );
+        .sort((a, b) => a.source.id.localeCompare(b.source.id) || a.target.localeCompare(b.target));
       elkEdges = [];
       for (const e of validAuth) {
         const key = `${e.source.id}->${e.target}`;
@@ -1221,10 +1211,7 @@ export interface LiveForceSimulation {
   endDrag: (id: string) => void;
   /** Subscribe to live animation-frame ticks. Returns unsubscribe function. */
   onTick: (
-    listener: (
-      positions: Map<string, PositionedGroupNode>,
-      zones?: PositionedZoneFrame[],
-    ) => void,
+    listener: (positions: Map<string, PositionedGroupNode>, zones?: PositionedZoneFrame[]) => void,
   ) => () => void;
   /** Re-run deterministic layout from initial equilibrium. */
   stop: () => void;
@@ -1333,18 +1320,13 @@ export function createLiveForceSimulation(
         if (na && nb) {
           const isDirect = (ga === a && gb === b) || (ga === b && gb === a);
           const isoScale = focusEdge === "isolation" ? 1.28 : 1;
-          isolatedRepulsionPairs.push([
-            na,
-            nb,
-            Math.round((isDirect ? 520 : 440) * isoScale),
-          ]);
+          isolatedRepulsionPairs.push([na, nb, Math.round((isDirect ? 520 : 440) * isoScale)]);
         }
       }
     }
   }
 
-  const avgDepth =
-    simNodes.reduce((sum, nd) => sum + nd.depth, 0) / Math.max(1, simNodes.length);
+  const avgDepth = simNodes.reduce((sum, nd) => sum + nd.depth, 0) / Math.max(1, simNodes.length);
 
   const applyCustomForces = (alpha: number) => {
     for (const [na, nb, targetDist] of isolatedRepulsionPairs) {
@@ -1572,9 +1554,7 @@ export function createMembershipCompoundForceSimulation(
     }
     const nextSeen = new Set(seen);
     nextSeen.add(gid);
-    const children = (containment.childrenByParent.get(gid) ?? []).filter(
-      (c) => !nextSeen.has(c),
-    );
+    const children = (containment.childrenByParent.get(gid) ?? []).filter((c) => !nextSeen.has(c));
     if (children.length === 0) {
       offsets.set(gid, { dx: 0, dy: 0, width: GROUP_NODE_WIDTH, height: GROUP_NODE_HEIGHT });
       return { rootId: gid, width: GROUP_NODE_WIDTH, height: GROUP_NODE_HEIGHT, offsets };
@@ -1605,12 +1585,9 @@ export function createMembershipCompoundForceSimulation(
     packedChildren.forEach((child, idx) => {
       const col = idx % cols;
       const row = Math.floor(idx / cols);
-      const cellX =
-        CONTAINER_PAD_X +
-        colWidths.slice(0, col).reduce((s, w) => s + w + childGap, 0);
+      const cellX = CONTAINER_PAD_X + colWidths.slice(0, col).reduce((s, w) => s + w + childGap, 0);
       const cellY =
-        CONTAINER_PAD_TOP +
-        rowHeights.slice(0, row).reduce((s, h) => s + h + childGap, 0);
+        CONTAINER_PAD_TOP + rowHeights.slice(0, row).reduce((s, h) => s + h + childGap, 0);
       for (const [subId, off] of child.offsets.entries()) {
         offsets.set(subId, {
           dx: cellX + off.dx,

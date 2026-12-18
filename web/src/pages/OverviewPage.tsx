@@ -64,8 +64,7 @@ export function OverviewPage() {
 
   const proposalsQ = useQuery({
     queryKey: ["proposals", adminBaseUrl, connectionEpoch, proposalFilter],
-    queryFn: ({ signal }) =>
-      fetchProposals(cfg, { status: proposalFilter, limit: 50 }, signal),
+    queryFn: ({ signal }) => fetchProposals(cfg, { status: proposalFilter, limit: 50 }, signal),
     retry: false,
   });
 
@@ -488,9 +487,7 @@ export function OverviewPage() {
               <div className="flex items-center gap-[var(--space-2)]">
                 <h2 className="flint-heading text-[var(--color-text-default)]">Escalations</h2>
                 {unreadAlertCount > 0 && (
-                  <span className="flint-badge flint-badge-danger">
-                    {unreadAlertCount} new
-                  </span>
+                  <span className="flint-badge flint-badge-danger">{unreadAlertCount} new</span>
                 )}
               </div>
               {unreadAlertCount > 0 && (
@@ -822,9 +819,7 @@ function ProposalRow({
                           {juror.has_voted ? (
                             <span>Voted</span>
                           ) : isPending ? (
-                            <span>
-                              T_rep {replaceIn > 0 ? formatCountdown(replaceIn) : "due"}
-                            </span>
+                            <span>T_rep {replaceIn > 0 ? formatCountdown(replaceIn) : "due"}</span>
                           ) : null}
                         </span>
                       );

@@ -1,15 +1,7 @@
 import type { SVGProps } from "react";
 
 export type FlintIconRole =
-  | "clock"
-  | "close"
-  | "error"
-  | "info"
-  | "left"
-  | "right"
-  | "search"
-  | "send"
-  | "warning";
+  "clock" | "close" | "error" | "info" | "left" | "right" | "search" | "send" | "warning";
 
 interface FlintIconProps extends Omit<SVGProps<SVGSVGElement>, "children"> {
   role: FlintIconRole;

@@ -108,9 +108,7 @@ export function HeaderStrip() {
                 className="inline-block h-3 w-3 bg-[var(--color-accent-default)]"
                 aria-hidden="true"
               />
-              <span className="flint-heading text-[var(--color-text-default)]">
-                Swarm Governor
-              </span>
+              <span className="flint-heading text-[var(--color-text-default)]">Swarm Governor</span>
             </div>
             <div className="flint-code mt-0.5 text-[var(--color-text-subtle)]">
               {adminBaseUrl || "127.0.0.1:8788"}

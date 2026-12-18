@@ -10,15 +10,17 @@
   --font-size-xl: 28px;
   --font-size-2xl: 34px;
   --font-size-3xl: 48px;
-  --text-display: 600 48px/1.08 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
-  --text-title: 600 28px/1.2 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
-  --text-heading: 600 19px/1.35 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
-  --text-body: 400 16.5px/1.58 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
-  --text-small: 400 15.5px/1.45 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
-  --text-label: 500 15.5px/1.45 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
-  --text-eyebrow: 500 12.5px/1.4 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --text-code: 400 14px/1.5 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --text-code-block: 400 14px/1.35 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --text-display: 600 48px / 1.08 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-title: 600 28px / 1.2 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-heading: 600 19px / 1.35 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-body: 400 16.5px / 1.58 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-small: 400 15.5px / 1.45 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-label: 500 15.5px / 1.45 "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --text-eyebrow:
+    500 12.5px / 1.4 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --text-code: 400 14px / 1.5 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --text-code-block:
+    400 14px / 1.35 "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 
 @theme {
@@ -671,7 +673,9 @@
 }
 
 .flint-progress-fill {
-  transition: width 320ms var(--motion-easing-step), background-color 200ms var(--motion-easing-step);
+  transition:
+    width 320ms var(--motion-easing-step),
+    background-color 200ms var(--motion-easing-step);
 }
 
 @media (prefers-reduced-motion: reduce) {

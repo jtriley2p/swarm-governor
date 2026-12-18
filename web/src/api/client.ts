@@ -83,7 +83,10 @@ export function validateBaseUrl(raw: string): BaseUrlValidation {
     return { ok: false, error: "Only http:// and https:// URLs are permitted" };
   }
   if (parsed.username || parsed.password) {
-    return { ok: false, error: "Embedded credentials (userinfo) are not permitted in Admin base URL" };
+    return {
+      ok: false,
+      error: "Embedded credentials (userinfo) are not permitted in Admin base URL",
+    };
   }
   if (parsed.search || parsed.hash) {
     return { ok: false, error: "Query strings and fragments are not permitted in Admin base URL" };
@@ -91,7 +94,8 @@ export function validateBaseUrl(raw: string): BaseUrlValidation {
   if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
     return {
       ok: false,
-      error: "Cleartext http:// is only allowed for loopback hosts; use https:// for remote servers",
+      error:
+        "Cleartext http:// is only allowed for loopback hosts; use https:// for remote servers",
     };
   }
   const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
@@ -272,11 +276,7 @@ export function fetchAgents(
   );
 }
 
-export function fetchAgentDetail(
-  cfg: AdminClientConfig,
-  agentId: string,
-  signal?: AbortSignal,
-) {
+export function fetchAgentDetail(cfg: AdminClientConfig, agentId: string, signal?: AbortSignal) {
   return fetchAdminJson<AgentDetailResponse>(
     cfg,
     `/admin/agents/${encodeURIComponent(agentId)}`,

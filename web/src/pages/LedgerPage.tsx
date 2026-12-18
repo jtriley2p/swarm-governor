@@ -209,20 +209,14 @@ export function LedgerPage() {
 
           <button
             type="button"
-            onClick={() =>
-              setLedgerFilters({ order: filters.order === "desc" ? "asc" : "desc" })
-            }
+            onClick={() => setLedgerFilters({ order: filters.order === "desc" ? "asc" : "desc" })}
             className="flint-btn-secondary"
           >
             {filters.order === "desc" ? "Newest first" : "Oldest first"}
           </button>
 
           {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={resetLedgerFilters}
-              className="flint-btn-ghost"
-            >
+            <button type="button" onClick={resetLedgerFilters} className="flint-btn-ghost">
               Reset
             </button>
           )}

@@ -26,7 +26,12 @@ export function hydrateSessionConnection(
   rawToken: string,
   storedTokenOrigin: string,
   pageOrigin?: string,
-): { baseUrl: string; adminToken: string; persistTokenInSession: boolean; tokenOriginMismatch: boolean } {
+): {
+  baseUrl: string;
+  adminToken: string;
+  persistTokenInSession: boolean;
+  tokenOriginMismatch: boolean;
+} {
   const persist = persistFlag === "1";
   const validatedUrl = validateBaseUrl(rawBaseUrl);
   const baseUrl = validatedUrl.ok ? validatedUrl.value : "";
@@ -367,9 +372,7 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
         message: msg,
       };
       const recentStreamFeed =
-        msg.type === "sync"
-          ? s.recentStreamFeed
-          : [entry, ...s.recentStreamFeed].slice(0, 40);
+        msg.type === "sync" ? s.recentStreamFeed : [entry, ...s.recentStreamFeed].slice(0, 40);
 
       return {
         streamLastSeq: nextLastSeq,

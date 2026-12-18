@@ -40,7 +40,7 @@ export function GroupDrawer({
   const isVirtual = groupId === ALL_ACTIVE_GROUP_ID;
   const effectiveTab: DrawerTab = isVirtual ? "roster" : tab;
   const group = useMemo(
-    () => (isVirtual ? null : org.groups.find((g) => g.id === groupId) ?? null),
+    () => (isVirtual ? null : (org.groups.find((g) => g.id === groupId) ?? null)),
     [org.groups, groupId, isVirtual],
   );
 
@@ -182,7 +182,7 @@ export function GroupDrawer({
         <div className="min-w-0">
           <div className="flex items-center gap-[var(--space-2)]">
             <span className="flint-badge">
-              {isVirtual ? "Virtual group" : group?.kind ?? "Group"}
+              {isVirtual ? "Virtual group" : (group?.kind ?? "Group")}
             </span>
           </div>
           <h2 className="flint-title mt-1 truncate font-mono text-[var(--color-text-default)]">
@@ -204,27 +204,29 @@ export function GroupDrawer({
       <div className="flint-sunken grid grid-cols-4 divide-x-2 divide-[var(--color-border-subtle)] border-b-2 border-[var(--color-border-default)] py-[var(--space-3)] text-center">
         <div>
           <div className="flint-heading font-mono tabular-nums text-[var(--color-status-success)]">
-            {isVirtual ? org.all_active?.active ?? org.totals.active : group?.counts.active ?? 0}
+            {isVirtual
+              ? (org.all_active?.active ?? org.totals.active)
+              : (group?.counts.active ?? 0)}
           </div>
           <div className="flint-eyebrow text-[var(--color-text-subtle)]">Active</div>
         </div>
         <div>
           <div className="flint-heading font-mono tabular-nums text-[var(--color-status-warning)]">
-            {isVirtual ? 0 : group?.counts.suspended ?? 0}
+            {isVirtual ? 0 : (group?.counts.suspended ?? 0)}
           </div>
           <div className="flint-eyebrow text-[var(--color-text-subtle)]">Suspended</div>
         </div>
         <div>
           <div className="flint-heading font-mono tabular-nums text-[var(--color-status-danger)]">
-            {isVirtual ? 0 : group?.counts.expelled ?? 0}
+            {isVirtual ? 0 : (group?.counts.expelled ?? 0)}
           </div>
           <div className="flint-eyebrow text-[var(--color-text-subtle)]">Expelled</div>
         </div>
         <div>
           <div className="flint-heading font-mono tabular-nums text-[var(--color-text-default)]">
             {isVirtual
-              ? org.all_active?.active_proposal_count ?? 0
-              : group?.active_proposal_count ?? 0}
+              ? (org.all_active?.active_proposal_count ?? 0)
+              : (group?.active_proposal_count ?? 0)}
           </div>
           <div className="flint-eyebrow text-[var(--color-text-subtle)]">Proposals</div>
         </div>
@@ -325,9 +327,7 @@ export function GroupDrawer({
 
               <select
                 value={minStrikes ?? ""}
-                onChange={(e) =>
-                  setMinStrikes(e.target.value ? Number(e.target.value) : undefined)
-                }
+                onChange={(e) => setMinStrikes(e.target.value ? Number(e.target.value) : undefined)}
                 aria-label="Filter by minimum strikes"
                 className="flint-select"
               >
@@ -478,9 +478,7 @@ export function GroupDrawer({
           {/* Incoming AuthorityOver */}
           <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
             <div className="flex items-center justify-between">
-              <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
-                Incoming authority
-              </h3>
+              <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">Incoming authority</h3>
               <span className="flint-code text-[var(--color-text-subtle)]">
                 {relations.incomingAuthority.length}
               </span>
@@ -517,9 +515,7 @@ export function GroupDrawer({
                     </div>
                     <div className="flint-code flex shrink-0 items-center gap-[var(--space-2)]">
                       <span className="text-[var(--color-status-warning)]">{edge.weight}×</span>
-                      <span className="text-[var(--color-text-subtle)]">
-                        {edge.scope ?? "any"}
-                      </span>
+                      <span className="text-[var(--color-text-subtle)]">{edge.scope ?? "any"}</span>
                     </div>
                   </button>
                 ))}
@@ -530,9 +526,7 @@ export function GroupDrawer({
           {/* Outgoing AuthorityOver */}
           <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
             <div className="flex items-center justify-between">
-              <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
-                Outgoing authority
-              </h3>
+              <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">Outgoing authority</h3>
               <span className="flint-code text-[var(--color-text-subtle)]">
                 {relations.outgoingAuthority.length}
               </span>
@@ -555,9 +549,7 @@ export function GroupDrawer({
                     </span>
                     <div className="flint-code flex shrink-0 items-center gap-[var(--space-2)]">
                       <span className="text-[var(--color-status-warning)]">{edge.weight}×</span>
-                      <span className="text-[var(--color-text-subtle)]">
-                        {edge.scope ?? "any"}
-                      </span>
+                      <span className="text-[var(--color-text-subtle)]">{edge.scope ?? "any"}</span>
                     </div>
                   </button>
                 ))}
@@ -630,9 +622,7 @@ export function GroupDrawer({
           {relations.isolation && (
             <section className="flex flex-col gap-[var(--space-3)] p-[var(--component-card-padding)]">
               <div className="flex items-center justify-between">
-                <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">
-                  Isolated groups
-                </h3>
+                <h3 className="flint-eyebrow text-[var(--color-text-subtle)]">Isolated groups</h3>
                 <span className="flint-code text-[var(--color-text-subtle)]">
                   {relations.isolation.allIsolated.size}
                 </span>
@@ -658,9 +648,7 @@ export function GroupDrawer({
                             {isoGid}
                           </span>
                           <span
-                            className={
-                              isDirect ? "flint-badge flint-badge-danger" : "flint-badge"
-                            }
+                            className={isDirect ? "flint-badge flint-badge-danger" : "flint-badge"}
                           >
                             {isDirect ? "Direct" : "Transitive"}
                           </span>

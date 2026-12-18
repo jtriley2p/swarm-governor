@@ -1,10 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  getEffectiveTargetOrigin,
-  validateAdminToken,
-  validateBaseUrl,
-} from "../api/client";
+import { getEffectiveTargetOrigin, validateAdminToken, validateBaseUrl } from "../api/client";
 import { useGovernorStore } from "../store/useGovernorStore";
 import { FlintIcon } from "./FlintIcon";
 
@@ -85,7 +81,10 @@ export function ConnectionModal() {
         className="flint-overlay flint-modal-enter w-full max-w-lg"
       >
         <div className="flex items-center justify-between border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] py-[var(--component-card-header-padding-y)]">
-          <h2 id="connection-dialog-title" className="flint-heading text-[var(--color-text-default)]">
+          <h2
+            id="connection-dialog-title"
+            className="flint-heading text-[var(--color-text-default)]"
+          >
             Admin connection
           </h2>
           <button
@@ -121,9 +120,8 @@ export function ConnectionModal() {
                 className="mt-0.5 shrink-0 text-[var(--color-status-warning)]"
               />
               <div className="flint-small text-[var(--color-text-default)]">
-                Cross-origin target:{" "}
-                <span className="flint-code">{urlValidation.origin}</span>. Bearer tokens entered
-                here will be sent to this remote origin.
+                Cross-origin target: <span className="flint-code">{urlValidation.origin}</span>.
+                Bearer tokens entered here will be sent to this remote origin.
               </div>
             </div>
           )}
@@ -189,16 +187,14 @@ export function ConnectionModal() {
               className="flint-checkbox"
             />
             <span className="flint-small text-[var(--color-text-muted)]">
-              Keep token in <span className="flint-code text-[var(--color-text-default)]">sessionStorage</span> for this tab
+              Keep token in{" "}
+              <span className="flint-code text-[var(--color-text-default)]">sessionStorage</span>{" "}
+              for this tab
             </span>
           </label>
 
           <div className="flex items-center justify-end gap-[var(--space-2)] border-t-2 border-[var(--color-border-default)] pt-[var(--space-4)]">
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="flint-btn-secondary"
-            >
+            <button type="button" onClick={() => setOpen(false)} className="flint-btn-secondary">
               Cancel
             </button>
             <button

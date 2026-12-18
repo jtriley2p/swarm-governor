@@ -101,10 +101,7 @@ export function AgentInspectorDrawer({
     else openGroupInTopology(gid);
   };
 
-  const directSet = useMemo(
-    () => new Set(detail?.direct_groups ?? []),
-    [detail?.direct_groups],
-  );
+  const directSet = useMemo(() => new Set(detail?.direct_groups ?? []), [detail?.direct_groups]);
   const transitiveOnlyGroups = useMemo(
     () => (detail?.effective_groups ?? []).filter((g) => !directSet.has(g)),
     [detail?.effective_groups, directSet],
@@ -290,9 +287,7 @@ export function AgentInspectorDrawer({
                       </div>
                     </div>
                     <div className="flint-code mt-1 break-all text-[var(--color-text-muted)]">
-                      {showFullPubkey
-                        ? detail.pubkey_hex
-                        : shortHash(detail.pubkey_hex, 24, 16)}
+                      {showFullPubkey ? detail.pubkey_hex : shortHash(detail.pubkey_hex, 24, 16)}
                     </div>
                   </div>
                 </div>
@@ -593,8 +588,7 @@ export function AgentInspectorDrawer({
                       {detail.recent_ballots.map((b) => {
                         const payload = b.payload ?? {};
                         const choice = formatVoteChoice(payload.value, "—");
-                        const reason =
-                          typeof payload.reason === "string" ? payload.reason : null;
+                        const reason = typeof payload.reason === "string" ? payload.reason : null;
                         return (
                           <button
                             key={b.seq}

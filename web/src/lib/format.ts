@@ -32,7 +32,10 @@ export function formatUnixDateTime(unixSecs: number | null | undefined): string 
   }
   const d = new Date(unixSecs * 1000);
   if (Number.isNaN(d.getTime())) return "—";
-  return d.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "Z");
+  return d
+    .toISOString()
+    .replace("T", " ")
+    .replace(/\.\d{3}Z$/, "Z");
 }
 
 export function formatCountdown(remainingSecs: number): string {
