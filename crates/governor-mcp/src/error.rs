@@ -21,6 +21,15 @@ pub enum McpError {
     #[error("session re-handshake required: {0}")]
     RehandshakeRequired(String),
 
+    #[error("agent permanently expelled: {0}")]
+    Expelled(String),
+
+    #[error("checkpoint verification failed: {0}")]
+    CheckpointInvalid(String),
+
+    #[error("rate limit exceeded: {0}")]
+    RateLimited(String),
+
     #[error("authorization denied: {0}")]
     Forbidden(String),
 

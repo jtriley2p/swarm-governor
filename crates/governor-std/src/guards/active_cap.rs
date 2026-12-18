@@ -2,8 +2,8 @@
 
 use governor_core::{
     ActionSpec, ActionType, CanonicalBytes, CanonicalValue, Constitution, GovernorError,
-    PluginSpec, Policy, ProposalGuard, ProposalGuardCtx, ProposalResolvedCtx, State, from_cbor,
-    to_canonical_cbor,
+    PluginSpec, Policy, ProposalGuard, ProposalGuardCtx, ProposalResolvedCtx, State,
+    from_canonical_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +76,7 @@ impl ProposalGuard for ActiveProposalCapGuard {
         cfg: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
         let parsed: ActiveProposalCapConfig =
-            from_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+            from_canonical_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
             })?;
@@ -92,7 +92,7 @@ impl ProposalGuard for ActiveProposalCapGuard {
         if matches!(ctx.spec.policy, Policy::Immediate) {
             return Ok(());
         }
-        let cfg: ActiveProposalCapConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: ActiveProposalCapConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         if state.active_proposal_count(ctx.proposer) >= cfg.max_active {
             return Err(GovernorError::GuardRejected {
                 guard: self.id().to_owned(),

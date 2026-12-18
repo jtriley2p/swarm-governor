@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { fetchHealth, fetchVerify } from "../api/client";
 import { shortHash } from "../lib/format";
@@ -8,8 +8,10 @@ import { FlintIcon, FlintLoader } from "./FlintIcon";
 export function HeaderStrip() {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
+  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
   const activeTab = useGovernorStore((s) => s.activeTab);
   const setActiveTab = useGovernorStore((s) => s.setActiveTab);
+  const requestOverviewScroll = useGovernorStore((s) => s.requestOverviewScroll);
   const setConnectionModalOpen = useGovernorStore((s) => s.setConnectionModalOpen);
   const streamStatus = useGovernorStore((s) => s.streamStatus);
   const streamLastSeq = useGovernorStore((s) => s.streamLastSeq);
@@ -20,22 +22,32 @@ export function HeaderStrip() {
 
   const [verifyError, setVerifyError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setVerifyError(null);
+  }, [connectionEpoch]);
+
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const healthQuery = useQuery({
-    queryKey: ["health", adminBaseUrl, adminToken],
+    queryKey: ["health", adminBaseUrl, connectionEpoch],
     queryFn: ({ signal }) => fetchHealth(cfg, signal),
     refetchInterval: streamStatus === "live" ? 30_000 : 10_000,
     retry: false,
   });
 
   const verifyMutation = useMutation({
-    mutationFn: () => fetchVerify(cfg),
-    onSuccess: (report) => {
+    mutationFn: async (epoch: number) => ({
+      epoch,
+      report: await fetchVerify(cfg),
+    }),
+    onSuccess: ({ epoch, report }) => {
+      // Discard verification results from superseded connection epochs.
+      if (useGovernorStore.getState().connectionEpoch !== epoch) return;
       setVerifyError(null);
       setVerificationResult(report);
     },
-    onError: (err) => {
+    onError: (err, epoch) => {
+      if (useGovernorStore.getState().connectionEpoch !== epoch) return;
       setVerificationResult(null);
       setVerifyError(err instanceof Error ? err.message : "Verification failed");
     },
@@ -46,11 +58,14 @@ export function HeaderStrip() {
   const cpId = health?.last_checkpoint_id ?? 0;
   const headSeq = streamLastSeq ?? health?.last_seq ?? null;
 
-  const verifyUpToDate =
+  const verifyUpToDate = Boolean(
     lastVerification &&
-    health &&
-    lastVerification.verified &&
-    lastVerification.last_seq === health.last_seq;
+      health &&
+      lastVerification.verified &&
+      lastVerification.last_seq === health.last_seq &&
+      lastVerification.head_hash_hex === health.head_hash_hex &&
+      lastVerification.state_root_hash_hex === health.state_root_hash_hex,
+  );
 
   const streamMeta = (() => {
     switch (streamStatus) {
@@ -158,7 +173,7 @@ export function HeaderStrip() {
           {/* Checkpoint + Verify */}
           <button
             type="button"
-            onClick={() => verifyMutation.mutate()}
+            onClick={() => verifyMutation.mutate(connectionEpoch)}
             disabled={verifyMutation.isPending}
             className={`flint-btn-secondary ${
               verifyError
@@ -212,11 +227,7 @@ export function HeaderStrip() {
           {/* Escalations Counter */}
           <button
             type="button"
-            onClick={() => {
-              setActiveTab("overview");
-              const el = document.getElementById("escalation-inbox");
-              el?.scrollIntoView({ behavior: "smooth", block: "start" });
-            }}
+            onClick={() => requestOverviewScroll("escalation-inbox")}
             className={
               unreadAlertCount > 0
                 ? "flint-badge flint-badge-danger h-9 px-[var(--space-3)] hover:border-[var(--color-border-bright)]"

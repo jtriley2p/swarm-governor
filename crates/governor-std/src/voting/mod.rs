@@ -8,8 +8,8 @@ pub mod sociocracy;
 use std::collections::BTreeMap;
 
 use governor_core::{
-    AgentId, CanonicalBytes, CanonicalValue, GovernorError, Weight, format_scaled_u128, from_cbor,
-    to_canonical_cbor,
+    AgentId, CanonicalBytes, CanonicalValue, GovernorError, Weight, format_scaled_u128,
+    from_canonical_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +71,7 @@ impl WeightedTally {
     }
 
     pub fn from_bytes(bytes: &CanonicalBytes) -> Result<Self, GovernorError> {
-        from_cbor(bytes.as_slice())
+        from_canonical_cbor(bytes.as_slice())
     }
 
     pub fn uncast_weight(&self) -> Result<u128, GovernorError> {

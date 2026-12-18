@@ -208,6 +208,7 @@ async fn setup_workspace(
             admin_token: Some(ADMIN_TOKEN.into()),
             cors_origins,
             ui_dir,
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -702,12 +703,11 @@ async fn phase1_thousand_agent_org_summary_and_pagination_performance() {
             proposers: GroupId::new("org_root"),
             policy: Policy::Leaf(LeafPolicy::group(
                 "org_root",
-                PluginSpec {
-                    kind: "std.relative_majority".into(),
-                    config: CanonicalBytes(
-                        to_canonical_cbor(&serde_json::json!({ "threshold": "1/2" })).unwrap(),
-                    ),
-                },
+                governor_std::RelativeMajorityConfig::spec(
+                    governor_core::Ratio::new(1, 2).unwrap(),
+                    None,
+                )
+                .unwrap(),
             )),
             exclude_voters: vec![],
             guards: vec![],
@@ -787,6 +787,7 @@ async fn phase1_thousand_agent_org_summary_and_pagination_performance() {
             admin_token: None,
             cors_origins: vec![],
             ui_dir: None,
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

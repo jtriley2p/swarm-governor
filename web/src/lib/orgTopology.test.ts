@@ -505,4 +505,74 @@ describe("orgTopology graph semantics", () => {
     }
     isoSim.stop();
   });
+
+  it("breaks sub_group_of cycles cleanly without dropping groups or subtrees", async () => {
+    const cycleGroups: GroupSummary[] = ["g_a", "g_b", "g_c", "g_leaf"].map((id) => ({
+      id,
+      kind: "pod",
+      metadata: {},
+      direct_member_count: 1,
+      active_proposal_count: 0,
+      counts: { active: 1, suspended: 0, expelled: 0, total_strikes: 0 },
+    }));
+    const cyclicEdges = [
+      { child: "g_a", parent: "g_b" },
+      { child: "g_b", parent: "g_c" },
+      { child: "g_c", parent: "g_a" },
+      { child: "g_leaf", parent: "g_a" },
+    ];
+
+    const containment = extractMembershipContainment(cycleGroups, cyclicEdges);
+    // At least one node in the cycle must become a root, and the back-edge goes to overflow.
+    const roots = cycleGroups.filter((g) => !containment.primaryParentByChild.has(g.id));
+    expect(roots.length).toBeGreaterThanOrEqual(1);
+    expect(containment.overflowSubGroupEdges.length).toBe(1);
+
+    // Compound ELK layout must include every group including the cycle and its descendant leaf.
+    const compoundPos = await computeMembershipCompoundLayout(cycleGroups, cyclicEdges, "TB", false);
+    expect(compoundPos.size).toBe(cycleGroups.length);
+    for (const g of cycleGroups) {
+      expect(compoundPos.has(g.id)).toBe(true);
+    }
+
+    // Compound force simulation must also retain all groups.
+    const compoundSim = createMembershipCompoundForceSimulation(
+      cycleGroups,
+      cyclicEdges,
+      [],
+      [],
+      false,
+    );
+    const forcePos = compoundSim.getPositions();
+    expect(forcePos.size).toBe(cycleGroups.length);
+    for (const g of cycleGroups) {
+      expect(forcePos.has(g.id)).toBe(true);
+    }
+    compoundSim.stop();
+  });
+
+  it("filters self-loops safely across DAG and force layouts", async () => {
+    const groups: GroupSummary[] = ["g_a", "g_b"].map((id) => ({
+      id,
+      kind: "pod",
+      metadata: {},
+      direct_member_count: 1,
+      active_proposal_count: 0,
+      counts: { active: 1, suspended: 0, expelled: 0, total_strikes: 0 },
+    }));
+    const edgesWithSelfLoop = [
+      { child: "g_a", parent: "g_a" },
+      { child: "g_b", parent: "g_a" },
+    ];
+    const isoWithSelfLoop: [string, string][] = [["g_a", "g_a"]];
+
+    const dagPos = await computeOrgDagLayout(groups, edgesWithSelfLoop, "TB", false, {
+      isolatedFrom: isoWithSelfLoop,
+    });
+    expect(dagPos.size).toBe(2);
+    expect(dagPos.get("g_a")!.y).toBeLessThan(dagPos.get("g_b")!.y);
+
+    const forcePos = computeForceOrgLayout(groups, edgesWithSelfLoop, [], isoWithSelfLoop, false);
+    expect(forcePos.size).toBe(2);
+  });
 });

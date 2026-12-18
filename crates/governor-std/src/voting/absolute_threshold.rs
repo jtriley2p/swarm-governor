@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use governor_core::{
     AgentId, BallotChoiceSpec, BallotInput, BallotSchema, CanonicalBytes, CanonicalValue,
     EvalContext, FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS, FailureOutcome, GovernorError, PluginSpec,
-    PolicyOutcome, Ratio, VotingRulePlugin, Weight, from_cbor, to_canonical_cbor,
+    PolicyOutcome, Ratio, VotingRulePlugin, Weight, from_canonical_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +55,7 @@ impl VotingRulePlugin for AbsoluteThresholdRule {
 
     fn validate_config(&self, cfg: &CanonicalBytes) -> Result<(), GovernorError> {
         let parsed: AbsoluteThresholdConfig =
-            from_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+            from_canonical_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
             })?;
@@ -112,7 +112,7 @@ impl VotingRulePlugin for AbsoluteThresholdRule {
         tally_bytes: &CanonicalBytes,
         ctx: &EvalContext,
     ) -> Result<PolicyOutcome, GovernorError> {
-        let cfg: AbsoluteThresholdConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: AbsoluteThresholdConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let tally = WeightedTally::from_bytes(tally_bytes)?;
         if tally.eligible_weight == 0 {
             return Ok(PolicyOutcome::Failed(FailureOutcome::non_blocking(
@@ -164,12 +164,13 @@ impl VotingRulePlugin for AbsoluteThresholdRule {
         remaining_active_weight: u128,
         _ctx: &EvalContext,
     ) -> Result<bool, GovernorError> {
-        let cfg: AbsoluteThresholdConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: AbsoluteThresholdConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let tally = WeightedTally::from_bytes(tally_bytes)?;
         if tally.eligible_weight == 0 {
             return Ok(false);
         }
-        let max_approve = tally.approve_weight.saturating_add(remaining_active_weight);
+        let clamped_remaining = remaining_active_weight.min(tally.uncast_weight()?);
+        let max_approve = tally.approve_weight.saturating_add(clamped_remaining);
         cfg.threshold
             .absolute_threshold_met(max_approve, tally.eligible_weight)
     }

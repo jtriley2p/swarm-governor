@@ -292,7 +292,15 @@ pub trait ActionModule: Send + Sync {
         genesis_cfg: &CanonicalBytes,
         constitution: &Constitution,
     ) -> Result<(), GovernorError> {
-        let _ = (genesis_cfg, constitution);
+        let _ = constitution;
+        let val: CanonicalValue =
+            crate::canonical::from_canonical_cbor(genesis_cfg.as_slice())?;
+        if !val.is_null() {
+            return Err(GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: "module does not accept non-null genesis configuration".into(),
+            });
+        }
         Ok(())
     }
 

@@ -11,7 +11,7 @@
 //!   - Temporary suspension expiry (`SuspensionLifted`)
 //!   - Periodic & post-resolution SLH-DSA `Checkpoint` events + compact ML-DSA-65 `AgentCheckpointHeader`
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +31,8 @@ use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
 use crate::dispatcher::{
-    DispatcherConfig, HandlerRegistry, SignedActionDispatch, dispatch_with_retry,
+    DispatcherConfig, HandlerRegistry, MAX_WEBHOOK_ERROR_BODY_BYTES, SignedActionDispatch,
+    dispatch_with_retry,
 };
 use crate::error::{McpError, McpResult};
 use crate::evidence::EvidenceSource;
@@ -39,7 +40,7 @@ use crate::keys::{
     AgentCheckpointHeader, DispatchProof, RevocationReceipt, SigningKeySeed, random_bytes,
     verify_session_auth_with_engine,
 };
-use crate::store::{EventStore, StoredHumanAlert, extract_event_proposal_id};
+use crate::store::{EventStore, NewHumanAlert, StoredHumanAlert, extract_event_proposal_id};
 
 /// Current Unix epoch seconds.
 pub fn unix_now_secs() -> i64 {
@@ -47,6 +48,19 @@ pub fn unix_now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn truncate_utf8_detail(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_owned();
+    out.push_str("...[truncated]");
+    out
 }
 
 /// Broadcast notification emitted when an agent is expelled or rotated (for `governor signer`).
@@ -168,100 +182,230 @@ struct CheckpointState {
 
 /// Maximum pending auth challenges held in memory to prevent unauthenticated memory DoS.
 const MAX_PENDING_CHALLENGES: usize = 1024;
+/// Bounded FIFO of concurrent pending challenges per agent (prevents unauthenticated
+/// challenge-eviction DoS against legitimate in-flight handshakes).
+const MAX_CHALLENGES_PER_AGENT: usize = 8;
+/// Sliding window duration for unauthenticated `/auth/challenge` rate limiting.
+const AUTH_CHALLENGE_RATE_WINDOW_SECS: i64 = 60;
+/// Maximum `/auth/challenge` requests per `agent_id` within `AUTH_CHALLENGE_RATE_WINDOW_SECS`.
+const MAX_CHALLENGES_PER_AGENT_WINDOW: usize = 32;
+/// Maximum `/auth/challenge` requests per client IP within `AUTH_CHALLENGE_RATE_WINDOW_SECS`.
+const MAX_CHALLENGES_PER_IP_WINDOW: usize = 128;
+/// Cap on tracked rate-limit buckets to prevent unbounded memory growth.
+const MAX_RATE_LIMIT_BUCKETS: usize = 4096;
+/// Maximum byte length accepted for `agent_id` on unauthenticated auth endpoints.
+pub const MAX_AUTH_AGENT_ID_LEN: usize = 256;
 /// Maximum concurrent sessions kept per agent (oldest evicted first).
 const MAX_SESSIONS_PER_AGENT: usize = 8;
 /// Default authenticated MCP session lifetime in seconds (24 hours).
 const SESSION_TTL_SECS: i64 = 86_400;
 
-/// Outstanding ML-DSA-65 session handshake challenge.
+/// Outstanding session handshake challenge.
 #[derive(Debug, Clone)]
 struct PendingChallenge {
     agent_id: AgentId,
+    client_ip: Option<String>,
     challenge: Hash,
     expires_at: i64,
+    seq: u64,
 }
 
-/// Authenticated per-agent MCP session entry.
+/// Authenticated per-agent MCP session entry returned on handshake verification.
 #[derive(Debug, Clone)]
 pub struct AgentSession {
     pub session_token: String,
     pub agent_id: AgentId,
     pub created_at: i64,
     pub pubkey_snapshot: PublicKey,
+}
+
+/// Internal session record keyed by `BLAKE3(token)` so raw bearer tokens are neither
+/// stored in nor looked up directly in `BTreeMap` nodes.
+#[derive(Debug, Clone)]
+struct StoredSession {
+    agent_id: AgentId,
+    created_at: i64,
+    pubkey_snapshot: PublicKey,
     needs_rehandshake: bool,
+}
+
+fn session_token_digest(token: &str) -> [u8; 32] {
+    *blake3::hash(token.as_bytes()).as_bytes()
 }
 
 #[derive(Default)]
 struct SessionManager {
     challenges: BTreeMap<String, PendingChallenge>,
-    sessions: BTreeMap<String, AgentSession>,
+    challenge_seq: u64,
+    /// Per-(client_ip, agent_id) challenge rate windows keyed by fixed-size BLAKE3 digest
+    /// so one unauthenticated IP cannot lock out another IP or amplify memory via oversized IDs.
+    agent_challenge_rates: BTreeMap<[u8; 32], VecDeque<i64>>,
+    ip_challenge_rates: BTreeMap<String, VecDeque<i64>>,
+    sessions: BTreeMap<[u8; 32], StoredSession>,
+}
+
+fn check_rate_bucket<K: Ord + Clone>(
+    map: &mut BTreeMap<K, VecDeque<i64>>,
+    key: K,
+    now: i64,
+    max_per_window: usize,
+) -> bool {
+    let cutoff = now.saturating_sub(AUTH_CHALLENGE_RATE_WINDOW_SECS);
+    if map.len() >= MAX_RATE_LIMIT_BUCKETS && !map.contains_key(&key) {
+        map.retain(|_, q| q.back().is_some_and(|&ts| ts > cutoff));
+        if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+            // Evict the bucket with the oldest last-activity timestamp rather than the
+            // lexicographically smallest key.
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(i64::MIN))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+    }
+    let queue = map.entry(key).or_default();
+    while queue.front().is_some_and(|&ts| ts <= cutoff) {
+        queue.pop_front();
+    }
+    if queue.len() >= max_per_window {
+        return false;
+    }
+    queue.push_back(now);
+    true
+}
+
+fn challenge_rate_bucket_key(ip_scope: &str, agent_id: &AgentId) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"governor.auth_challenge_rate.v1\0");
+    hasher.update(&(ip_scope.len() as u64).to_le_bytes());
+    hasher.update(ip_scope.as_bytes());
+    hasher.update(&(agent_id.as_str().len() as u64).to_le_bytes());
+    hasher.update(agent_id.as_str().as_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 impl SessionManager {
-    fn issue_challenge(&mut self, agent_id: AgentId, now: i64) -> McpResult<(String, Hash, i64)> {
+    fn check_challenge_rate_limit(
+        &mut self,
+        agent_id: &AgentId,
+        client_ip: Option<&str>,
+        now: i64,
+    ) -> McpResult<()> {
+        if let Some(ip) = client_ip
+            && !check_rate_bucket(
+                &mut self.ip_challenge_rates,
+                ip.to_owned(),
+                now,
+                MAX_CHALLENGES_PER_IP_WINDOW,
+            )
+        {
+            return Err(McpError::RateLimited(
+                "too many auth challenge requests from client IP; retry later".into(),
+            ));
+        }
+        let ip_scope = client_ip.unwrap_or("");
+        let bucket_key = challenge_rate_bucket_key(ip_scope, agent_id);
+        if !check_rate_bucket(
+            &mut self.agent_challenge_rates,
+            bucket_key,
+            now,
+            MAX_CHALLENGES_PER_AGENT_WINDOW,
+        ) {
+            return Err(McpError::RateLimited(
+                "too many auth challenge requests for agent; retry later".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn issue_challenge(
+        &mut self,
+        agent_id: AgentId,
+        client_ip: Option<&str>,
+        store_challenge: bool,
+        now: i64,
+    ) -> McpResult<(String, Hash, i64)> {
+        let challenge_id = hex::encode(random_bytes::<16>()?);
+        let challenge = random_bytes::<32>()?;
+        let expires_at = now.saturating_add(120);
+
+        if !store_challenge {
+            return Ok((challenge_id, challenge, expires_at));
+        }
+
         self.challenges.retain(|_, c| c.expires_at > now);
-        // Keep at most one active challenge per agent and cap total table size against DoS.
-        self.challenges.retain(|_, c| c.agent_id != agent_id);
+
+        let ip_owned = client_ip.map(ToOwned::to_owned);
+        // Enforce a bounded FIFO per `(client_ip, agent_id)` so one unauthenticated IP
+        // cannot evict another IP's in-flight challenge for the same `agent_id`.
+        while self
+            .challenges
+            .values()
+            .filter(|c| c.agent_id == agent_id && c.client_ip == ip_owned)
+            .count()
+            >= MAX_CHALLENGES_PER_AGENT
+        {
+            let Some(oldest_key) = self
+                .challenges
+                .iter()
+                .filter(|(_, c)| c.agent_id == agent_id && c.client_ip == ip_owned)
+                .min_by_key(|(_, c)| c.seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.challenges.remove(&oldest_key);
+        }
+
         if self.challenges.len() >= MAX_PENDING_CHALLENGES
             && let Some(oldest_key) = self
                 .challenges
                 .iter()
-                .min_by_key(|(_, c)| c.expires_at)
+                .min_by_key(|(_, c)| c.seq)
                 .map(|(k, _)| k.clone())
         {
             self.challenges.remove(&oldest_key);
         }
-        let challenge_id = hex::encode(random_bytes::<16>()?);
-        let challenge = random_bytes::<32>()?;
-        let expires_at = now.saturating_add(120);
+
+        self.challenge_seq = self.challenge_seq.wrapping_add(1);
+        let seq = self.challenge_seq;
         self.challenges.insert(
             challenge_id.clone(),
             PendingChallenge {
                 agent_id,
+                client_ip: ip_owned,
                 challenge,
                 expires_at,
+                seq,
             },
         );
         Ok((challenge_id, challenge, expires_at))
     }
 
-    fn verify_and_create_session(
+    fn take_pending_challenge(
         &mut self,
-        engine: &GovernorEngine,
-        state: &State,
         agent_id: &AgentId,
         challenge_id: &str,
-        signature: &[u8],
         now: i64,
-    ) -> McpResult<AgentSession> {
+    ) -> McpResult<PendingChallenge> {
         let pending = self
             .challenges
             .remove(challenge_id)
-            .ok_or_else(|| McpError::Auth("unknown or already-consumed challenge_id".into()))?;
-        if pending.expires_at < now {
-            return Err(McpError::Auth("challenge expired".into()));
+            .ok_or_else(|| McpError::Auth("authentication failed".into()))?;
+        if pending.expires_at < now || &pending.agent_id != agent_id {
+            return Err(McpError::Auth("authentication failed".into()));
         }
-        if &pending.agent_id != agent_id {
-            return Err(McpError::Auth("challenge agent_id mismatch".into()));
-        }
-        let agent = state
-            .org_graph
-            .agents
-            .get(agent_id)
-            .ok_or_else(|| McpError::Auth(format!("unknown agent `{agent_id}`")))?;
-        if agent.status.is_expelled() {
-            return Err(McpError::Forbidden(format!(
-                "agent `{agent_id}` is permanently expelled"
-            )));
-        }
-        verify_session_auth_with_engine(
-            engine,
-            agent_id,
-            pending.challenge,
-            signature,
-            &agent.pubkey,
-        )?;
+        Ok(pending)
+    }
 
+    fn create_verified_session(
+        &mut self,
+        agent_id: &AgentId,
+        pubkey_snapshot: PublicKey,
+        now: i64,
+    ) -> McpResult<AgentSession> {
         // Prune expired sessions and stale pre-rotation sessions for this agent.
         self.sessions.retain(|_, s| {
             now.saturating_sub(s.created_at) <= SESSION_TTL_SECS
@@ -288,21 +432,27 @@ impl SessionManager {
         }
 
         let session_token = hex::encode(random_bytes::<32>()?);
-        let session = AgentSession {
-            session_token: session_token.clone(),
+        let token_key = session_token_digest(&session_token);
+        let stored = StoredSession {
             agent_id: agent_id.clone(),
             created_at: now,
-            pubkey_snapshot: agent.pubkey.clone(),
+            pubkey_snapshot: pubkey_snapshot.clone(),
             needs_rehandshake: false,
         };
-        self.sessions.insert(session_token, session.clone());
-        Ok(session)
+        self.sessions.insert(token_key, stored);
+        Ok(AgentSession {
+            session_token,
+            agent_id: agent_id.clone(),
+            created_at: now,
+            pubkey_snapshot,
+        })
     }
 
     fn validate_session(&self, state: &State, token: &str, now: i64) -> McpResult<AgentId> {
+        let token_key = session_token_digest(token);
         let session = self
             .sessions
-            .get(token)
+            .get(&token_key)
             .ok_or_else(|| McpError::Auth("invalid or terminated MCP session token".into()))?;
         if now.saturating_sub(session.created_at) > SESSION_TTL_SECS {
             return Err(McpError::Auth("MCP session expired; re-authenticate".into()));
@@ -313,7 +463,7 @@ impl SessionManager {
             .get(&session.agent_id)
             .ok_or_else(|| McpError::Forbidden("agent no longer exists".into()))?;
         if agent.status.is_expelled() {
-            return Err(McpError::Forbidden(format!(
+            return Err(McpError::Expelled(format!(
                 "agent `{}` is permanently expelled",
                 session.agent_id
             )));
@@ -352,12 +502,12 @@ impl SessionManager {
     }
 }
 
-struct InFlightGuard<'a> {
-    set: &'a Mutex<BTreeSet<CommandId>>,
+struct InFlightGuard {
+    set: Arc<Mutex<BTreeSet<CommandId>>>,
     cmd_id: CommandId,
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.set.lock().unwrap().remove(&self.cmd_id);
     }
@@ -368,9 +518,9 @@ pub struct GovernorRuntime {
     engine: Arc<GovernorEngine>,
     store: Arc<EventStore>,
     state: RwLock<Arc<State>>,
-    commit_lock: tokio::sync::Mutex<()>,
-    server_op_key: SigningKeySeed,
-    server_cp_key: SigningKeySeed,
+    commit_lock: Arc<tokio::sync::Mutex<()>>,
+    server_op_key: Arc<SigningKeySeed>,
+    server_cp_key: Arc<SigningKeySeed>,
     registry: Arc<HandlerRegistry>,
     dispatcher_cfg: DispatcherConfig,
     evidence_source: EvidenceSource,
@@ -378,7 +528,7 @@ pub struct GovernorRuntime {
     checkpoint: RwLock<CheckpointState>,
     scheduler_cfg: SchedulerConfig,
     exhausted_alerts_sent: Mutex<BTreeSet<(ProposalId, SubPolicyId)>>,
-    in_flight_dispatches: Mutex<BTreeSet<CommandId>>,
+    in_flight_dispatches: Arc<Mutex<BTreeSet<CommandId>>>,
     pending_effect_state_roots: Mutex<BTreeMap<CommandId, Hash>>,
     lifecycle_tx: broadcast::Sender<AgentLifecycleNotice>,
     admin_tx: broadcast::Sender<AdminStreamEvent>,
@@ -398,24 +548,105 @@ impl GovernorRuntime {
         scheduler_cfg: SchedulerConfig,
         evidence_source: EvidenceSource,
     ) -> McpResult<Arc<Self>> {
-        let (state, events) = store.replay_state(&engine)?;
+        let events = store.load_all_events()?;
+        if events.is_empty() {
+            return Err(McpError::Config(
+                "ledger is uninitialized (no Genesis Event #0); run `governor init` first".into(),
+            ));
+        }
+
+        // Single deterministic replay pass from Genesis #0: verifies server keys at Genesis #0,
+        // captures resolving_seq state roots for pending effects, and idempotently backfills any
+        // missing `human_alerts` / `revocation_receipts` rows lost in a prior crash.
+        let mut state = State::uninitialized();
+        let mut seq_to_root = BTreeMap::new();
+        let mut all_event_effects: Vec<(&Event, Vec<Effect>)> = Vec::new();
+        for (idx, ev) in events.iter().enumerate() {
+            let (next, effects) = engine.apply_event(&state, ev)?;
+            state = next;
+            if idx == 0 {
+                let constitution = state.constitution()?;
+                if server_op_key.public_key() != constitution.server_pubkey {
+                    return Err(McpError::Key(
+                        "loaded server operational key does not match Constitution.server_pubkey"
+                            .into(),
+                    ));
+                }
+                if server_cp_key.public_key() != constitution.server_checkpoint_pubkey {
+                    return Err(McpError::Key(
+                        "loaded server checkpoint key does not match Constitution.server_checkpoint_pubkey"
+                            .into(),
+                    ));
+                }
+            }
+            if effects
+                .iter()
+                .any(|e| matches!(e, Effect::DispatchAction(_)))
+            {
+                seq_to_root.insert(ev.seq, state.state_root_hash()?);
+            }
+            if ev.command.kind == EventKind::Escalate
+                || effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::HumanAlert { .. } | Effect::RevokeAgent { .. }))
+            {
+                all_event_effects.push((ev, effects));
+            }
+        }
         if !state.is_initialized() {
             return Err(McpError::Config(
                 "ledger is uninitialized (no Genesis Event #0); run `governor init` first".into(),
             ));
         }
 
-        let constitution = state.constitution()?;
-        if server_op_key.public_key() != constitution.server_pubkey {
-            return Err(McpError::Key(
-                "loaded server operational key does not match Constitution.server_pubkey".into(),
-            ));
-        }
-        if server_cp_key.public_key() != constitution.server_checkpoint_pubkey {
-            return Err(McpError::Key(
-                "loaded server checkpoint key does not match Constitution.server_checkpoint_pubkey"
-                    .into(),
-            ));
+        // Idempotent backfill for side tables (`human_alerts`, `revocation_receipts`).
+        for (ev, effects) in all_event_effects {
+            if ev.command.kind == EventKind::Escalate
+                && let Ok(esc) = from_cbor::<EscalatePayload>(ev.command.payload.as_slice())
+            {
+                let alert = NewHumanAlert {
+                    code: format!("escalation_{}", esc.severity.trim().to_ascii_lowercase()),
+                    message: format!("[{}] {}", ev.command.author, esc.summary),
+                    proposal_id: None,
+                    seq: ev.seq,
+                    created_at: ev.timestamp,
+                };
+                store.ensure_alert_exists(&alert)?;
+            }
+            for eff in effects {
+                match eff {
+                    Effect::HumanAlert {
+                        code,
+                        message,
+                        proposal_id,
+                        seq,
+                    } => {
+                        let alert = NewHumanAlert {
+                            code,
+                            message,
+                            proposal_id,
+                            seq,
+                            created_at: ev.timestamp,
+                        };
+                        store.ensure_alert_exists(&alert)?;
+                    }
+                    Effect::RevokeAgent {
+                        agent_id,
+                        pubkey,
+                        seq,
+                    } => {
+                        let receipt = RevocationReceipt::sign(
+                            agent_id,
+                            &pubkey,
+                            seq,
+                            ev.timestamp,
+                            &server_op_key,
+                        )?;
+                        store.ensure_revocation_receipt_exists(&receipt)?;
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // Reconstruct initial compact agent checkpoint header from the latest Checkpoint event
@@ -444,29 +675,9 @@ impl GovernorRuntime {
         // Reconstruct exact resolving_seq state_root_hash for any unacknowledged pending effects
         // so crash-recovered DispatchProofs bind to the exact resolving state root.
         let mut recovered_roots = BTreeMap::new();
-        if !state.pending_effects.is_empty() {
-            let needed_seqs: BTreeSet<u64> = state
-                .pending_effects
-                .values()
-                .map(|p| p.command.resolving_seq)
-                .collect();
-            let max_needed = needed_seqs.iter().copied().max().unwrap_or(0);
-            let mut replay = State::uninitialized();
-            let mut seq_to_root = BTreeMap::new();
-            for ev in &events {
-                if ev.seq > max_needed {
-                    break;
-                }
-                let (next, _) = engine.apply_event(&replay, ev)?;
-                replay = next;
-                if needed_seqs.contains(&ev.seq) {
-                    seq_to_root.insert(ev.seq, replay.state_root_hash()?);
-                }
-            }
-            for (cmd_id, pending) in &state.pending_effects {
-                if let Some(&root) = seq_to_root.get(&pending.command.resolving_seq) {
-                    recovered_roots.insert(*cmd_id, root);
-                }
+        for (cmd_id, pending) in &state.pending_effects {
+            if let Some(&root) = seq_to_root.get(&pending.command.resolving_seq) {
+                recovered_roots.insert(*cmd_id, root);
             }
         }
 
@@ -478,9 +689,9 @@ impl GovernorRuntime {
             engine,
             store,
             state: RwLock::new(Arc::new(state)),
-            commit_lock: tokio::sync::Mutex::new(()),
-            server_op_key,
-            server_cp_key,
+            commit_lock: Arc::new(tokio::sync::Mutex::new(())),
+            server_op_key: Arc::new(server_op_key),
+            server_cp_key: Arc::new(server_cp_key),
             registry,
             dispatcher_cfg,
             evidence_source,
@@ -492,7 +703,7 @@ impl GovernorRuntime {
             }),
             scheduler_cfg,
             exhausted_alerts_sent: Mutex::new(BTreeSet::new()),
-            in_flight_dispatches: Mutex::new(BTreeSet::new()),
+            in_flight_dispatches: Arc::new(Mutex::new(BTreeSet::new())),
             pending_effect_state_roots: Mutex::new(recovered_roots),
             lifecycle_tx,
             admin_tx,
@@ -547,37 +758,116 @@ impl GovernorRuntime {
         agent_id: AgentId,
         now: i64,
     ) -> McpResult<(String, Hash, i64)> {
-        let st = self.state_snapshot();
-        let agent = st
-            .org_graph
-            .agents
-            .get(&agent_id)
-            .ok_or_else(|| McpError::Auth(format!("unknown agent `{agent_id}`")))?;
-        if agent.status.is_expelled() {
-            return Err(McpError::Forbidden(format!(
-                "agent `{agent_id}` is permanently expelled"
-            )));
-        }
-        self.sessions.write().unwrap().issue_challenge(agent_id, now)
+        self.issue_auth_challenge_with_ip(agent_id, None, now)
     }
 
-    pub fn verify_auth_challenge(
+    pub fn issue_auth_challenge_with_ip(
+        &self,
+        agent_id: AgentId,
+        client_ip: Option<&str>,
+        now: i64,
+    ) -> McpResult<(String, Hash, i64)> {
+        if agent_id.as_str().is_empty() || agent_id.as_str().len() > MAX_AUTH_AGENT_ID_LEN {
+            return Err(McpError::Protocol(format!(
+                "agent_id must be 1..={MAX_AUTH_AGENT_ID_LEN} bytes"
+            )));
+        }
+        let st = self.state_snapshot();
+        // Return uniform challenge responses regardless of whether `agent_id` is unknown,
+        // active, suspended, or expelled to prevent unauthenticated agent enumeration.
+        // Unknown agent IDs are NOT stored in `challenges` so they cannot consume capacity.
+        let is_known_agent = st.org_graph.agents.contains_key(&agent_id);
+        let mut sessions = self.sessions.write().unwrap();
+        sessions.check_challenge_rate_limit(&agent_id, client_ip, now)?;
+        sessions.issue_challenge(agent_id, client_ip, is_known_agent, now)
+    }
+
+    pub fn has_pending_challenge(&self, challenge_id: &str) -> bool {
+        self.sessions
+            .read()
+            .unwrap()
+            .challenges
+            .contains_key(challenge_id)
+    }
+
+    pub async fn verify_auth_challenge(
         &self,
         agent_id: &AgentId,
         challenge_id: &str,
         signature: &[u8],
         now: i64,
     ) -> McpResult<(AgentSession, u64, AgentCheckpointHeader)> {
+        // 1. Pop the pending challenge under a brief write lock and release immediately.
+        let pending = {
+            let mut sessions = self.sessions.write().unwrap();
+            sessions.take_pending_challenge(agent_id, challenge_id, now)?
+        };
+
+        // 2. Snapshot agent key without holding `self.sessions`.
         let st = self.state_snapshot();
-        let session = self.sessions.write().unwrap().verify_and_create_session(
-            &self.engine,
-            &st,
-            agent_id,
-            challenge_id,
-            signature,
-            now,
-        )?;
-        let last_nonce = st.last_nonce(&EventAuthor::Agent(agent_id.clone()));
+        let agent = st
+            .org_graph
+            .agents
+            .get(agent_id)
+            .ok_or_else(|| McpError::Auth("authentication failed".into()))?;
+        let pubkey = agent.pubkey.clone();
+        let was_expelled = agent.status.is_expelled();
+
+        // 3. Execute CPU-intensive PQC/ECDSA signature verification on a blocking worker thread
+        //    with ZERO locks held, preventing authenticated `/mcp` reader starvation.
+        let engine = Arc::clone(&self.engine);
+        let aid_owned = agent_id.clone();
+        let sig_owned = signature.to_vec();
+        let pubkey_verify = pubkey.clone();
+        let challenge = pending.challenge;
+        let verify_res = tokio::task::spawn_blocking(move || {
+            verify_session_auth_with_engine(
+                &engine,
+                &aid_owned,
+                challenge,
+                &sig_owned,
+                &pubkey_verify,
+            )
+        })
+        .await
+        .map_err(|_| McpError::Auth("authentication failed".into()))?;
+        if verify_res.is_err() {
+            // Return uniform error message matching unknown/expired/mismatch challenge paths so
+            // `/auth/verify` cannot be used as an unauthenticated agent enumeration oracle.
+            return Err(McpError::Auth("authentication failed".into()));
+        }
+
+        // 4. Only disclose expulsion AFTER cryptographic proof of key possession.
+        if was_expelled {
+            return Err(McpError::Expelled(format!(
+                "agent `{agent_id}` is permanently expelled"
+            )));
+        }
+
+        // 5. Re-check live state for concurrent expel/rotation WHILE holding `self.sessions.write()`
+        //    so a concurrent `Expel` / `RotateAgentKey` cannot race and leave an orphaned session.
+        let (session, last_nonce) = {
+            let mut sessions = self.sessions.write().unwrap();
+            let st_after = self.state_snapshot();
+            let agent_after = st_after
+                .org_graph
+                .agents
+                .get(agent_id)
+                .ok_or_else(|| McpError::Auth("authentication failed".into()))?;
+            if agent_after.status.is_expelled() {
+                return Err(McpError::Expelled(format!(
+                    "agent `{agent_id}` is permanently expelled"
+                )));
+            }
+            if agent_after.pubkey != pubkey {
+                return Err(McpError::RehandshakeRequired(
+                    "agent key rotated during handshake; retry authentication".into(),
+                ));
+            }
+            let session = sessions.create_verified_session(agent_id, pubkey, now)?;
+            let last_nonce = st_after.last_nonce(&EventAuthor::Agent(agent_id.clone()));
+            (session, last_nonce)
+        };
         let cp = self.agent_checkpoint_header();
         Ok((session, last_nonce, cp))
     }
@@ -588,6 +878,26 @@ impl GovernorRuntime {
             .read()
             .unwrap()
             .validate_session(&st, token, unix_now_secs())
+    }
+
+    pub fn session_agent_id(&self, token: &str) -> Option<AgentId> {
+        let key = session_token_digest(token);
+        self.sessions
+            .read()
+            .unwrap()
+            .sessions
+            .get(&key)
+            .map(|s| s.agent_id.clone())
+    }
+
+    pub fn latest_revocation_receipt_for_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<RevocationReceipt> {
+        self.store
+            .latest_revocation_receipt_for_agent(agent_id)
+            .ok()
+            .flatten()
     }
 
     // -----------------------------------------------------------------------
@@ -610,24 +920,43 @@ impl GovernorRuntime {
         spawned
     }
 
-    fn spawn_action_dispatch(self: &Arc<Self>, cmd: ActionCommand) -> bool {
-        if !self.in_flight_dispatches.lock().unwrap().insert(cmd.command_id) {
-            return false;
+    fn try_acquire_in_flight(&self, cmd_id: CommandId) -> Option<InFlightGuard> {
+        if self.in_flight_dispatches.lock().unwrap().insert(cmd_id) {
+            Some(InFlightGuard {
+                set: Arc::clone(&self.in_flight_dispatches),
+                cmd_id,
+            })
+        } else {
+            None
         }
+    }
+
+    fn spawn_action_dispatch(self: &Arc<Self>, cmd: ActionCommand) -> bool {
+        let Some(guard) = self.try_acquire_in_flight(cmd.command_id) else {
+            return false;
+        };
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
-            runtime.execute_and_record_action(cmd).await;
+            runtime.execute_and_record_action_with_guard(cmd, guard).await;
         });
         true
     }
 
     /// Execute one pending `ActionCommand` synchronously (awaiting completion and recording `ActionOutcome`).
+    /// Acquires `in_flight_dispatches` atomically so direct callers never race with spawned recovery tasks.
     pub async fn execute_and_record_action(self: &Arc<Self>, cmd: ActionCommand) {
-        let cmd_id = cmd.command_id;
-        let _in_flight_guard = InFlightGuard {
-            set: &self.in_flight_dispatches,
-            cmd_id,
+        let Some(guard) = self.try_acquire_in_flight(cmd.command_id) else {
+            return;
         };
+        self.execute_and_record_action_with_guard(cmd, guard).await;
+    }
+
+    async fn execute_and_record_action_with_guard(
+        self: &Arc<Self>,
+        cmd: ActionCommand,
+        _in_flight_guard: InFlightGuard,
+    ) {
+        let cmd_id = cmd.command_id;
 
         let cached_root = self
             .pending_effect_state_roots
@@ -667,8 +996,9 @@ impl GovernorRuntime {
             resolving_seq: dispatch.command.resolving_seq,
             timestamp: unix_now_secs(),
         });
-        let (status, detail) =
+        let (status, raw_detail) =
             dispatch_with_retry(&self.registry, &dispatch, self.dispatcher_cfg).await;
+        let detail = raw_detail.map(|d| truncate_utf8_detail(d, MAX_WEBHOOK_ERROR_BODY_BYTES));
 
         let now = unix_now_secs();
         let status_label = match status {
@@ -690,20 +1020,52 @@ impl GovernorRuntime {
             status,
             detail,
         };
-        if let Err(e) = self
-            .submit_server_operational(EventKind::ActionOutcome, &outcome_payload, now)
-            .await
-        {
-            warn!(
-                command_id = %cmd_id,
-                error = %e,
-                "failed recording ActionOutcome event (may already be cleared)"
-            );
-        } else {
+
+        // Retry transient ActionOutcome persistence failures with bounded backoff so a brief
+        // SQLite/lock hiccup never strands an already-executed effect in `pending_effects`.
+        const MAX_OUTCOME_RETRIES: u32 = 5;
+        let mut recorded = false;
+        for attempt in 0..MAX_OUTCOME_RETRIES {
+            match self
+                .submit_server_operational(
+                    EventKind::ActionOutcome,
+                    &outcome_payload,
+                    unix_now_secs().max(now),
+                )
+                .await
+            {
+                Ok(_) => {
+                    recorded = true;
+                    break;
+                }
+                Err(McpError::Core(governor_core::GovernorError::UnknownPendingEffect(_))) => {
+                    // Already cleared by another path.
+                    recorded = true;
+                    break;
+                }
+                Err(e) => {
+                    warn!(
+                        command_id = %cmd_id,
+                        attempt = attempt + 1,
+                        error = %e,
+                        "transient failure recording ActionOutcome event; retrying"
+                    );
+                    if attempt + 1 < MAX_OUTCOME_RETRIES {
+                        tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                    }
+                }
+            }
+        }
+        if recorded {
             self.pending_effect_state_roots
                 .lock()
                 .unwrap()
                 .remove(&cmd_id);
+        } else {
+            error!(
+                command_id = %cmd_id,
+                "exhausted retries recording ActionOutcome event; pending effect remains in state"
+            );
         }
     }
 
@@ -714,61 +1076,169 @@ impl GovernorRuntime {
     /// Build, validate, durably persist, and apply a single event while holding `commit_lock`.
     /// Passing a builder closure ensures server-authored commands read their `author_nonce` and
     /// `recent_checkpoint` strictly inside `commit_lock` (preventing concurrent server nonce races).
+    /// CPU-intensive PQC/SLH-DSA crypto and blocking SQLite fsync run inside `spawn_blocking`
+    /// so Tokio worker threads are never blocked.
+    ///
+    /// Cancel-safe: once `commit_lock` is acquired, the entire SQLite commit + RAM state/session/
+    /// effect application runs inside a detached `tokio::spawn` holding the `OwnedMutexGuard`,
+    /// so dropping the caller's HTTP future mid-commit can never desync SQLite vs. RAM.
     async fn commit_locked(
         self: &Arc<Self>,
         now: i64,
-        build_cmd: impl FnOnce(&State) -> McpResult<SignedCommand>,
-    ) -> McpResult<CommitOutcome> {
-        let _guard = self.commit_lock.lock().await;
+        build_cmd: impl FnOnce(&State) -> McpResult<Option<SignedCommand>> + Send + 'static,
+    ) -> McpResult<Option<CommitOutcome>> {
+        let guard = Arc::clone(&self.commit_lock).lock_owned().await;
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = guard;
+            this.commit_while_locked(now, build_cmd).await
+        })
+        .await
+        .map_err(|e| McpError::Storage(format!("commit task panicked: {e}")))?
+    }
+
+    async fn commit_while_locked(
+        self: &Arc<Self>,
+        now: i64,
+        build_cmd: impl FnOnce(&State) -> McpResult<Option<SignedCommand>> + Send + 'static,
+    ) -> McpResult<Option<CommitOutcome>> {
         let current = self.state_snapshot();
-        let cmd = build_cmd(&current)?;
-        let effective_now = now.max(current.last_timestamp);
-        let entropy = random_bytes::<32>()?;
+        let engine = Arc::clone(&self.engine);
+        let store = Arc::clone(&self.store);
+        let server_op_key = Arc::clone(&self.server_op_key);
+        let current_for_blocking = Arc::clone(&current);
 
-        // Stage 1 & 2: pure core validation & replay check before persistence.
-        let event = self.engine.ingest(&current, cmd, effective_now, entropy)?;
-        let (next_state, effects) = self.engine.apply_event(&current, &event)?;
+        let prepared = tokio::task::spawn_blocking(move || -> McpResult<Option<_>> {
+            let Some(cmd) = build_cmd(&current_for_blocking)? else {
+                return Ok(None);
+            };
+            let effective_now = now.max(current_for_blocking.last_timestamp);
+            let entropy = random_bytes::<32>()?;
 
-        // Prepare updated agent checkpoint header BEFORE WAL append so signing errors cannot diverge WAL/RAM.
-        let mut checkpoint_notice: Option<AdminStreamEvent> = None;
-        let new_checkpoint = if event.command.kind == EventKind::Checkpoint {
-            let body: CheckpointBody = from_cbor(event.command.payload.as_slice())?;
-            let cp_hash = canonical_hash(&body)?;
-            let header = AgentCheckpointHeader::sign(
-                body.checkpoint_id,
-                cp_hash,
-                event.timestamp,
-                &self.server_op_key,
-            )?;
-            checkpoint_notice = Some(AdminStreamEvent::Checkpoint {
-                seq: event.seq,
-                checkpoint_id: body.checkpoint_id,
-                covers_seq: body.covers_seq,
-                state_root_hash_hex: hex::encode(body.state_root_hash),
-                timestamp: event.timestamp,
-            });
-            Some(CheckpointState {
-                header,
-                checkpoint_event_seq: event.seq,
-                timestamp: event.timestamp,
-            })
-        } else {
-            None
+            // Stage 1 & 2: pure core validation & replay check before persistence.
+            let event = engine.ingest(&current_for_blocking, cmd, effective_now, entropy)?;
+            let (next_state, effects) = engine.apply_event(&current_for_blocking, &event)?;
+
+            // Prepare updated agent checkpoint header BEFORE WAL append so signing errors cannot diverge WAL/RAM.
+            let mut checkpoint_notice: Option<AdminStreamEvent> = None;
+            let new_checkpoint = if event.command.kind == EventKind::Checkpoint {
+                let body: CheckpointBody = from_cbor(event.command.payload.as_slice())?;
+                let cp_hash = canonical_hash(&body)?;
+                let header = AgentCheckpointHeader::sign(
+                    body.checkpoint_id,
+                    cp_hash,
+                    event.timestamp,
+                    &server_op_key,
+                )?;
+                checkpoint_notice = Some(AdminStreamEvent::Checkpoint {
+                    seq: event.seq,
+                    checkpoint_id: body.checkpoint_id,
+                    covers_seq: body.covers_seq,
+                    state_root_hash_hex: hex::encode(body.state_root_hash),
+                    timestamp: event.timestamp,
+                });
+                Some(CheckpointState {
+                    header,
+                    checkpoint_event_seq: event.seq,
+                    timestamp: event.timestamp,
+                })
+            } else {
+                None
+            };
+
+            // Precompute exact state_root_hash at `resolving_seq` for any newly emitted ActionCommands
+            // before committing so DispatchProof binds strictly to the resolving state root.
+            let dispatch_state_root = if effects
+                .iter()
+                .any(|e| matches!(e, Effect::DispatchAction(_)))
+            {
+                Some(next_state.state_root_hash()?)
+            } else {
+                None
+            };
+
+            // Pre-build alerts and pre-sign RevocationReceipts BEFORE persistence so the event,
+            // `human_alerts`, and `revocation_receipts` commit atomically in one SQLite transaction.
+            let mut pending_alerts = Vec::new();
+            if event.command.kind == EventKind::Escalate
+                && let Ok(esc) = from_cbor::<EscalatePayload>(event.command.payload.as_slice())
+            {
+                pending_alerts.push(NewHumanAlert {
+                    code: format!("escalation_{}", esc.severity.trim().to_ascii_lowercase()),
+                    message: format!("[{}] {}", event.command.author, esc.summary),
+                    proposal_id: None,
+                    seq: event.seq,
+                    created_at: event.timestamp,
+                });
+            }
+            let mut pending_revocations = Vec::new();
+            for eff in &effects {
+                match eff {
+                    Effect::HumanAlert {
+                        code,
+                        message,
+                        proposal_id,
+                        seq,
+                    } => {
+                        pending_alerts.push(NewHumanAlert {
+                            code: code.clone(),
+                            message: message.clone(),
+                            proposal_id: proposal_id.clone(),
+                            seq: *seq,
+                            created_at: event.timestamp,
+                        });
+                    }
+                    Effect::RevokeAgent {
+                        agent_id,
+                        pubkey,
+                        seq,
+                    } => {
+                        let receipt = RevocationReceipt::sign(
+                            agent_id.clone(),
+                            pubkey,
+                            *seq,
+                            event.timestamp,
+                            &server_op_key,
+                        )?;
+                        pending_revocations.push(receipt);
+                    }
+                    _ => {}
+                }
+            }
+
+            // Durable atomic WAL append of event + alerts + revocation receipts BEFORE updating RAM.
+            let (ev_hash, stored_alerts) =
+                store.append_event_atomic(&event, &pending_alerts, &pending_revocations)?;
+
+            Ok(Some((
+                event,
+                ev_hash,
+                next_state,
+                effects,
+                new_checkpoint,
+                checkpoint_notice,
+                dispatch_state_root,
+                stored_alerts,
+                pending_revocations,
+            )))
+        })
+        .await
+        .map_err(|e| McpError::Storage(format!("commit blocking task panicked: {e}")))??;
+
+        let Some((
+            event,
+            ev_hash,
+            next_state,
+            effects,
+            new_checkpoint,
+            checkpoint_notice,
+            dispatch_state_root,
+            stored_alerts,
+            pending_revocations,
+        )) = prepared
+        else {
+            return Ok(None);
         };
-
-        // Precompute exact state_root_hash at `resolving_seq` for any newly emitted ActionCommands
-        // before committing so DispatchProof binds strictly to the resolving state root.
-        let dispatch_state_root = if effects
-            .iter()
-            .any(|e| matches!(e, Effect::DispatchAction(_)))
-        {
-            Some(next_state.state_root_hash()?)
-        } else {
-            None
-        };
-
-        // Durable WAL append BEFORE updating in-memory state.
-        let ev_hash = self.store.append_event(&event)?;
 
         let proposal_resolved =
             next_state.resolved_proposals_len() > current.resolved_proposals_len();
@@ -803,55 +1273,32 @@ impl GovernorRuntime {
             let _ = self.admin_tx.send(cp_event);
         }
 
-        // Persist direct agent escalations into the human alert inbox as well so operators
-        // see both agent escalations and runtime operational alerts in one stream.
-        if event.command.kind == EventKind::Escalate
-            && let Ok(esc) = from_cbor::<EscalatePayload>(event.command.payload.as_slice())
-        {
-            let code = format!("escalation_{}", esc.severity.trim().to_ascii_lowercase());
-            let message = format!("[{}] {}", event.command.author, esc.summary);
-            if let Ok(alert_id) =
-                self.store
-                    .record_alert(&code, &message, None, event.seq, event.timestamp)
-            {
-                let _ = self.admin_tx.send(AdminStreamEvent::HumanAlert {
-                    alert: StoredHumanAlert {
-                        id: alert_id,
-                        code,
-                        message,
-                        proposal_id: None,
-                        seq: event.seq,
-                        created_at: event.timestamp,
-                    },
-                });
-            }
+        for alert in stored_alerts {
+            warn!(
+                code = %alert.code,
+                message = %alert.message,
+                proposal_id = ?alert.proposal_id,
+                seq = alert.seq,
+                "HUMAN ALERT recorded"
+            );
+            let _ = self.admin_tx.send(AdminStreamEvent::HumanAlert { alert });
         }
 
-        // Handle immediate synchronous effects (session revocation, re-handshake, alerts).
+        for receipt in pending_revocations {
+            let _ = self.admin_tx.send(AdminStreamEvent::Revocation { receipt });
+        }
+
+        // Handle immediate synchronous in-memory effects (session revocation, re-handshake, dispatch).
         let mut to_dispatch = Vec::new();
         for eff in &effects {
             match eff {
-                Effect::RevokeAgent {
-                    agent_id,
-                    pubkey,
-                    seq,
-                } => {
+                Effect::RevokeAgent { agent_id, seq, .. } => {
                     let killed = self
                         .sessions
                         .write()
                         .unwrap()
                         .revoke_agent_sessions(agent_id);
                     info!(agent_id = %agent_id, killed_sessions = killed, seq, "revoked expelled agent sessions");
-                    if let Ok(receipt) = RevocationReceipt::sign(
-                        agent_id.clone(),
-                        pubkey,
-                        *seq,
-                        event.timestamp,
-                        &self.server_op_key,
-                    ) {
-                        let _ = self.store.record_revocation_receipt(&receipt);
-                        let _ = self.admin_tx.send(AdminStreamEvent::Revocation { receipt });
-                    }
                     let _ = self.lifecycle_tx.send(AgentLifecycleNotice::Expelled {
                         agent_id: agent_id.clone(),
                         seq: *seq,
@@ -869,32 +1316,7 @@ impl GovernorRuntime {
                         seq: *seq,
                     });
                 }
-                Effect::HumanAlert {
-                    code,
-                    message,
-                    proposal_id,
-                    seq,
-                } => {
-                    warn!(code, message, proposal_id = ?proposal_id, seq, "HUMAN ALERT recorded");
-                    if let Ok(alert_id) = self.store.record_alert(
-                        code,
-                        message,
-                        proposal_id.as_ref(),
-                        *seq,
-                        event.timestamp,
-                    ) {
-                        let _ = self.admin_tx.send(AdminStreamEvent::HumanAlert {
-                            alert: StoredHumanAlert {
-                                id: alert_id,
-                                code: code.clone(),
-                                message: message.clone(),
-                                proposal_id: proposal_id.clone(),
-                                seq: *seq,
-                                created_at: event.timestamp,
-                            },
-                        });
-                    }
-                }
+                Effect::HumanAlert { .. } => {}
                 Effect::DispatchAction(action_cmd) => {
                     if let Some(root) = dispatch_state_root {
                         self.pending_effect_state_roots
@@ -923,7 +1345,7 @@ impl GovernorRuntime {
             self.spawn_action_dispatch(action_cmd);
         }
 
-        Ok(CommitOutcome {
+        Ok(Some(CommitOutcome {
             result: CommitResult {
                 event,
                 event_hash: ev_hash,
@@ -932,27 +1354,109 @@ impl GovernorRuntime {
             proposal_resolved,
             resumed_from_pause,
             sanctioned_agents_changed,
-        })
+        }))
     }
 
-    fn build_server_operational_cmd<T: Serialize>(
-        &self,
+    fn build_server_operational_cmd_bytes(
+        server_op_key: &SigningKeySeed,
         st: &State,
         kind: EventKind,
-        payload: &T,
+        payload_bytes: CanonicalBytes,
     ) -> McpResult<SignedCommand> {
         let mut cmd = SignedCommand {
             author: EventAuthor::Server,
-            author_nonce: st.expected_next_nonce(&EventAuthor::Server),
+            author_nonce: st.checked_expected_next_nonce(&EventAuthor::Server)?,
             recent_checkpoint: st
                 .latest_checkpoint_hash()
                 .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
             kind,
-            payload: CanonicalBytes(to_canonical_cbor(payload)?),
-            author_sig: self.server_op_key.empty_signature(),
+            payload: payload_bytes,
+            author_sig: server_op_key.empty_signature(),
         };
-        self.server_op_key.sign_command(&mut cmd)?;
+        server_op_key.sign_command(&mut cmd)?;
         Ok(cmd)
+    }
+
+    fn build_checkpoint_cmd(
+        server_cp_key: &SigningKeySeed,
+        st: &State,
+    ) -> McpResult<SignedCommand> {
+        let next_cp_id = st
+            .last_checkpoint_id
+            .checked_add(1)
+            .ok_or(governor_core::GovernorError::ArithmeticOverflow)?;
+        let body = CheckpointBody {
+            checkpoint_id: next_cp_id,
+            covers_seq: st.last_seq,
+            covers_head_hash: st.head_hash.0,
+            state_root_hash: st.state_root_hash()?,
+        };
+        let mut cmd = SignedCommand {
+            author: EventAuthor::Server,
+            author_nonce: st.checked_expected_next_nonce(&EventAuthor::Server)?,
+            recent_checkpoint: st
+                .latest_checkpoint_hash()
+                .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
+            kind: EventKind::Checkpoint,
+            payload: CanonicalBytes(to_canonical_cbor(&body)?),
+            author_sig: server_cp_key.empty_signature(),
+        };
+        server_cp_key.sign_command(&mut cmd)?;
+        Ok(cmd)
+    }
+
+    /// Re-check checkpoint need strictly inside `commit_lock` to prevent concurrent tasks from
+    /// emitting duplicate SLH-DSA checkpoints covering the same events.
+    async fn maybe_emit_checkpoint_after_event(
+        self: &Arc<Self>,
+        now: i64,
+        resolved_event_seq: Option<u64>,
+    ) -> McpResult<Option<CommitResult>> {
+        let every_n = self.scheduler_cfg.checkpoint_every_n_events;
+        let cp_key = Arc::clone(&self.server_cp_key);
+        let rt = Arc::clone(self);
+        let outcome = self
+            .commit_locked(now, move |st| {
+                let last_cp_seq = rt.checkpoint.read().unwrap().checkpoint_event_seq;
+                if st.last_seq <= last_cp_seq {
+                    return Ok(None);
+                }
+                let delta = st.last_seq.saturating_sub(last_cp_seq);
+                let resolved_uncovered =
+                    resolved_event_seq.is_some_and(|seq| seq > last_cp_seq);
+                let threshold_reached = every_n > 0 && delta >= every_n;
+                if !resolved_uncovered && !threshold_reached {
+                    return Ok(None);
+                }
+                Self::build_checkpoint_cmd(&cp_key, st).map(Some)
+            })
+            .await?;
+        Ok(outcome.map(|o| o.result))
+    }
+
+    async fn maybe_emit_periodic_checkpoint(
+        self: &Arc<Self>,
+        now: i64,
+    ) -> McpResult<Option<CommitResult>> {
+        let interval = self.scheduler_cfg.checkpoint_interval_secs;
+        if interval <= 0 {
+            return Ok(None);
+        }
+        let cp_key = Arc::clone(&self.server_cp_key);
+        let rt = Arc::clone(self);
+        let outcome = self
+            .commit_locked(now, move |st| {
+                let (last_cp_seq, last_cp_at) = {
+                    let cp = rt.checkpoint.read().unwrap();
+                    (cp.checkpoint_event_seq, cp.timestamp)
+                };
+                if st.last_seq <= last_cp_seq || now.saturating_sub(last_cp_at) < interval {
+                    return Ok(None);
+                }
+                Self::build_checkpoint_cmd(&cp_key, st).map(Some)
+            })
+            .await?;
+        Ok(outcome.map(|o| o.result))
     }
 
     /// Validate, durably persist, apply, and process effects for any `SignedCommand`
@@ -963,7 +1467,10 @@ impl GovernorRuntime {
         cmd: SignedCommand,
         now: i64,
     ) -> McpResult<CommitResult> {
-        let outcome = self.commit_locked(now, |_| Ok(cmd)).await?;
+        let outcome = self
+            .commit_locked(now, move |_| Ok(Some(cmd)))
+            .await?
+            .expect("unconditional command commit");
 
         if outcome.resumed_from_pause {
             self.spawn_pending_effect_recovery();
@@ -979,17 +1486,14 @@ impl GovernorRuntime {
                 .await;
         }
 
-        // Post-resolution or event-count-threshold SLH-DSA Checkpoint (§6.2).
+        // Post-resolution or event-count-threshold SLH-DSA Checkpoint (§6.2), re-checked inside commit_lock.
         if outcome.result.event.command.kind != EventKind::Checkpoint {
-            let last_seq = self.state_snapshot().last_seq;
-            let last_cp_seq = self.checkpoint.read().unwrap().checkpoint_event_seq;
-            let delta = last_seq.saturating_sub(last_cp_seq);
-            if outcome.proposal_resolved
-                || (self.scheduler_cfg.checkpoint_every_n_events > 0
-                    && delta >= self.scheduler_cfg.checkpoint_every_n_events)
-            {
-                let _ = self.emit_checkpoint(outcome.result.event.timestamp).await;
-            }
+            let resolved_seq = outcome
+                .proposal_resolved
+                .then_some(outcome.result.event.seq);
+            let _ = self
+                .maybe_emit_checkpoint_after_event(outcome.result.event.timestamp, resolved_seq)
+                .await;
         }
 
         Ok(outcome.result)
@@ -1002,51 +1506,36 @@ impl GovernorRuntime {
         payload: &T,
         now: i64,
     ) -> McpResult<CommitResult> {
+        let payload_bytes = CanonicalBytes(to_canonical_cbor(payload)?);
+        let op_key = Arc::clone(&self.server_op_key);
         let outcome = self
-            .commit_locked(now, |st| self.build_server_operational_cmd(st, kind, payload))
-            .await?;
+            .commit_locked(now, move |st| {
+                Self::build_server_operational_cmd_bytes(&op_key, st, kind, payload_bytes).map(Some)
+            })
+            .await?
+            .expect("unconditional server operational commit");
 
         if outcome.sanctioned_agents_changed && kind != EventKind::JurorReplaced {
             let _ = self
                 .replace_eligible_jurors(outcome.result.event.timestamp, true)
                 .await;
         }
-        let last_seq = self.state_snapshot().last_seq;
-        let last_cp_seq = self.checkpoint.read().unwrap().checkpoint_event_seq;
-        let delta = last_seq.saturating_sub(last_cp_seq);
-        if outcome.proposal_resolved
-            || (self.scheduler_cfg.checkpoint_every_n_events > 0
-                && delta >= self.scheduler_cfg.checkpoint_every_n_events)
-        {
-            let _ = self.emit_checkpoint(outcome.result.event.timestamp).await;
-        }
+        let resolved_seq = outcome
+            .proposal_resolved
+            .then_some(outcome.result.event.seq);
+        let _ = self
+            .maybe_emit_checkpoint_after_event(outcome.result.event.timestamp, resolved_seq)
+            .await;
         Ok(outcome.result)
     }
 
     /// Author and commit a `Server`-signed SLH-DSA `Checkpoint` event (§6.2).
     pub async fn emit_checkpoint(self: &Arc<Self>, now: i64) -> McpResult<CommitResult> {
+        let cp_key = Arc::clone(&self.server_cp_key);
         let outcome = self
-            .commit_locked(now, |st| {
-                let body = CheckpointBody {
-                    checkpoint_id: st.last_checkpoint_id + 1,
-                    covers_seq: st.last_seq,
-                    covers_head_hash: st.head_hash.0,
-                    state_root_hash: st.state_root_hash()?,
-                };
-                let mut cmd = SignedCommand {
-                    author: EventAuthor::Server,
-                    author_nonce: st.expected_next_nonce(&EventAuthor::Server),
-                    recent_checkpoint: st
-                        .latest_checkpoint_hash()
-                        .ok_or_else(|| McpError::Storage("missing recent checkpoint".into()))?,
-                    kind: EventKind::Checkpoint,
-                    payload: CanonicalBytes(to_canonical_cbor(&body)?),
-                    author_sig: self.server_cp_key.empty_signature(),
-                };
-                self.server_cp_key.sign_command(&mut cmd)?;
-                Ok(cmd)
-            })
-            .await?;
+            .commit_locked(now, move |st| Self::build_checkpoint_cmd(&cp_key, st).map(Some))
+            .await?
+            .expect("unconditional checkpoint commit");
         Ok(outcome.result)
     }
 
@@ -1130,17 +1619,9 @@ impl GovernorRuntime {
             }
         }
 
-        // 4. Periodic checkpoint ONLY if at least one non-checkpoint event occurred since the last checkpoint.
-        let last_seq = self.state_snapshot().last_seq;
-        let (last_cp_seq, last_cp_at) = {
-            let cp = self.checkpoint.read().unwrap();
-            (cp.checkpoint_event_seq, cp.timestamp)
-        };
-        if last_seq > last_cp_seq
-            && self.scheduler_cfg.checkpoint_interval_secs > 0
-            && now.saturating_sub(last_cp_at) >= self.scheduler_cfg.checkpoint_interval_secs
-            && self.emit_checkpoint(now).await.is_ok()
-        {
+        // 4. Periodic checkpoint ONLY if at least one non-checkpoint event occurred since the last
+        //    checkpoint (re-checked inside `commit_lock` to avoid duplicate SLH-DSA checkpoints).
+        if matches!(self.maybe_emit_periodic_checkpoint(now).await, Ok(Some(_))) {
             summary.checkpoints_emitted += 1;
         }
 
@@ -1153,6 +1634,7 @@ impl GovernorRuntime {
         sanctioned_only: bool,
     ) -> McpResult<usize> {
         let mut replaced_count = 0usize;
+        let mut skipped: BTreeSet<(ProposalId, SubPolicyId, AgentId)> = BTreeSet::new();
 
         // Loop because each replacement updates state & `ever_seated`.
         loop {
@@ -1172,26 +1654,45 @@ impl GovernorRuntime {
                     now,
                     sanctioned_only,
                     &alerted,
+                    &skipped,
                 )
             };
 
             match next_action {
                 NextJurorAction::None => break,
                 NextJurorAction::Replace(payload) => {
+                    let skip_key = (
+                        payload.proposal_id.clone(),
+                        payload.sub_policy_id.clone(),
+                        payload.old_juror.clone(),
+                    );
+                    let payload_bytes = CanonicalBytes(to_canonical_cbor(&payload)?);
+                    let op_key = Arc::clone(&self.server_op_key);
                     match self
-                        .commit_locked(now, |st| {
-                            self.build_server_operational_cmd(
+                        .commit_locked(now, move |st| {
+                            Self::build_server_operational_cmd_bytes(
+                                &op_key,
                                 st,
                                 EventKind::JurorReplaced,
-                                &payload,
+                                payload_bytes,
                             )
+                            .map(Some)
                         })
                         .await
                     {
-                        Ok(_) => replaced_count += 1,
+                        Ok(Some(_)) => replaced_count += 1,
+                        Ok(None) => {
+                            skipped.insert(skip_key);
+                        }
                         Err(e) => {
-                            warn!(error = %e, "JurorReplaced submission failed");
-                            break;
+                            warn!(
+                                proposal_id = %skip_key.0,
+                                sub_policy_id = %skip_key.1,
+                                old_juror = %skip_key.2,
+                                error = %e,
+                                "JurorReplaced submission failed; skipping seat and continuing"
+                            );
+                            skipped.insert(skip_key);
                         }
                     }
                 }
@@ -1260,10 +1761,14 @@ fn find_next_juror_replacement(
     now: i64,
     sanctioned_only: bool,
     already_alerted: &BTreeSet<(ProposalId, SubPolicyId)>,
+    skipped: &BTreeSet<(ProposalId, SubPolicyId, AgentId)>,
 ) -> NextJurorAction {
     let mut exhausted: Option<NextJurorAction> = None;
 
     for proposal in state.pending_proposals.values() {
+        if now >= proposal.stage_expires_at {
+            continue;
+        }
         let Some(spec) = constitution.actions.get(&proposal.action_type) else {
             continue;
         };
@@ -1284,7 +1789,9 @@ fn find_next_juror_replacement(
             };
 
             for old_juror in leaf_state.weights.keys() {
-                if leaf_state.ballots.contains_key(old_juror) {
+                if leaf_state.ballots.contains_key(old_juror)
+                    || skipped.contains(&(proposal.id.clone(), sub_id.clone(), old_juror.clone()))
+                {
                     continue;
                 }
                 let reason = match state.org_graph.agents.get(old_juror) {

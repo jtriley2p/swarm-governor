@@ -16,10 +16,12 @@ use governor_mcp::{
     McpResult, MlDsa65Seed, MultiplexedSigner, ResearchManifest, SchedulerConfig, SigningClient,
     SigningKeySeed, SlhDsaSeed, build_admin_router_with_config, build_agent_router,
     default_constitution_template, default_engine, init_workspace, parse_server_pubkey,
-    public_key_from_alg_and_bytes, run_stdio_proxy, unix_now_secs,
+    public_key_from_alg_and_bytes, random_bytes, run_stdio_proxy, unix_now_secs,
+    validate_webhook_url, write_atomic_restricted,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -59,9 +61,16 @@ struct ServeArgs {
     admin_bind: SocketAddr,
     #[arg(long, env = "GOVERNOR_ADMIN_TOKEN")]
     admin_token: Option<String>,
-    /// Allowed CORS origin(s) for admin API (repeatable or comma-separated, e.g. `http://localhost:5173`).
+    /// Explicitly opt in to running the loopback admin API without a bearer token
+    /// (by default a random bearer token is auto-generated if `--admin-token` is omitted).
+    #[arg(long, default_value_t = false)]
+    allow_unauthenticated_admin: bool,
+    /// Allowed CORS origin(s) for admin API (repeatable or comma-separated, e.g. `http://localhost:5173`; `*` is rejected).
     #[arg(long = "admin-cors-origin")]
     admin_cors_origins: Vec<String>,
+    /// Additional allowed `Host` header hostnames for the admin API beyond loopback defaults.
+    #[arg(long = "admin-allowed-host")]
+    admin_allowed_hosts: Vec<String>,
     /// Optional path to built web UI directory (`web/dist`) served directly from the admin server.
     #[arg(long)]
     ui_dir: Option<PathBuf>,
@@ -110,6 +119,9 @@ enum Commands {
         with_signer: bool,
         #[arg(long, default_value = "127.0.0.1:8789")]
         signer_http_bind: SocketAddr,
+        /// Explicitly allow binding the plaintext signer HTTP oracle to a non-loopback address.
+        #[arg(long, default_value_t = false)]
+        allow_non_loopback_signer_http: bool,
         #[arg(long, default_value_t = false)]
         no_sockets: bool,
     },
@@ -146,6 +158,9 @@ enum Commands {
         keys_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:8789")]
         http_bind: SocketAddr,
+        /// Explicitly allow binding the plaintext signer HTTP oracle to a non-loopback address.
+        #[arg(long, default_value_t = false)]
+        allow_non_loopback_signer_http: bool,
         /// Disable Unix domain socket listeners (use localhost HTTP bearer-token mode only).
         #[arg(long, default_value_t = false)]
         no_sockets: bool,
@@ -225,13 +240,23 @@ async fn run() -> McpResult<()> {
             serve,
             with_signer,
             signer_http_bind,
+            allow_non_loopback_signer_http,
             no_sockets,
         } => {
-            validate_admin_bind(serve.admin_bind, serve.admin_token.as_deref())?;
+            validate_admin_cors_origins(&serve.admin_cors_origins)?;
+            if with_signer {
+                validate_signer_bind(signer_http_bind, allow_non_loopback_signer_http)?;
+            }
+            let admin_token_plan = plan_admin_token(
+                serve.admin_bind,
+                serve.admin_token.as_deref(),
+                serve.allow_unauthenticated_admin,
+                &serve.data_dir,
+            )?;
             let engine = default_engine();
             if !serve.data_dir.join("ledger.db").exists() {
-                let server_url = format!("http://{}", serve.bind);
-                let signer_http_url = format!("http://{signer_http_bind}");
+                let server_url = routable_http_url(serve.bind);
+                let signer_http_url = routable_http_url(signer_http_bind);
                 let summary = init_workspace(
                     &constitution,
                     &serve.data_dir,
@@ -254,6 +279,17 @@ async fn run() -> McpResult<()> {
             }
             let runtime = build_runtime(engine, &serve, SchedulerConfig::default())?;
 
+            let mut allowed_hosts = serve.admin_allowed_hosts;
+            if !serve.admin_bind.ip().is_loopback() && !serve.admin_bind.ip().is_unspecified() {
+                allowed_hosts.push(serve.admin_bind.ip().to_string());
+            }
+            let admin_cfg = AdminRouterConfig {
+                admin_token: admin_token_plan.token.clone(),
+                cors_origins: serve.admin_cors_origins,
+                ui_dir: serve.ui_dir,
+                allowed_hosts,
+            };
+
             if with_signer {
                 let manifest_path = serve.data_dir.join("research_manifest.json");
                 let keys_dir = serve.data_dir.join("keys");
@@ -264,7 +300,8 @@ async fn run() -> McpResult<()> {
                     !no_sockets,
                     Some(&initial_state),
                 )?;
-                // Wire in-process lifecycle broadcast for immediate Expel zeroization and KeyRotated reload.
+                // Wire in-process lifecycle broadcast for immediate Expel zeroization (RAM + disk)
+                // and KeyRotated reload (including full reconciliation on broadcast lag).
                 let mut rx = runtime.subscribe_lifecycle();
                 let signer_watch = Arc::clone(&signer);
                 let runtime_watch = Arc::clone(&runtime);
@@ -296,11 +333,33 @@ async fn run() -> McpResult<()> {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(skipped, "lifecycle watcher lagged; reconciling expelled agents against live state");
+                                warn!(skipped, "lifecycle watcher lagged; reconciling expelled and rotated agents against live state");
                                 let snap = runtime_watch.state_snapshot();
                                 for (aid, node) in &snap.org_graph.agents {
                                     if node.status.is_expelled() {
                                         let _ = signer_watch.revoke_and_zeroize_agent(aid);
+                                    } else if let Some(current_pk) =
+                                        signer_watch.registered_agent_pubkey(aid)
+                                        && current_pk != node.pubkey
+                                    {
+                                        match FileKeyBackend::new(&keys_dir_watch)
+                                            .and_then(|fk| fk.get_agent_key(aid))
+                                        {
+                                            Ok(new_seed) if new_seed.public_key() == node.pubkey => {
+                                                if let Err(e) = signer_watch
+                                                    .rotate_agent_key(aid, new_seed)
+                                                    .await
+                                                {
+                                                    warn!(agent_id = %aid, error = %e, "lag reconciliation key rotation failed");
+                                                }
+                                            }
+                                            Ok(_) => {
+                                                warn!(agent_id = %aid, "on-disk key does not yet match rotated ledger pubkey during lag reconciliation");
+                                            }
+                                            Err(e) => {
+                                                warn!(agent_id = %aid, error = %e, "failed reloading rotated key during lag reconciliation");
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -311,36 +370,71 @@ async fn run() -> McpResult<()> {
                 let signer_router = signer.build_http_router();
                 let signer_listener = tokio::net::TcpListener::bind(signer_http_bind).await?;
                 info!(addr = %signer_http_bind, "multiplexed signer HTTP listening");
-                tokio::spawn(async move {
-                    let _ = axum::serve(signer_listener, signer_router).await;
-                });
+                tokio::try_join!(
+                    run_server(
+                        runtime,
+                        serve.bind,
+                        serve.admin_bind,
+                        admin_cfg,
+                        serve.allow_unauthenticated_admin,
+                        admin_token_plan.ephemeral_persist_path,
+                    ),
+                    async {
+                        axum::serve(signer_listener, signer_router)
+                            .await
+                            .map_err(McpError::Io)
+                    }
+                )?;
+                Ok(())
+            } else {
+                run_server(
+                    runtime,
+                    serve.bind,
+                    serve.admin_bind,
+                    admin_cfg,
+                    serve.allow_unauthenticated_admin,
+                    admin_token_plan.ephemeral_persist_path,
+                )
+                .await
             }
-
-            let admin_cfg = AdminRouterConfig {
-                admin_token: serve.admin_token,
-                cors_origins: serve.admin_cors_origins,
-                ui_dir: serve.ui_dir,
-            };
-            run_server(runtime, serve.bind, serve.admin_bind, admin_cfg).await
         }
         Commands::Serve {
             serve,
             checkpoint_every,
             checkpoint_interval_secs,
         } => {
-            validate_admin_bind(serve.admin_bind, serve.admin_token.as_deref())?;
+            validate_admin_cors_origins(&serve.admin_cors_origins)?;
+            let admin_token_plan = plan_admin_token(
+                serve.admin_bind,
+                serve.admin_token.as_deref(),
+                serve.allow_unauthenticated_admin,
+                &serve.data_dir,
+            )?;
             let scheduler_cfg = SchedulerConfig {
                 checkpoint_every_n_events: checkpoint_every,
                 checkpoint_interval_secs,
                 tick_interval: Duration::from_secs(1),
             };
             let runtime = build_runtime(default_engine(), &serve, scheduler_cfg)?;
+            let mut allowed_hosts = serve.admin_allowed_hosts;
+            if !serve.admin_bind.ip().is_loopback() && !serve.admin_bind.ip().is_unspecified() {
+                allowed_hosts.push(serve.admin_bind.ip().to_string());
+            }
             let admin_cfg = AdminRouterConfig {
-                admin_token: serve.admin_token,
+                admin_token: admin_token_plan.token,
                 cors_origins: serve.admin_cors_origins,
                 ui_dir: serve.ui_dir,
+                allowed_hosts,
             };
-            run_server(runtime, serve.bind, serve.admin_bind, admin_cfg).await
+            run_server(
+                runtime,
+                serve.bind,
+                serve.admin_bind,
+                admin_cfg,
+                serve.allow_unauthenticated_admin,
+                admin_token_plan.ephemeral_persist_path,
+            )
+            .await
         }
         Commands::Proxy {
             agent,
@@ -373,8 +467,10 @@ async fn run() -> McpResult<()> {
             manifest,
             keys_dir,
             http_bind,
+            allow_non_loopback_signer_http,
             no_sockets,
         } => {
+            validate_signer_bind(http_bind, allow_non_loopback_signer_http)?;
             let signer = build_signer_from_manifest(&manifest, &keys_dir, !no_sockets, None)?;
             let router = signer.build_http_router();
             let listener = tokio::net::TcpListener::bind(http_bind).await?;
@@ -419,7 +515,7 @@ async fn run() -> McpResult<()> {
         }
         Commands::Verify { ledger, data_dir } => {
             let path = ledger.unwrap_or_else(|| data_dir.join("ledger.db"));
-            let store = EventStore::open(&path)?;
+            let store = EventStore::open_read_only(&path)?;
             let engine = default_engine();
             let report = store.verify_ledger(&engine)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -428,18 +524,126 @@ async fn run() -> McpResult<()> {
     }
 }
 
-fn validate_admin_bind(admin_bind: SocketAddr, admin_token: Option<&str>) -> McpResult<()> {
+fn routable_http_url(bind: SocketAddr) -> String {
+    let ip = bind.ip();
+    let port = bind.port();
+    if ip.is_unspecified() {
+        if ip.is_ipv6() {
+            format!("http://[::1]:{port}")
+        } else {
+            format!("http://127.0.0.1:{port}")
+        }
+    } else if ip.is_ipv6() {
+        format!("http://[{ip}]:{port}")
+    } else {
+        format!("http://{ip}:{port}")
+    }
+}
+
+fn validate_admin_cors_origins(origins: &[String]) -> McpResult<()> {
+    for entry in origins {
+        for part in entry.split(',') {
+            let trimmed = part.trim().trim_end_matches('/');
+            if trimmed == "*" {
+                return Err(McpError::Config(
+                    "wildcard `*` is forbidden in `--admin-cors-origin`; specify explicit origins"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_signer_bind(bind: SocketAddr, allow_non_loopback: bool) -> McpResult<()> {
+    if !bind.ip().is_loopback() && !allow_non_loopback {
+        return Err(McpError::Config(format!(
+            "refusing to bind plaintext signer HTTP oracle on non-loopback address `{bind}` without `--allow-non-loopback-signer-http`"
+        )));
+    }
+    if !bind.ip().is_loopback() {
+        warn!(
+            signer_http_bind = %bind,
+            "plaintext signer HTTP oracle bound to non-loopback address via explicit opt-in"
+        );
+    }
+    Ok(())
+}
+
+struct AdminTokenPlan {
+    token: Option<String>,
+    /// Populated only when an auto-generated ephemeral token should be persisted to disk
+    /// AFTER workspace validation and listener binding succeed.
+    ephemeral_persist_path: Option<PathBuf>,
+}
+
+fn plan_admin_token(
+    admin_bind: SocketAddr,
+    admin_token: Option<&str>,
+    allow_unauthenticated: bool,
+    data_dir: &Path,
+) -> McpResult<AdminTokenPlan> {
+    if let Some(tok) = admin_token.map(str::trim).filter(|t| !t.is_empty()) {
+        return Ok(AdminTokenPlan {
+            token: Some(tok.to_owned()),
+            ephemeral_persist_path: None,
+        });
+    }
+    if !admin_bind.ip().is_loopback() {
+        return Err(McpError::Config(format!(
+            "refusing to bind admin API on non-loopback address `{admin_bind}` without `--admin-token` / `GOVERNOR_ADMIN_TOKEN`"
+        )));
+    }
+    if allow_unauthenticated {
+        warn!(
+            admin_bind = %admin_bind,
+            "admin API running without bearer token on loopback via `--allow-unauthenticated-admin`"
+        );
+        return Ok(AdminTokenPlan {
+            token: None,
+            ephemeral_persist_path: None,
+        });
+    }
+    let generated = Zeroizing::new(hex::encode(random_bytes::<32>()?));
+    Ok(AdminTokenPlan {
+        token: Some(generated.as_str().to_owned()),
+        ephemeral_persist_path: Some(data_dir.join("admin_token")),
+    })
+}
+
+fn persist_ephemeral_admin_token(
+    admin_bind: SocketAddr,
+    token_path: &Path,
+    token: &str,
+) -> McpResult<()> {
+    if let Some(parent) = token_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let token_file_body = Zeroizing::new(format!("{token}\n"));
+    write_atomic_restricted(token_path, token_file_body.as_bytes(), false)?;
+    warn!(
+        admin_bind = %admin_bind,
+        admin_token_file = %token_path.display(),
+        "no `--admin-token` supplied; wrote auto-generated ephemeral admin bearer token to restricted 0600 file (pass `--allow-unauthenticated-admin` on loopback to disable)"
+    );
+    Ok(())
+}
+
+fn validate_admin_bind(
+    admin_bind: SocketAddr,
+    admin_token: Option<&str>,
+    allow_unauthenticated: bool,
+) -> McpResult<()> {
     let has_token = admin_token.is_some_and(|t| !t.trim().is_empty());
     if !admin_bind.ip().is_loopback() && !has_token {
         return Err(McpError::Config(format!(
             "refusing to bind admin API on non-loopback address `{admin_bind}` without `--admin-token` / `GOVERNOR_ADMIN_TOKEN`"
         )));
     }
-    if !has_token {
-        warn!(
-            admin_bind = %admin_bind,
-            "admin API running without bearer token on loopback; set `--admin-token` for authenticated admin access"
-        );
+    if !has_token && !allow_unauthenticated {
+        return Err(McpError::Config(
+            "admin API requires a bearer token unless `--allow-unauthenticated-admin` is explicitly set on loopback".into(),
+        ));
     }
     Ok(())
 }
@@ -449,6 +653,13 @@ fn build_runtime(
     args: &ServeArgs,
     scheduler_cfg: SchedulerConfig,
 ) -> McpResult<Arc<GovernorRuntime>> {
+    if let Some(ref url) = args.escalation_webhook {
+        validate_webhook_url(url).map_err(McpError::Config)?;
+    }
+    if let Some(ref url) = args.sanction_webhook {
+        validate_webhook_url(url).map_err(McpError::Config)?;
+    }
+
     let store = Arc::new(EventStore::open(args.data_dir.join("ledger.db"))?);
     let keys = FileKeyBackend::new(args.data_dir.join("keys"))?;
     let server_op = keys.get_server_operational_key()?;
@@ -464,7 +675,9 @@ fn build_runtime(
                 "invalid --handler `{spec}` (expected `handler_id=https://...`)"
             ))
         })?;
-        registry.register(hid.trim(), Arc::new(HttpWebhookHandler::new(url.trim())));
+        let trimmed_url = url.trim();
+        validate_webhook_url(trimmed_url).map_err(McpError::Config)?;
+        registry.register(hid.trim(), Arc::new(HttpWebhookHandler::new(trimmed_url)));
     }
 
     let evidence =
@@ -487,7 +700,7 @@ fn build_signer_from_manifest(
     enable_sockets: bool,
     live_state: Option<&governor_core::State>,
 ) -> McpResult<Arc<MultiplexedSigner>> {
-    let raw = fs::read_to_string(manifest_path)?;
+    let raw = Zeroizing::new(fs::read_to_string(manifest_path)?);
     let manifest: ResearchManifest = serde_json::from_str(&raw)?;
     let pk_bytes = hex::decode(manifest.server_pubkey_hex.trim())
         .map_err(|e| McpError::Config(format!("invalid server_pubkey_hex in manifest: {e}")))?;
@@ -496,8 +709,17 @@ fn build_signer_from_manifest(
     let file_keys = FileKeyBackend::new(keys_dir)?;
     let pool = Arc::new(governor_mcp::InMemoryKeyBackend::new());
     let signer = MultiplexedSigner::new(manifest.server_url, server_pubkey, Arc::clone(&pool));
+    signer.set_on_disk_keys_dir(keys_dir.to_path_buf());
+    if let Some(manifest_dir) = manifest_path.parent() {
+        let base_dir = if manifest_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            manifest_dir
+        };
+        signer.set_socket_dir(base_dir.join("sockets"));
+    }
 
-    for entry in manifest.agents {
+    for mut entry in manifest.agents {
         if let Some(st) = live_state
             && st
                 .org_graph
@@ -509,8 +731,9 @@ fn build_signer_from_manifest(
             continue;
         }
         let seed = file_keys.get_agent_key(&entry.agent_id)?;
-        let sock = enable_sockets.then_some(entry.socket_path);
-        signer.register_agent(entry.agent_id, seed, Some(entry.bearer_token), sock)?;
+        let sock = enable_sockets.then(|| entry.socket_path.clone());
+        let bearer = std::mem::take(&mut entry.bearer_token);
+        signer.register_agent(entry.agent_id.clone(), seed, Some(bearer), sock)?;
     }
     Ok(signer)
 }
@@ -520,8 +743,29 @@ async fn run_server(
     bind: SocketAddr,
     admin_bind: SocketAddr,
     admin_cfg: AdminRouterConfig,
+    allow_unauthenticated_admin: bool,
+    ephemeral_admin_token_path: Option<PathBuf>,
 ) -> McpResult<()> {
-    validate_admin_bind(admin_bind, admin_cfg.admin_token.as_deref())?;
+    validate_admin_bind(
+        admin_bind,
+        admin_cfg.admin_token.as_deref(),
+        allow_unauthenticated_admin,
+    )?;
+
+    let ui_dir_log = admin_cfg.ui_dir.as_ref().map(|p| p.display().to_string());
+    let ephemeral_token_to_write = ephemeral_admin_token_path
+        .zip(admin_cfg.admin_token.as_ref().map(|t| Zeroizing::new(t.clone())));
+    let agent_router = build_agent_router(Arc::clone(&runtime));
+    let admin_router = build_admin_router_with_config(Arc::clone(&runtime), admin_cfg);
+
+    let agent_listener = tokio::net::TcpListener::bind(bind).await?;
+    let admin_listener = tokio::net::TcpListener::bind(admin_bind).await?;
+
+    // Persist auto-generated ephemeral admin token ONLY after runtime initialization and both
+    // TCP binds succeed, so a failed startup (e.g., EADDRINUSE) never clobbers a live server's token.
+    if let Some((token_path, token)) = ephemeral_token_to_write {
+        persist_ephemeral_admin_token(admin_bind, &token_path, token.as_str())?;
+    }
 
     // Crash recovery: re-dispatch all remaining pending effects from replayed ledger.
     let recovered = runtime.spawn_pending_effect_recovery();
@@ -531,12 +775,6 @@ async fn run_server(
 
     let _scheduler = runtime.spawn_scheduler();
 
-    let ui_dir_log = admin_cfg.ui_dir.as_ref().map(|p| p.display().to_string());
-    let agent_router = build_agent_router(Arc::clone(&runtime));
-    let admin_router = build_admin_router_with_config(Arc::clone(&runtime), admin_cfg);
-
-    let agent_listener = tokio::net::TcpListener::bind(bind).await?;
-    let admin_listener = tokio::net::TcpListener::bind(admin_bind).await?;
     info!(
         agent_bind = %bind,
         admin_bind = %admin_bind,
@@ -545,7 +783,14 @@ async fn run_server(
     );
 
     tokio::try_join!(
-        async { axum::serve(agent_listener, agent_router).await.map_err(McpError::Io) },
+        async {
+            axum::serve(
+                agent_listener,
+                agent_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .map_err(McpError::Io)
+        },
         async { axum::serve(admin_listener, admin_router).await.map_err(McpError::Io) },
     )?;
     Ok(())

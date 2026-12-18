@@ -416,21 +416,43 @@ export function extractMembershipContainment(
   const childrenByParent = new Map<string, string[]>();
   const overflowSubGroupEdges: { child: string; parent: string }[] = [];
 
-  for (const [child, parents] of parentsByChild.entries()) {
-    // Pick deepest parent (tie-broken alphabetically) as primary container parent.
+  const createsCycle = (child: string, candidateParent: string): boolean => {
+    let cur: string | undefined = candidateParent;
+    const seen = new Set<string>();
+    while (cur !== undefined && !seen.has(cur)) {
+      if (cur === child) return true;
+      seen.add(cur);
+      cur = primaryParentByChild.get(cur);
+    }
+    return false;
+  };
+
+  // Process children in deterministic sorted order and skip any parent edge that would
+  // introduce a containment cycle (routing back-edges to `overflowSubGroupEdges` instead).
+  const sortedChildren = Array.from(parentsByChild.keys()).sort((a, b) => a.localeCompare(b));
+  for (const child of sortedChildren) {
+    const parents = parentsByChild.get(child)!;
+    // Pick deepest acyclic parent (tie-broken alphabetically) as primary container parent.
     const sortedParents = [...parents].sort(
       (a, b) => (dagDepths.get(b) ?? 0) - (dagDepths.get(a) ?? 0) || a.localeCompare(b),
     );
-    const primary = sortedParents[0];
-    primaryParentByChild.set(child, primary);
-    const list = childrenByParent.get(primary);
-    if (list) list.push(child);
-    else childrenByParent.set(primary, [child]);
-
-    for (let i = 1; i < sortedParents.length; i++) {
-      overflowSubGroupEdges.push({ child, parent: sortedParents[i] });
+    let primary: string | null = null;
+    for (const candidate of sortedParents) {
+      if (primary === null && !createsCycle(child, candidate)) {
+        primary = candidate;
+        primaryParentByChild.set(child, primary);
+        const list = childrenByParent.get(primary);
+        if (list) list.push(child);
+        else childrenByParent.set(primary, [child]);
+      } else {
+        overflowSubGroupEdges.push({ child, parent: candidate });
+      }
     }
   }
+
+  overflowSubGroupEdges.sort(
+    (a, b) => a.parent.localeCompare(b.parent) || a.child.localeCompare(b.child),
+  );
 
   for (const list of childrenByParent.values()) {
     list.sort((a, b) => a.localeCompare(b));
@@ -473,14 +495,14 @@ export function computeIsolationZoneDescriptors(
 
   const groupIdSet = new Set(sortedGroups.map((g) => g.id));
   const validSubEdges = subGroupOf
-    .filter((e) => groupIdSet.has(e.child) && groupIdSet.has(e.parent))
+    .filter((e) => groupIdSet.has(e.child) && groupIdSet.has(e.parent) && e.child !== e.parent)
     .sort((a, b) => a.parent.localeCompare(b.parent) || a.child.localeCompare(b.child));
 
   const conflicts = new Map<string, Set<string>>();
   for (const g of sortedGroups) conflicts.set(g.id, new Set());
 
   const sortedIso = [...isolatedFrom]
-    .filter(([a, b]) => groupIdSet.has(a) && groupIdSet.has(b))
+    .filter(([a, b]) => groupIdSet.has(a) && groupIdSet.has(b) && a !== b)
     .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
 
   for (const [a, b] of sortedIso) {
@@ -642,8 +664,19 @@ export async function computeMembershipCompoundLayout(
   const positions = new Map<string, PositionedGroupNode>();
 
   if (sortedGroups.length > 0) {
-    const buildNode = (gid: string): ElkCompoundNode => {
-      const children = containment.childrenByParent.get(gid) ?? [];
+    const buildNode = (gid: string, seen = new Set<string>()): ElkCompoundNode => {
+      if (seen.has(gid)) {
+        return {
+          id: gid,
+          width: GROUP_NODE_WIDTH,
+          height: GROUP_NODE_HEIGHT,
+        };
+      }
+      const nextSeen = new Set(seen);
+      nextSeen.add(gid);
+      const children = (containment.childrenByParent.get(gid) ?? []).filter(
+        (c) => !nextSeen.has(c),
+      );
       if (children.length === 0) {
         return {
           id: gid,
@@ -662,7 +695,7 @@ export async function computeMembershipCompoundLayout(
           "elk.nodeSize.constraints": "MINIMUM_SIZE",
           "elk.nodeSize.minimum": `(${GROUP_NODE_WIDTH + CONTAINER_PAD_X * 2},${CONTAINER_PAD_TOP + GROUP_NODE_HEIGHT + CONTAINER_PAD_BOTTOM})`,
         },
-        children: children.map((c) => buildNode(c)),
+        children: children.map((c) => buildNode(c, nextSeen)),
       };
     };
 
@@ -968,7 +1001,7 @@ export async function computeOrgDagLayout(
   const groupIdSet = new Set(sortedGroups.map((g) => g.id));
 
   const validSubEdges = subGroupOf
-    .filter((e) => groupIdSet.has(e.child) && groupIdSet.has(e.parent))
+    .filter((e) => groupIdSet.has(e.child) && groupIdSet.has(e.parent) && e.child !== e.parent)
     .sort((a, b) => a.parent.localeCompare(b.parent) || a.child.localeCompare(b.child));
 
   const positions = new Map<string, PositionedGroupNode>();
@@ -1213,6 +1246,10 @@ export function createLiveForceSimulation(
   const sortedGroups = [...groups].sort((a, b) => a.id.localeCompare(b.id));
   const groupIdSet = new Set(sortedGroups.map((g) => g.id));
 
+  const validSubEdges = subGroupOf
+    .filter((e) => groupIdSet.has(e.parent) && groupIdSet.has(e.child) && e.parent !== e.child)
+    .sort((a, b) => a.parent.localeCompare(b.parent) || a.child.localeCompare(b.child));
+
   const depthEdges =
     focusEdge === "authority"
       ? authorityOver
@@ -1224,7 +1261,7 @@ export function createLiveForceSimulation(
               e.source.id !== e.target,
           )
           .map((e) => ({ parent: e.source.id, child: e.target }))
-      : subGroupOf;
+      : validSubEdges;
 
   const depths = computeDagDepths(
     sortedGroups.map((g) => g.id),
@@ -1250,10 +1287,6 @@ export function createLiveForceSimulation(
   const nodeById = new Map(simNodes.map((nd) => [nd.id, nd]));
   const simLinks: ForceGroupSimLink[] = [];
   const seenLinkKeys = new Set<string>();
-
-  const validSubEdges = subGroupOf
-    .filter((e) => groupIdSet.has(e.parent) && groupIdSet.has(e.child))
-    .sort((a, b) => a.parent.localeCompare(b.parent) || a.child.localeCompare(b.child));
 
   for (const e of validSubEdges) {
     const key = `sg:${e.parent}->${e.child}`;
@@ -1283,7 +1316,7 @@ export function createLiveForceSimulation(
   const isolatedRepulsionPairs: [ForceGroupSimNode, ForceGroupSimNode, number][] = [];
   const seenIsoPairs = new Set<string>();
   const sortedIso = [...isolatedFrom]
-    .filter(([a, b]) => groupIdSet.has(a) && groupIdSet.has(b))
+    .filter(([a, b]) => groupIdSet.has(a) && groupIdSet.has(b) && a !== b)
     .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
 
   for (const [a, b] of sortedIso) {
@@ -1531,15 +1564,23 @@ export function createMembershipCompoundForceSimulation(
     offsets: Map<string, { dx: number; dy: number; width: number; height: number }>;
   }
 
-  const packSubtree = (gid: string): LocalSubtree => {
-    const children = containment.childrenByParent.get(gid) ?? [];
+  const packSubtree = (gid: string, seen = new Set<string>()): LocalSubtree => {
     const offsets = new Map<string, { dx: number; dy: number; width: number; height: number }>();
+    if (seen.has(gid)) {
+      offsets.set(gid, { dx: 0, dy: 0, width: GROUP_NODE_WIDTH, height: GROUP_NODE_HEIGHT });
+      return { rootId: gid, width: GROUP_NODE_WIDTH, height: GROUP_NODE_HEIGHT, offsets };
+    }
+    const nextSeen = new Set(seen);
+    nextSeen.add(gid);
+    const children = (containment.childrenByParent.get(gid) ?? []).filter(
+      (c) => !nextSeen.has(c),
+    );
     if (children.length === 0) {
       offsets.set(gid, { dx: 0, dy: 0, width: GROUP_NODE_WIDTH, height: GROUP_NODE_HEIGHT });
       return { rootId: gid, width: GROUP_NODE_WIDTH, height: GROUP_NODE_HEIGHT, offsets };
     }
 
-    const packedChildren = children.map((c) => packSubtree(c));
+    const packedChildren = children.map((c) => packSubtree(c, nextSeen));
     const childGap = 32;
     const cols = packedChildren.length > 3 ? 2 : packedChildren.length;
     const rowHeights: number[] = [];

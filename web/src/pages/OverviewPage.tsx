@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   fetchAlerts,
@@ -12,6 +12,7 @@ import type { ProposalSummary } from "../api/types";
 import { FlintIcon, FlintLoader } from "../components/FlintIcon";
 import { useUnixNow } from "../hooks/useNow";
 import {
+  computeClockOffsetSecs,
   formatCountdown,
   formatProposalOutcome,
   formatUnixTs,
@@ -22,6 +23,9 @@ import { useGovernorStore } from "../store/useGovernorStore";
 export function OverviewPage() {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
+  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
+  const pendingOverviewScrollTarget = useGovernorStore((s) => s.pendingOverviewScrollTarget);
+  const clearPendingOverviewScroll = useGovernorStore((s) => s.clearPendingOverviewScroll);
   const unreadAlertCount = useGovernorStore((s) => s.unreadAlertCount);
   const markAllAlertsRead = useGovernorStore((s) => s.markAllAlertsRead);
   const jumpToProposalLedger = useGovernorStore((s) => s.jumpToProposalLedger);
@@ -31,50 +35,72 @@ export function OverviewPage() {
   const [proposalFilter, setProposalFilter] = useState<"pending" | "resolved" | "all">("pending");
   const nowSecs = useUnixNow();
 
+  useEffect(() => {
+    if (!pendingOverviewScrollTarget) return;
+    const targetId = pendingOverviewScrollTarget;
+    clearPendingOverviewScroll();
+    const frame = requestAnimationFrame(() => {
+      document.getElementById(targetId)?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [pendingOverviewScrollTarget, clearPendingOverviewScroll]);
+
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const healthQ = useQuery({
-    queryKey: ["health", adminBaseUrl, adminToken],
+    queryKey: ["health", adminBaseUrl, connectionEpoch],
     queryFn: ({ signal }) => fetchHealth(cfg, signal),
     retry: false,
   });
 
   const orgQ = useQuery({
-    queryKey: ["orgSummary", adminBaseUrl, adminToken],
+    queryKey: ["orgSummary", adminBaseUrl, connectionEpoch],
     queryFn: ({ signal }) => fetchOrgSummary(cfg, signal),
     retry: false,
   });
 
   const proposalsQ = useQuery({
-    queryKey: ["proposals", adminBaseUrl, adminToken, proposalFilter],
+    queryKey: ["proposals", adminBaseUrl, connectionEpoch, proposalFilter],
     queryFn: ({ signal }) =>
       fetchProposals(cfg, { status: proposalFilter, limit: 50 }, signal),
     retry: false,
   });
 
   const alertsQ = useQuery({
-    queryKey: ["alerts", adminBaseUrl, adminToken],
+    queryKey: ["alerts", adminBaseUrl, connectionEpoch],
     queryFn: ({ signal }) => fetchAlerts(cfg, 100, signal),
     retry: false,
   });
 
   const effectsQ = useQuery({
-    queryKey: ["effects", adminBaseUrl, adminToken],
+    queryKey: ["effects", adminBaseUrl, connectionEpoch],
     queryFn: ({ signal }) => fetchEffects(cfg, signal),
     retry: false,
   });
 
   const revocationsQ = useQuery({
-    queryKey: ["revocations", adminBaseUrl, adminToken],
+    queryKey: ["revocations", adminBaseUrl, connectionEpoch],
     queryFn: ({ signal }) => fetchRevocations(cfg, signal),
     retry: false,
   });
 
   const clockOffset = useMemo(() => {
-    const serverTime = proposalsQ.data?.server_time ?? healthQ.data?.server_time;
-    if (!serverTime) return 0;
-    return serverTime - Math.floor(Date.now() / 1000);
-  }, [proposalsQ.data?.server_time, healthQ.data?.server_time]);
+    if (proposalsQ.data?.server_time && proposalsQ.dataUpdatedAt > 0) {
+      return computeClockOffsetSecs(proposalsQ.data.server_time, proposalsQ.dataUpdatedAt);
+    }
+    if (healthQ.data?.server_time && healthQ.dataUpdatedAt > 0) {
+      return computeClockOffsetSecs(healthQ.data.server_time, healthQ.dataUpdatedAt);
+    }
+    return 0;
+  }, [
+    proposalsQ.data?.server_time,
+    proposalsQ.dataUpdatedAt,
+    healthQ.data?.server_time,
+    healthQ.dataUpdatedAt,
+  ]);
 
   const effectiveNow = nowSecs + clockOffset;
 
@@ -132,8 +158,14 @@ export function OverviewPage() {
         <KpiCard
           staggerClass="flint-stagger-4"
           label="Effects & CRL"
-          value={health ? `${pendingEffects.length} queued` : "—"}
-          sub={`${revocations.length} revoked · ${alerts.length} alerts`}
+          value={
+            effectsQ.data
+              ? `${pendingEffects.length} queued`
+              : health
+                ? `${health.pending_effects_count} queued`
+                : "—"
+          }
+          sub={`${revocationsQ.data ? revocations.length : "—"} revoked · ${alertsQ.data ? alerts.length : "—"} alerts`}
         />
       </section>
 
@@ -147,7 +179,7 @@ export function OverviewPage() {
               <div className="flex items-center gap-[var(--space-3)] py-[var(--component-card-header-padding-y)]">
                 <h2 className="flint-heading text-[var(--color-text-default)]">Proposals</h2>
                 <span className="flint-code text-[var(--color-text-subtle)]">
-                  {proposalsQ.data?.total_matched ?? 0}
+                  {proposalsQ.data ? proposalsQ.data.total_matched : "—"}
                 </span>
               </div>
 
@@ -169,6 +201,25 @@ export function OverviewPage() {
             {proposalsQ.isLoading ? (
               <div className="p-[var(--component-card-padding)]">
                 <FlintLoader label="Loading proposals" />
+              </div>
+            ) : proposalsQ.isError ? (
+              <div className="flex flex-wrap items-center justify-between gap-[var(--space-3)] px-[var(--component-card-padding)] py-[var(--space-6)]">
+                <div className="flex items-center gap-[var(--space-2)] text-[var(--color-status-danger)]">
+                  <FlintIcon role="error" size={16} />
+                  <span className="flint-small text-[var(--color-text-default)]">
+                    Failed to load proposals:{" "}
+                    {proposalsQ.error instanceof Error
+                      ? proposalsQ.error.message
+                      : "request failed"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void proposalsQ.refetch()}
+                  className="flint-btn-secondary flint-btn-sm"
+                >
+                  Retry
+                </button>
               </div>
             ) : proposals.length === 0 ? (
               <div className="flint-small px-[var(--component-card-padding)] py-[var(--space-8)] text-[var(--color-text-subtle)]">
@@ -341,7 +392,7 @@ export function OverviewPage() {
                       </div>
                       <div className="flint-code flex items-center justify-between text-[var(--color-text-subtle)]">
                         <span>
-                          {rev.pubkey_alg} · {shortHash(rev.pubkey_hash_hex, 8, 4)}
+                          {rev.pubkey_alg} · {shortHash(rev.pubkey_hex, 8, 4)}
                         </span>
                         <span>{formatUnixTs(rev.timestamp)}</span>
                       </div>

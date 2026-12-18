@@ -24,6 +24,9 @@ pub const FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS: &str = "insufficient_eligible_vo
 /// Well-known kernel failure code when a compound policy (`WeightedCombine` / `All` / `Any`) fails.
 pub const FAILURE_COMPOUND_NOT_MET: &str = "compound_not_met";
 
+/// Well-known kernel failure code when a passed proposal fails during `ActionModule::execute`.
+pub const FAILURE_EXECUTION_FAILED: &str = "execution_failed";
+
 /// Voter selection target for a `LeafPolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

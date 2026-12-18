@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use governor_core::{
     ActionSpec, ActionType, CanonicalBytes, CanonicalValue, Constitution, GovernorError, Hash,
     HashBytes, PluginSpec, Policy, ProposalGuard, ProposalGuardCtx, ProposalId,
-    ProposalResolvedCtx, State, TypedParams, TypedValue, canonical_hash, from_cbor,
+    ProposalResolvedCtx, State, TypedParams, TypedValue, canonical_hash, from_canonical_cbor,
     to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ pub fn compute_effective_dedup_key(
     let Some(spec) = effective_guards.iter().find(|g| g.kind == GUARD_DEDUP_KEY) else {
         return Ok(None);
     };
-    let cfg: DedupKeyConfig = from_cbor(spec.config.as_slice())?;
+    let cfg: DedupKeyConfig = from_canonical_cbor(spec.config.as_slice())?;
     compute_dedup_key(action_type, &cfg.fields, params)
 }
 
@@ -66,7 +66,7 @@ pub struct DedupKeyGuard;
 impl DedupKeyGuard {
     pub fn read_state(state: &State) -> Result<DedupGuardState, GovernorError> {
         match state.module_state_entry(STATE_KEY) {
-            Some(bytes) => from_cbor(bytes.as_slice()),
+            Some(bytes) => from_canonical_cbor(bytes.as_slice()),
             None => Ok(DedupGuardState::default()),
         }
     }
@@ -105,9 +105,11 @@ impl ProposalGuard for DedupKeyGuard {
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
         let cfg: DedupKeyConfig =
-            from_cbor(cfg_bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
-                plugin: self.id().to_owned(),
-                message: e.to_string(),
+            from_canonical_cbor(cfg_bytes.as_slice()).map_err(|e| {
+                GovernorError::InvalidPluginConfig {
+                    plugin: self.id().to_owned(),
+                    message: e.to_string(),
+                }
             })?;
         if cfg.fields.is_empty() {
             return Err(GovernorError::InvalidPluginConfig {
@@ -133,7 +135,7 @@ impl ProposalGuard for DedupKeyGuard {
         ctx: &ProposalGuardCtx<'_>,
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let cfg: DedupKeyConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: DedupKeyConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let Some(dk) = compute_dedup_key(ctx.action_type, &cfg.fields, ctx.params)? else {
             return Ok(());
         };
@@ -163,7 +165,7 @@ impl ProposalGuard for DedupKeyGuard {
         ctx: &ProposalResolvedCtx<'_>,
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let cfg: DedupKeyConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: DedupKeyConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let Some(dk) =
             compute_dedup_key(&ctx.proposal.action_type, &cfg.fields, &ctx.proposal.params)?
         else {

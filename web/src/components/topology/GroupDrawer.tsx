@@ -28,6 +28,7 @@ export function GroupDrawer({
 }: GroupDrawerProps) {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
+  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
 
   const [tab, setTab] = useState<DrawerTab>("roster");
   const [searchInput, setSearchInput] = useState("");
@@ -37,6 +38,7 @@ export function GroupDrawer({
   const [membershipFilter, setMembershipFilter] = useState<"" | "direct" | "transitive">("");
 
   const isVirtual = groupId === ALL_ACTIVE_GROUP_ID;
+  const effectiveTab: DrawerTab = isVirtual ? "roster" : tab;
   const group = useMemo(
     () => (isVirtual ? null : org.groups.find((g) => g.id === groupId) ?? null),
     [org.groups, groupId, isVirtual],
@@ -44,7 +46,10 @@ export function GroupDrawer({
 
   useEffect(() => {
     setMembershipFilter("");
-  }, [groupId]);
+    if (isVirtual) {
+      setTab("roster");
+    }
+  }, [groupId, isVirtual]);
 
   useEffect(() => {
     if (hasChildDrawerOpen) return;
@@ -85,7 +90,7 @@ export function GroupDrawer({
     queryKey: [
       "agents",
       adminBaseUrl,
-      adminToken,
+      connectionEpoch,
       groupId,
       statusFilter,
       minStrikes ?? "",
@@ -263,7 +268,7 @@ export function GroupDrawer({
       <div className="flex items-center gap-[var(--space-1)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)]">
         <button
           type="button"
-          data-active={tab === "roster"}
+          data-active={effectiveTab === "roster"}
           onClick={() => setTab("roster")}
           className="flint-tab"
         >
@@ -273,7 +278,7 @@ export function GroupDrawer({
         {!isVirtual && (
           <button
             type="button"
-            data-active={tab === "relations"}
+            data-active={effectiveTab === "relations"}
             onClick={() => setTab("relations")}
             className="flint-tab"
           >
@@ -286,7 +291,7 @@ export function GroupDrawer({
       </div>
 
       {/* Tab Body */}
-      {tab === "roster" ? (
+      {effectiveTab === "roster" ? (
         <div key="roster" className="flint-view-enter flex min-h-0 flex-1 flex-col">
           {/* Roster Filter Controls */}
           <div className="flex flex-col gap-[var(--space-3)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] py-[var(--space-4)]">

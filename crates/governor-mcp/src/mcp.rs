@@ -2,12 +2,13 @@
 //! and separate Agent MCP vs. Human/Auditor Admin HTTP routers (§5.2, §6.2, §7.3, §8).
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{FromRequestParts, State as AxumState};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request, State as AxumState};
 use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -651,8 +652,27 @@ fn mcp_tool_ok(id: JsonValue, structured: JsonValue) -> JsonRpcResponse {
     )
 }
 
+const MAX_AUTH_BODY_BYTES: usize = 64 * 1024;
+const MAX_AUTH_SIGNATURE_HEX_LEN: usize = 32 * 1024;
+const MAX_MCP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 fn mcp_tool_err(id: JsonValue, err: McpError) -> JsonRpcResponse {
-    let msg = err.to_string();
+    let msg = match &err {
+        McpError::Protocol(_)
+        | McpError::Config(_)
+        | McpError::Core(_)
+        | McpError::Evidence(_)
+        | McpError::Auth(_)
+        | McpError::Forbidden(_)
+        | McpError::Expelled(_)
+        | McpError::RehandshakeRequired(_)
+        | McpError::RateLimited(_)
+        | McpError::CheckpointInvalid(_) => err.to_string(),
+        _ => {
+            tracing::error!(error = %err, "internal MCP tool error");
+            "internal server error".to_owned()
+        }
+    };
     JsonRpcResponse::ok(
         id,
         json!({
@@ -669,16 +689,48 @@ fn mcp_tool_err(id: JsonValue, err: McpError) -> JsonRpcResponse {
 
 impl IntoResponse for McpError {
     fn into_response(self) -> Response {
-        let (status, code) = match &self {
-            Self::Auth(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            Self::RehandshakeRequired(_) => (StatusCode::CONFLICT, "rehandshake_required"),
-            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        if let Self::Expelled(_) = &self {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "code": "expelled",
+                    "expelled": true,
+                    "error": self.to_string(),
+                })),
+            )
+                .into_response();
+        }
+        let (status, code, public_msg) = match &self {
+            Self::Auth(_) => (StatusCode::UNAUTHORIZED, "unauthorized", self.to_string()),
+            Self::RehandshakeRequired(_) => (
+                StatusCode::CONFLICT,
+                "rehandshake_required",
+                self.to_string(),
+            ),
+            Self::RateLimited(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                self.to_string(),
+            ),
+            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden", self.to_string()),
+            Self::CheckpointInvalid(_) => (
+                StatusCode::BAD_GATEWAY,
+                "checkpoint_invalid",
+                self.to_string(),
+            ),
             Self::Protocol(_) | Self::Config(_) | Self::Core(_) | Self::Evidence(_) => {
-                (StatusCode::BAD_REQUEST, "error")
+                (StatusCode::BAD_REQUEST, "error", self.to_string())
             }
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, "error"),
+            _ => {
+                tracing::error!(error = %self, "internal server error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "error",
+                    "internal server error".to_owned(),
+                )
+            }
         };
-        (status, Json(json!({ "code": code, "error": self.to_string() }))).into_response()
+        (status, Json(json!({ "code": code, "error": public_msg }))).into_response()
     }
 }
 
@@ -698,14 +750,9 @@ pub(crate) fn extract_session_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    // Compare fixed-size 32-byte BLAKE3 digests so token length is never leaked by early return;
+    // `blake3::Hash::eq` performs constant-time comparison across all 32 bytes.
+    blake3::hash(a) == blake3::hash(b)
 }
 
 struct AuthenticatedAgent(AgentId);
@@ -727,8 +774,14 @@ impl FromRequestParts<Arc<GovernorRuntime>> for AuthenticatedAgent {
 /// Never exposes admin/auditor controls, raw `seq`, raw checkpoints, or unredacted state.
 pub fn build_agent_router(runtime: Arc<GovernorRuntime>) -> Router {
     Router::new()
-        .route("/auth/challenge", post(agent_auth_challenge))
-        .route("/auth/verify", post(agent_auth_verify))
+        .route(
+            "/auth/challenge",
+            post(agent_auth_challenge).layer(DefaultBodyLimit::max(MAX_AUTH_BODY_BYTES)),
+        )
+        .route(
+            "/auth/verify",
+            post(agent_auth_verify).layer(DefaultBodyLimit::max(MAX_AUTH_BODY_BYTES)),
+        )
         .route("/agent/checkpoint", get(agent_get_checkpoint))
         .route("/agent/nonce", get(agent_get_nonce))
         .route("/mcp", post(agent_mcp_endpoint))
@@ -737,10 +790,25 @@ pub fn build_agent_router(runtime: Arc<GovernorRuntime>) -> Router {
 
 async fn agent_auth_challenge(
     AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
+    extensions: Extensions,
     Json(req): Json<ChallengeRequest>,
 ) -> McpResult<Json<ChallengeResponse>> {
-    let (challenge_id, challenge, expires_at) =
-        runtime.issue_auth_challenge(req.agent_id, unix_now_secs())?;
+    if req.agent_id.as_str().is_empty()
+        || req.agent_id.as_str().len() > crate::runtime::MAX_AUTH_AGENT_ID_LEN
+    {
+        return Err(McpError::Protocol(format!(
+            "agent_id must be 1..={} bytes",
+            crate::runtime::MAX_AUTH_AGENT_ID_LEN
+        )));
+    }
+    let client_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string());
+    let (challenge_id, challenge, expires_at) = runtime.issue_auth_challenge_with_ip(
+        req.agent_id,
+        client_ip.as_deref(),
+        unix_now_secs(),
+    )?;
     Ok(Json(ChallengeResponse {
         challenge_id,
         challenge_hex: hex::encode(challenge),
@@ -751,31 +819,50 @@ async fn agent_auth_challenge(
 async fn agent_auth_verify(
     AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
     Json(req): Json<VerifyRequest>,
-) -> McpResult<Json<VerifyResponse>> {
-    let sig = hex::decode(&req.signature_hex)
-        .map_err(|e| McpError::Auth(format!("invalid signature_hex: {e}")))?;
-    let (session, last_nonce, agent_checkpoint) = runtime.verify_auth_challenge(
-        &req.agent_id,
-        &req.challenge_id,
-        &sig,
-        unix_now_secs(),
-    )?;
+) -> Response {
+    if req.agent_id.as_str().is_empty()
+        || req.agent_id.as_str().len() > crate::runtime::MAX_AUTH_AGENT_ID_LEN
+        || req.signature_hex.len() > MAX_AUTH_SIGNATURE_HEX_LEN
+        || !runtime.has_pending_challenge(&req.challenge_id)
+    {
+        return McpError::Auth("authentication failed".into()).into_response();
+    }
+    let Ok(sig) = hex::decode(&req.signature_hex) else {
+        return McpError::Auth("authentication failed".into()).into_response();
+    };
+    let (session, last_nonce, agent_checkpoint) = match runtime
+        .verify_auth_challenge(&req.agent_id, &req.challenge_id, &sig, unix_now_secs())
+        .await
+    {
+        Ok(res) => res,
+        Err(McpError::Expelled(msg)) => {
+            let receipt = runtime.latest_revocation_receipt_for_agent(&req.agent_id);
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "code": "expelled",
+                    "expelled": true,
+                    "error": msg,
+                    "revocation_receipt": receipt,
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => return e.into_response(),
+    };
     let st = runtime.state_snapshot();
-    let constitution = st
-        .constitution()
-        .map_err(|_| McpError::Config("uninitialized".into()))?;
-    let actions = constitution
-        .actions
-        .iter()
-        .map(|(k, spec)| (k.as_str().to_owned(), spec.params_schema.clone()))
-        .collect();
-    Ok(Json(VerifyResponse {
+    if st.constitution().is_err() {
+        return McpError::Config("uninitialized".into()).into_response();
+    }
+    let actions = crate::projection::visible_action_schemas_for_agent(&st, &session.agent_id);
+    Json(VerifyResponse {
         session_token: session.session_token,
         agent_id: session.agent_id,
         last_nonce,
         agent_checkpoint,
         actions,
-    }))
+    })
+    .into_response()
 }
 
 async fn agent_get_checkpoint(
@@ -800,15 +887,16 @@ async fn agent_get_nonce(
 
 async fn agent_mcp_endpoint(
     AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
-    headers: HeaderMap,
-    Json(req): Json<JsonRpcRequest>,
+    req: Request,
 ) -> Response {
-    let id = req.id.clone().unwrap_or(JsonValue::Null);
+    // Authenticate the session token BEFORE reading or buffering the HTTP request body.
+    let (parts, body_stream) = req.into_parts();
+    let headers = parts.headers;
     let Some(token) = extract_session_token(&headers) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(JsonRpcResponse::err(
-                id,
+                JsonValue::Null,
                 ERR_AUTH_REQUIRED,
                 "missing MCP session token",
                 None,
@@ -822,10 +910,25 @@ async fn agent_mcp_endpoint(
             return (
                 StatusCode::CONFLICT,
                 Json(JsonRpcResponse::err(
-                    id,
+                    JsonValue::Null,
                     ERR_REHANDSHAKE_REQUIRED,
                     msg,
                     Some(json!({ "rehandshake_required": true })),
+                )),
+            )
+                .into_response();
+        }
+        Err(McpError::Expelled(msg)) => {
+            let receipt = runtime
+                .session_agent_id(token)
+                .and_then(|aid| runtime.latest_revocation_receipt_for_agent(&aid));
+            return (
+                StatusCode::FORBIDDEN,
+                Json(JsonRpcResponse::err(
+                    JsonValue::Null,
+                    ERR_FORBIDDEN,
+                    msg,
+                    Some(json!({ "expelled": true, "revocation_receipt": receipt })),
                 )),
             )
                 .into_response();
@@ -834,10 +937,10 @@ async fn agent_mcp_endpoint(
             return (
                 StatusCode::FORBIDDEN,
                 Json(JsonRpcResponse::err(
-                    id,
+                    JsonValue::Null,
                     ERR_FORBIDDEN,
                     msg,
-                    Some(json!({ "expelled": true })),
+                    None,
                 )),
             )
                 .into_response();
@@ -846,9 +949,39 @@ async fn agent_mcp_endpoint(
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(JsonRpcResponse::err(
-                    id,
+                    JsonValue::Null,
                     ERR_AUTH_REQUIRED,
                     e.to_string(),
+                    None,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let body = match axum::body::to_bytes(body_stream, MAX_MCP_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(JsonRpcResponse::err(
+                    JsonValue::Null,
+                    -32600,
+                    "MCP request body exceeds maximum size limit",
+                    None,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let req: JsonRpcRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(JsonRpcResponse::err(
+                    JsonValue::Null,
+                    -32700,
+                    format!("invalid JSON-RPC payload: {e}"),
                     None,
                 )),
             )

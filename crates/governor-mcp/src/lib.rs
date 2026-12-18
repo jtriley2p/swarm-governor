@@ -31,8 +31,8 @@ pub use config::{
 };
 pub use dispatcher::{
     ActionHandler, DEFAULT_MAX_DISPATCH_ATTEMPTS, DispatchError, DispatcherConfig, EscalateHandler,
-    HandlerRegistry, HttpWebhookHandler, SanctionHandler, SignedActionDispatch,
-    dispatch_with_retry,
+    HandlerRegistry, HttpWebhookHandler, MAX_WEBHOOK_ERROR_BODY_BYTES, SanctionHandler,
+    SignedActionDispatch, dispatch_with_retry, validate_webhook_url,
 };
 pub use error::{McpError, McpResult};
 pub use evidence::{EvidenceFetchResponse, EvidenceSource, UntrustedEvidenceContent};
@@ -43,6 +43,7 @@ pub use keys::{
     SigningKeySeed, SlhDsaSeed, decode_hash32, format_server_pubkey_file, normalize_alg_name,
     parse_public_key, parse_server_pubkey, public_key_from_alg_and_bytes, random_bytes,
     session_auth_signing_bytes, verify_session_auth, verify_session_auth_with_engine,
+    write_atomic_restricted,
 };
 pub use mcp::{
     AdminRouterConfig, JsonRpcError, JsonRpcRequest, JsonRpcResponse, build_admin_router,
@@ -55,7 +56,7 @@ pub use projection::{
     RedactedProposalView, ResolvedLeafView, UntrustedText, build_agent_status_projection,
     visible_tools_for_agent,
 };
-pub use proxy::{run_stdio_bridge, run_stdio_proxy};
+pub use proxy::{MAX_PROXY_FRAME_BYTES, run_stdio_bridge, run_stdio_proxy};
 pub use runtime::{
     AdminCheckpointRecord, AdminStreamEvent, AgentLifecycleNotice, CommitResult, GovernorRuntime,
     SchedulerConfig, SchedulerTickSummary, extract_raw_checkpoints, sortition_leaf_can_still_pass,
@@ -63,7 +64,7 @@ pub use runtime::{
 };
 pub use signer::MultiplexedSigner;
 pub use store::{
-    EventQuery, EventQueryResult, EventStore, StoredHumanAlert, VerificationReport,
+    EventQuery, EventQueryResult, EventStore, NewHumanAlert, StoredHumanAlert, VerificationReport,
     extract_event_proposal_id,
 };
 

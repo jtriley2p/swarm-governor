@@ -1,7 +1,28 @@
 import { describe, expect, test } from "bun:test";
-import { buildAdminUrl } from "./client";
-import { parseSseChunk } from "./stream";
-import { formatCountdown, formatProposalOutcome } from "../lib/format";
+import { ApiError, buildAdminUrl, buildAuthHeaders, validateAdminToken, validateBaseUrl } from "./client";
+import {
+  isEventStreamContentType,
+  isValidSseEventId,
+  MAX_SSE_BUFFER_BYTES,
+  parseAdminStreamFrame,
+  parseSseChunk,
+} from "./stream";
+import {
+  computeClockOffsetSecs,
+  formatCountdown,
+  formatProposalOutcome,
+  formatUnixDateTime,
+  formatUnixTs,
+  formatVoteChoice,
+  shortHash,
+  summarizeEventPayload,
+} from "../lib/format";
+import {
+  hydrateSessionConnection,
+  MAX_SEEN_ALERT_IDS,
+  pruneSeenAlertIds,
+  useGovernorStore,
+} from "../store/useGovernorStore";
 
 describe("Phase 1 web API client & SSE parser", () => {
   test("parseSseChunk parses complete frames and retains partial trailing buffer", () => {
@@ -48,16 +69,301 @@ describe("Phase 1 web API client & SSE parser", () => {
     ).toBe("http://127.0.0.1:8788/admin/events?from_seq=10&include_cbor=true");
   });
 
-  test("formatCountdown and formatProposalOutcome handle edge cases", () => {
+  test("validateAdminToken and buildAuthHeaders reject newlines, controls, spaces, and non-ASCII", () => {
+    expect(validateAdminToken("  tok_abc-123.XYZ=  ")).toEqual({
+      ok: true,
+      value: "tok_abc-123.XYZ=",
+    });
+    expect(validateAdminToken("")).toEqual({ ok: true, value: "" });
+    expect(buildAuthHeaders("  tok_abc  ")).toEqual({ Authorization: "Bearer tok_abc" });
+    expect(buildAuthHeaders("")).toEqual({});
+
+    for (const bad of ["tok\nEvil: 1", "tok\r\n", "tok with space", "tok\x00null", "toké", "tok🔑"]) {
+      const res = validateAdminToken(bad);
+      expect(res.ok).toBe(false);
+      expect(() => buildAuthHeaders(bad)).toThrow(ApiError);
+      try {
+        buildAuthHeaders(bad);
+      } catch (err) {
+        expect(err).toBeInstanceOf(ApiError);
+        expect((err as ApiError).code).toBe("invalid_token");
+      }
+    }
+  });
+
+  test("SSE hardening helpers validate Content-Type, frame structure, and buffer cap", () => {
+    expect(MAX_SSE_BUFFER_BYTES).toBe(2 * 1024 * 1024);
+    expect(isEventStreamContentType("text/event-stream")).toBe(true);
+    expect(isEventStreamContentType("Text/Event-Stream; charset=utf-8")).toBe(true);
+    expect(isEventStreamContentType("application/json")).toBe(false);
+    expect(isEventStreamContentType("text/html")).toBe(false);
+    expect(isEventStreamContentType(null)).toBe(false);
+    expect(isEventStreamContentType("")).toBe(false);
+
+    expect(parseAdminStreamFrame('{"type":"sync","last_seq":5}')).toEqual({
+      type: "sync",
+      last_seq: 5,
+    } as never);
+    expect(parseAdminStreamFrame("not json")).toBeNull();
+    expect(parseAdminStreamFrame("null")).toBeNull();
+    expect(parseAdminStreamFrame("123")).toBeNull();
+    expect(parseAdminStreamFrame('{"seq":5}')).toBeNull();
+  });
+
+  test("shortHash handles tail <= 0 without duplicating string", () => {
+    const hex = "0123456789abcdef0123456789abcdef";
+    expect(shortHash(hex, 24, 0)).toBe("0123456789abcdef01234567…");
+    expect(shortHash(hex, 24, -5)).toBe("0123456789abcdef01234567…");
+    expect(shortHash("abcdef", 24, 0)).toBe("abcdef");
+    expect(shortHash(hex, 8, 6)).toBe("01234567…abcdef");
+    expect(shortHash(null)).toBe("—");
+    expect(shortHash("")).toBe("—");
+  });
+
+  test("formatUnixTs, formatUnixDateTime, formatCountdown guard invalid/out-of-range inputs", () => {
     expect(formatCountdown(0)).toBe("00:00");
     expect(formatCountdown(-5)).toBe("00:00");
+    expect(formatCountdown(Number.NaN)).toBe("00:00");
+    expect(formatCountdown(Number.POSITIVE_INFINITY)).toBe("00:00");
+    expect(formatCountdown(Number.NEGATIVE_INFINITY)).toBe("00:00");
     expect(formatCountdown(125)).toBe("02:05");
     expect(formatCountdown(3661)).toBe("1:01:01");
+
+    expect(formatUnixDateTime(1_700_000_000)).toBe("2023-11-14 22:13:20Z");
+    expect(formatUnixDateTime(null)).toBe("—");
+    expect(formatUnixDateTime(0)).toBe("—");
+    expect(formatUnixDateTime(Number.NaN)).toBe("—");
+    expect(formatUnixDateTime(Number.POSITIVE_INFINITY)).toBe("—");
+    expect(formatUnixDateTime(1e20)).toBe("—");
+
+    expect(formatUnixTs(null)).toBe("—");
+    expect(formatUnixTs(Number.NaN)).toBe("—");
+    expect(formatUnixTs(Number.POSITIVE_INFINITY)).toBe("—");
+    expect(formatUnixTs(1e20)).toBe("—");
+    expect(formatUnixTs(1_700_000_000)).not.toBe("—");
 
     expect(formatProposalOutcome("passed")).toEqual({ label: "Passed", isPassed: true });
     expect(formatProposalOutcome({ failed: "expired" })).toEqual({
       label: "Failed (expired)",
       isPassed: false,
     });
+  });
+
+  test("formatVoteChoice and summarizeEventPayload safely handle non-object payload.value", () => {
+    expect(formatVoteChoice({ choice: "approve" })).toBe("approve");
+    expect(formatVoteChoice("approve")).toBe("approve");
+    expect(formatVoteChoice(null, "—")).toBe("—");
+    expect(formatVoteChoice(undefined, "—")).toBe("—");
+    expect(formatVoteChoice(42, "—")).toBe("42");
+    expect(formatVoteChoice(true, "—")).toBe("true");
+
+    const summary = summarizeEventPayload({
+      seq: 1,
+      timestamp: 1_700_000_000,
+      kind: "vote",
+      author: "agent:a1",
+      author_nonce: 1,
+      proposal_id: "prop-1",
+      event_hash_hex: "aa",
+      prev_hash_hex: "bb",
+      recent_checkpoint_hex: "cc",
+      signature: { alg: "ed25519", bytes_len: 64, hex_prefix: "aa" },
+      payload: { proposal_id: "prop-1", value: "approve" },
+    });
+    expect(summary).toBe("prop-1 → approve");
+  });
+
+  test("computeClockOffsetSecs uses dataUpdatedAt rather than current wall clock", () => {
+    // Server was 5s ahead at fetch time (1000s local -> 1005s server), independent of Date.now()
+    expect(computeClockOffsetSecs(1005, 1_000_000)).toBe(5);
+    expect(computeClockOffsetSecs(995, 1_000_000)).toBe(-5);
+    expect(computeClockOffsetSecs(undefined, 1_000_000)).toBe(0);
+    expect(computeClockOffsetSecs(1005, 0)).toBe(0);
+    expect(computeClockOffsetSecs(Number.NaN, 1_000_000)).toBe(0);
+  });
+
+  test("pruneSeenAlertIds bounds growth and store validates tokens & scroll targets", () => {
+    const big: Record<number, true> = {};
+    for (let i = 1; i <= MAX_SEEN_ALERT_IDS + 250; i++) {
+      big[i] = true;
+    }
+    const pruned = pruneSeenAlertIds(big);
+    const keys = Object.keys(pruned).map(Number);
+    expect(keys.length).toBe(MAX_SEEN_ALERT_IDS);
+    expect(pruned[MAX_SEEN_ALERT_IDS + 250]).toBe(true);
+    expect(pruned[1]).toBeUndefined();
+
+    const beforeEpoch = useGovernorStore.getState().connectionEpoch;
+    useGovernorStore.getState().setConnection("http://127.0.0.1:8788", "bad\ntoken", false);
+    expect(useGovernorStore.getState().connectionEpoch).toBe(beforeEpoch);
+    expect(useGovernorStore.getState().streamError).toContain("printable ASCII");
+
+    useGovernorStore.getState().setConnection("http://127.0.0.1:8788", "good_token", false);
+    expect(useGovernorStore.getState().connectionEpoch).toBe(beforeEpoch + 1);
+    expect(useGovernorStore.getState().adminToken).toBe("good_token");
+
+    useGovernorStore.getState().setActiveTab("ledger");
+    useGovernorStore.getState().requestOverviewScroll("escalation-inbox");
+    expect(useGovernorStore.getState().activeTab).toBe("overview");
+    expect(useGovernorStore.getState().pendingOverviewScrollTarget).toBe("escalation-inbox");
+    useGovernorStore.getState().clearPendingOverviewScroll();
+    expect(useGovernorStore.getState().pendingOverviewScrollTarget).toBeNull();
+  });
+
+  test("security diff regressions: origin-bound session hydration, SSE cursor/frame validation, and URL traversal", () => {
+    // 1. Cross-origin session token hydration blocked on multi-tab localStorage baseUrl swap or invalid URL fallback.
+    expect(
+      hydrateSessionConnection(
+        "https://prod.internal",
+        "1",
+        "PROD_TOKEN",
+        "https://prod.internal",
+        "https://ui.local",
+      ),
+    ).toEqual({
+      baseUrl: "https://prod.internal",
+      adminToken: "PROD_TOKEN",
+      persistTokenInSession: true,
+      tokenOriginMismatch: false,
+    });
+    expect(
+      hydrateSessionConnection(
+        "https://attacker.example",
+        "1",
+        "PROD_TOKEN",
+        "https://prod.internal",
+        "https://ui.local",
+      ),
+    ).toEqual({
+      baseUrl: "https://attacker.example",
+      adminToken: "",
+      persistTokenInSession: false,
+      tokenOriginMismatch: true,
+    });
+    // Legacy/invalid remote HTTP URL fallback to same-origin must NOT reuse old remote token.
+    expect(
+      hydrateSessionConnection(
+        "http://10.0.0.5:8788",
+        "1",
+        "REMOTE_TOKEN",
+        "https://ui.local",
+        "https://ui.local",
+      ),
+    ).toEqual({
+      baseUrl: "",
+      adminToken: "",
+      persistTokenInSession: false,
+      tokenOriginMismatch: true,
+    });
+
+    // 2. SSE Last-Event-ID validation rejects CR/LF/NUL/non-ASCII/oversized IDs, accepts valid cursors.
+    expect(isValidSseEventId("42")).toBe(true);
+    expect(isValidSseEventId("42:3:10")).toBe(true);
+    expect(isValidSseEventId("")).toBe(false);
+    expect(isValidSseEventId("42\rX-Evil: 1")).toBe(false);
+    expect(isValidSseEventId("42\x00")).toBe(false);
+    expect(isValidSseEventId("42é")).toBe(false);
+    expect(isValidSseEventId("1".repeat(200))).toBe(false);
+
+    // parseSseChunk normalizes bare \r and ignores NUL id: lines.
+    const frames: { id?: string; data: string }[] = [];
+    parseSseChunk('id: 1\x00bad\rdata: {"type":"sync","last_seq":1}\r\r', (f) => frames.push(f));
+    expect(frames.length).toBe(1);
+    expect(frames[0].id).toBeUndefined();
+
+    // 3. Strict SSE frame validation rejects malformed variant payloads that would poison NaN or crash UI.
+    expect(parseAdminStreamFrame('{"type":"sync"}')).toBeNull();
+    expect(parseAdminStreamFrame('{"type":"resync_required","last_seq":"nope"}')).toBeNull();
+    expect(parseAdminStreamFrame('{"type":"human_alert"}')).toBeNull();
+    expect(parseAdminStreamFrame('{"type":"human_alert","alert":{"id":"toString","code":"x"}}')).toBeNull();
+    expect(parseAdminStreamFrame('{"type":"revocation"}')).toBeNull();
+    expect(parseAdminStreamFrame('{"type":"unknown_event"}')).toBeNull();
+    expect(
+      parseAdminStreamFrame('{"type":"revocation","receipt":{"agent_id":"a1"}}'),
+    ).not.toBeNull();
+
+    // 4. validateBaseUrl rejects literal `..`, encoded `%2e%2e`, `%2f`, and `;` BEFORE URL normalization.
+    for (const badUrl of [
+      "https://example.com/a/../b",
+      "https://example.com/%2e%2e/secret",
+      "https://example.com/a%2fb",
+      "https://example.com/..;/admin",
+    ]) {
+      expect(validateBaseUrl(badUrl).ok).toBe(false);
+    }
+
+    // 5. Medium #7: parseSseChunk preserves id: and data: when CRLF (`\r\n`) splits across chunks.
+    const splitFrames: { id?: string; event?: string; data: string }[] = [];
+    let rem = parseSseChunk("id: 42\r", (f) => splitFrames.push(f));
+    expect(splitFrames.length).toBe(0);
+    rem = parseSseChunk(
+      `${rem}\nevent: event_committed\r\ndata: {"type":"event_committed","seq":42,"kind":"vote","author":"a1"}\r\n\r`,
+      (f) => splitFrames.push(f),
+    );
+    expect(splitFrames.length).toBe(0);
+    rem = parseSseChunk(`${rem}\n`, (f) => splitFrames.push(f));
+    expect(rem).toBe("");
+    expect(splitFrames).toEqual([
+      {
+        id: "42",
+        event: "event_committed",
+        data: '{"type":"event_committed","seq":42,"kind":"vote","author":"a1"}',
+      },
+    ]);
+
+    // 6. Medium #8: parseAdminStreamFrame validates all rendered fields to prevent Overview crashes.
+    expect(
+      parseAdminStreamFrame(
+        '{"type":"event_committed","seq":1,"kind":"vote","author":{"toString":null}}',
+      ),
+    ).toBeNull();
+    expect(
+      parseAdminStreamFrame('{"type":"checkpoint","seq":2,"checkpoint_id":"bad","covers_seq":2}'),
+    ).toBeNull();
+    expect(
+      parseAdminStreamFrame('{"type":"effect_status","command_id":"c1","status":"ok"}'),
+    ).toBeNull();
+    expect(
+      parseAdminStreamFrame(
+        '{"type":"event_committed","seq":1,"kind":"vote","author":"a1"}',
+      ),
+    ).not.toBeNull();
+    expect(
+      parseAdminStreamFrame('{"type":"checkpoint","seq":2,"checkpoint_id":1,"covers_seq":2}'),
+    ).not.toBeNull();
+    expect(
+      parseAdminStreamFrame(
+        '{"type":"effect_status","command_id":"c1","handler_id":"h1","status":"ok"}',
+      ),
+    ).not.toBeNull();
+
+    // 7. Medium #9: localStorage failure in setConnection must not prevent clearing sessionStorage.
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const removedKeys: string[] = [];
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: "https://ui.local" },
+      localStorage: {
+        setItem: () => {
+          throw new Error("QuotaExceededError");
+        },
+        removeItem: () => {
+          throw new Error("QuotaExceededError");
+        },
+      },
+      sessionStorage: {
+        setItem: () => {},
+        removeItem: (k: string) => {
+          removedKeys.push(k);
+        },
+      },
+    };
+    try {
+      useGovernorStore.getState().setConnection("https://prod.internal", "", false);
+      expect(removedKeys).toContain("governor.adminToken");
+      expect(removedKeys).toContain("governor.adminTokenOrigin");
+      expect(removedKeys).toContain("governor.persistTokenInSession");
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
   });
 });

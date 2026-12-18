@@ -37,7 +37,7 @@ use governor_core::{
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::error::{McpError, McpResult};
 use crate::mcp::{AdminCommandRequest, constant_time_eq, extract_session_token};
@@ -47,13 +47,39 @@ use crate::store::{EventQuery, extract_event_proposal_id};
 /// Maximum number of historical events replayed inline over a single SSE catch-up before
 /// asking the client to perform a fresh paginated resync.
 const MAX_SSE_CATCHUP_EVENTS: usize = 500;
+/// Maximum concurrent `/admin/stream` SSE connections permitted per admin router instance.
+const MAX_ADMIN_SSE_STREAMS: usize = 64;
+/// Request timeout applied to non-streaming admin REST endpoints.
+const ADMIN_REST_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn is_within_escalation_window(ts: i64, now: i64, window_secs: u64) -> bool {
+    let cutoff = i128::from(now) - i128::from(window_secs);
+    i128::from(ts) > cutoff
+}
 
 /// Configuration options for the human operator / auditor admin HTTP router.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AdminRouterConfig {
     pub admin_token: Option<String>,
     pub cors_origins: Vec<String>,
     pub ui_dir: Option<PathBuf>,
+    /// Additional explicitly permitted `Host` header hostnames (beyond loopback defaults
+    /// `localhost`, `127.0.0.1`, `::1`). Used to mitigate DNS rebinding attacks.
+    pub allowed_hosts: Vec<String>,
+}
+
+impl std::fmt::Debug for AdminRouterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminRouterConfig")
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cors_origins", &self.cors_origins)
+            .field("ui_dir", &self.ui_dir)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish()
+    }
 }
 
 /// Build the separate human operator / auditor HTTP router (`governor serve --admin-bind ...`).
@@ -64,12 +90,13 @@ pub fn build_admin_router(runtime: Arc<GovernorRuntime>, admin_token: Option<Str
             admin_token,
             cors_origins: Vec::new(),
             ui_dir: None,
+            allowed_hosts: Vec::new(),
         },
     )
 }
 
 /// Build the admin HTTP router with full Phase 1 configuration (bearer token, optional CORS
-/// allowlist for Vite dev, and optional static `--ui-dir` SPA hosting).
+/// allowlist for Vite dev, DNS-rebinding `Host` allowlist, and optional static `--ui-dir` SPA hosting).
 pub fn build_admin_router_with_config(
     runtime: Arc<GovernorRuntime>,
     config: AdminRouterConfig,
@@ -79,6 +106,7 @@ pub fn build_admin_router_with_config(
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     });
 
+    // Reject wildcard `"*"` entries defensively so arbitrary `Origin` headers are never reflected.
     let normalized_origins: Arc<Vec<String>> = Arc::new(
         config
             .cors_origins
@@ -87,15 +115,29 @@ pub fn build_admin_router_with_config(
                 entry
                     .split(',')
                     .map(|s| s.trim().trim_end_matches('/').to_owned())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && s != "*")
                     .collect::<Vec<_>>()
             })
             .collect(),
     );
 
-    let api_router = Router::new()
+    let normalized_hosts: Arc<Vec<String>> = Arc::new(
+        config
+            .allowed_hosts
+            .into_iter()
+            .flat_map(|entry| {
+                entry
+                    .split(',')
+                    .filter_map(|s| normalize_host_for_allowlist(s))
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+    );
+
+    let sse_permits = Arc::new(Semaphore::new(MAX_ADMIN_SSE_STREAMS));
+
+    let rest_routes = Router::new()
         .route("/admin/health", get(admin_health))
-        .route("/admin/stream", get(admin_stream))
         .route("/admin/org/summary", get(admin_org_summary))
         .route("/admin/agents", get(admin_agents))
         .route("/admin/agents/{agent_id}", get(admin_agent_detail))
@@ -108,6 +150,14 @@ pub fn build_admin_router_with_config(
         .route("/admin/alerts", get(admin_alerts))
         .route("/admin/revocations", get(admin_revocations))
         .route("/admin/command", post(admin_submit_command))
+        .layer(middleware::from_fn(admin_rest_timeout_middleware));
+
+    let stream_routes = Router::new()
+        .route("/admin/stream", get(admin_stream))
+        .layer(axum::Extension(sse_permits));
+
+    let api_router = rest_routes
+        .merge(stream_routes)
         .layer(middleware::from_fn_with_state(
             normalized_token,
             admin_auth_middleware,
@@ -131,12 +181,125 @@ pub fn build_admin_router_with_config(
         ));
     }
 
-    router
+    // Apply baseline security headers across all admin API and static UI responses.
+    router = router.layer(middleware::from_fn(admin_security_headers_middleware));
+
+    // Enforce Host allowlist across the entire admin router (mitigates DNS rebinding).
+    router.layer(middleware::from_fn_with_state(
+        normalized_hosts,
+        admin_host_middleware,
+    ))
+}
+
+const ADMIN_API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+const ADMIN_UI_CSP: &str = "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*;";
+
+async fn admin_security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_api_path = req.uri().path().starts_with("/admin/");
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    if is_api_path {
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+        headers
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static(ADMIN_API_CSP));
+    } else {
+        headers
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static(ADMIN_UI_CSP));
+    }
+    resp
 }
 
 // ---------------------------------------------------------------------------
-// Auth, CORS & Static UI Hosting Middleware / Handlers
+// Auth, Host, CORS & Static UI Hosting Middleware / Handlers
 // ---------------------------------------------------------------------------
+
+fn normalize_host_for_allowlist(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        inside
+    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+        // Distinguish host:port from bare IPv6 literal (which contains multiple ':').
+        if h.contains(':') {
+            trimmed
+        } else {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h
+        }
+    } else {
+        trimmed
+    };
+    let lower = host_part.to_ascii_lowercase();
+    (!lower.is_empty() && lower != "*").then_some(lower)
+}
+
+async fn admin_host_middleware(
+    AxumState(allowed_hosts): AxumState<Arc<Vec<String>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host_headers: Vec<&HeaderValue> = req.headers().get_all(header::HOST).iter().collect();
+    let raw_host = match host_headers.len() {
+        1 => host_headers[0].to_str().ok(),
+        0 => req.uri().authority().map(|a| a.as_str()),
+        _ => None, // Reject ambiguous duplicate Host headers.
+    };
+    let allowed = raw_host
+        .and_then(normalize_host_for_allowlist)
+        .is_some_and(|host| {
+            matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+                || allowed_hosts.iter().any(|h| h == &host)
+        });
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "code": "forbidden_host",
+                "error": "disallowed or missing Host header"
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn admin_rest_timeout_middleware(req: Request, next: Next) -> Response {
+    match tokio::time::timeout(ADMIN_REST_TIMEOUT, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "code": "request_timeout",
+                "error": "admin request timed out"
+            })),
+        )
+            .into_response(),
+    }
+}
 
 async fn admin_auth_middleware(
     AxumState(expected_token): AxumState<Option<String>>,
@@ -163,11 +326,7 @@ async fn admin_cors_middleware(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|origin| {
-            allowed_origins
-                .iter()
-                .any(|allowed| allowed == "*" || allowed == origin)
-        })
+        .filter(|origin| allowed_origins.iter().any(|allowed| allowed == origin))
         .map(str::to_owned);
 
     if req.method() == Method::OPTIONS
@@ -195,7 +354,9 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: &str) {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, content-type, last-event-id, x-governor-session"),
+        HeaderValue::from_static(
+            "authorization, cache-control, content-type, last-event-id, x-governor-session",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
@@ -269,26 +430,44 @@ async fn serve_static_ui(ui_root: Arc<PathBuf>, req: Request) -> Response {
 
     let mime = guess_mime_type(&resolved);
     let is_head = req.method() == Method::HEAD;
+    let is_index = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "index.html");
+
+    if is_head {
+        return match tokio::fs::metadata(&resolved).await {
+            Ok(meta) => {
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::CONTENT_LENGTH, meta.len())
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header(header::X_FRAME_OPTIONS, "DENY");
+                if is_index {
+                    builder = builder.header(header::CACHE_CONTROL, "no-cache");
+                }
+                builder
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+
     match tokio::fs::read(&resolved).await {
         Ok(bytes) => {
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime)
-                .header(header::CONTENT_LENGTH, bytes.len());
-            if resolved
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "index.html")
-            {
+                .header(header::CONTENT_LENGTH, bytes.len())
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::X_FRAME_OPTIONS, "DENY");
+            if is_index {
                 builder = builder.header(header::CACHE_CONTROL, "no-cache");
             }
-            let body = if is_head {
-                Body::empty()
-            } else {
-                Body::from(bytes)
-            };
             builder
-                .body(body)
+                .body(Body::from(bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -337,78 +516,227 @@ struct StreamQuery {
     after_seq: Option<u64>,
 }
 
-fn admin_stream_event_to_sse(notice: &AdminStreamEvent) -> Option<SseEvent> {
+/// Composite SSE cursor (`"{seq}:{alert_id}:{rev_seq}"`) preventing shared-`seq` frame drops
+/// and making out-of-band alerts (such as `sortition_reserve_exhausted`) strictly replayable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SseCursor {
+    seq: u64,
+    /// Highest delivered `human_alerts.id` (`-1` when parsed from a legacy numeric `seq`-only cursor).
+    alert_id: i64,
+    /// Highest delivered `revocation_receipts.revoked_seq`.
+    rev_seq: u64,
+}
+
+impl SseCursor {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let mut parts = trimmed.split(':');
+        let first = parts.next()?;
+        let seq = first.parse::<u64>().ok()?;
+        match (parts.next(), parts.next(), parts.next()) {
+            (None, None, None) => Some(Self {
+                seq,
+                alert_id: -1,
+                rev_seq: seq,
+            }),
+            (Some(a), Some(r), None) => {
+                let alert_id = a.parse::<i64>().ok()?;
+                let rev_seq = r.parse::<u64>().ok()?;
+                Some(Self {
+                    seq,
+                    alert_id,
+                    rev_seq,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn encode(self) -> String {
+        format!("{}:{}:{}", self.seq, self.alert_id.max(0), self.rev_seq)
+    }
+}
+
+fn admin_stream_event_to_sse(notice: &AdminStreamEvent, cursor: &mut SseCursor) -> Option<SseEvent> {
     let data = serde_json::to_string(notice).ok()?;
     let mut ev = SseEvent::default()
         .event(notice.sse_event_name())
         .data(data);
-    if let Some(seq) = notice.ledger_seq() {
-        ev = ev.id(seq.to_string());
+    match notice {
+        AdminStreamEvent::EventCommitted { seq, kind, .. } => {
+            // For Checkpoint events, a paired `Checkpoint` frame immediately follows at the same `seq`;
+            // withhold advancing the cursor `seq` until the trailing `Checkpoint` frame is delivered.
+            if *kind != EventKind::Checkpoint {
+                cursor.seq = cursor.seq.max(*seq);
+                ev = ev.id(cursor.encode());
+            }
+        }
+        AdminStreamEvent::Checkpoint { seq, .. } => {
+            cursor.seq = cursor.seq.max(*seq);
+            ev = ev.id(cursor.encode());
+        }
+        AdminStreamEvent::HumanAlert { alert } => {
+            cursor.alert_id = cursor.alert_id.max(alert.id);
+            ev = ev.id(cursor.encode());
+        }
+        AdminStreamEvent::Revocation { receipt } => {
+            cursor.rev_seq = cursor.rev_seq.max(receipt.revoked_seq);
+            ev = ev.id(cursor.encode());
+        }
+        AdminStreamEvent::EffectStatus { .. } => {}
     }
     Some(ev)
 }
 
 async fn admin_stream(
     AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
+    axum::Extension(sse_permits): axum::Extension<Arc<Semaphore>>,
     headers: HeaderMap,
     Query(query): Query<StreamQuery>,
-) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+) -> Response {
+    let permit: OwnedSemaphorePermit = match sse_permits.try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "code": "too_many_streams",
+                    "error": "maximum concurrent admin SSE streams reached"
+                })),
+            )
+                .into_response();
+        }
+    };
+
     // Subscribe BEFORE querying catch-up rows so no live events are missed in the gap.
     let mut rx = runtime.subscribe_admin_events();
 
-    let last_event_id = headers
+    let requested_cursor = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    let after_seq = last_event_id.or(query.after_seq);
+        .and_then(SseCursor::parse)
+        .or_else(|| {
+            query.after_seq.map(|seq| SseCursor {
+                seq,
+                alert_id: -1,
+                rev_seq: seq,
+            })
+        });
+    let after_seq = requested_cursor.map(|c| c.seq);
 
     let (tx, stream_rx) = mpsc::channel::<Result<SseEvent, Infallible>>(256);
 
     tokio::spawn(async move {
+        let _sse_permit = permit;
         let snap = runtime.state_snapshot();
+        let store = Arc::clone(runtime.store());
+        let snap_last_seq = snap.last_seq;
+        let (snap_alert_id, snap_rev_seq, legacy_base_alert_id, snap_store_err) =
+            tokio::task::spawn_blocking(move || {
+                let (snap_alert_id, alert_snap_err) =
+                    match store.latest_alert_id_up_to_seq(snap_last_seq) {
+                        Ok(id) => (id, false),
+                        Err(_) => (0, true),
+                    };
+                let (snap_rev_seq, rev_snap_err) =
+                    match store.latest_revocation_seq_up_to_seq(snap_last_seq) {
+                        Ok(seq) => (seq, false),
+                        Err(_) => (0, true),
+                    };
+                let mut err = alert_snap_err || rev_snap_err;
+                let legacy_base_alert_id = match requested_cursor {
+                    Some(c) if c.alert_id < 0 => match store.latest_alert_id_up_to_seq(c.seq) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            err = true;
+                            0
+                        }
+                    },
+                    Some(c) => c.alert_id,
+                    None => snap_alert_id,
+                };
+                (snap_alert_id, snap_rev_seq, legacy_base_alert_id, err)
+            })
+            .await
+            .unwrap_or((0, 0, 0, true));
+
+        let catchup_pending = match requested_cursor {
+            Some(c) => {
+                snap_store_err
+                    || snap.last_seq > c.seq
+                    || snap_alert_id > legacy_base_alert_id
+                    || snap_rev_seq > c.rev_seq
+            }
+            None => false,
+        };
+
+        let mut cursor = match requested_cursor {
+            Some(c) => SseCursor {
+                seq: c.seq,
+                alert_id: legacy_base_alert_id.max(0),
+                rev_seq: c.rev_seq,
+            },
+            None => SseCursor {
+                seq: snap.last_seq,
+                alert_id: snap_alert_id,
+                rev_seq: snap_rev_seq,
+            },
+        };
+
         let sync_payload = json!({
             "type": "sync",
             "last_seq": snap.last_seq,
             "last_checkpoint_id": snap.last_checkpoint_id,
             "mode": snap.mode,
             "caught_up_from": after_seq,
+            "catchup_pending": catchup_pending,
             "server_time": unix_now_secs(),
         });
-        let sync_ev = SseEvent::default()
+        // Do NOT attach `id:` to `sync` while catch-up replay is pending so a disconnect mid-replay
+        // cannot advance the client's Last-Event-ID past unreceived catch-up frames.
+        let mut sync_ev = SseEvent::default()
             .event("sync")
-            .id(snap.last_seq.to_string())
             .data(sync_payload.to_string());
+        if !catchup_pending {
+            sync_ev = sync_ev.id(cursor.encode());
+        }
         if tx.send(Ok(sync_ev)).await.is_err() {
             return;
         }
 
-        let mut replayed_seq = after_seq.unwrap_or(0);
+        let mut replayed_seq = if let Some(c) = requested_cursor {
+            c.seq
+        } else {
+            snap.last_seq
+        };
+        let mut replayed_alert_id = if requested_cursor.is_some() {
+            legacy_base_alert_id
+        } else {
+            snap_alert_id
+        };
+        let mut replayed_rev_seq = if let Some(c) = requested_cursor {
+            c.rev_seq
+        } else {
+            snap_rev_seq
+        };
         let mut replayed_alert_ids = BTreeSet::new();
         let mut replayed_revocation_seqs = BTreeSet::new();
 
-        if let Some(since_seq) = after_seq {
-            if snap.last_seq > since_seq {
-                match runtime
-                    .store()
-                    .load_events_after(since_seq, MAX_SSE_CATCHUP_EVENTS + 1)
-                {
+        if let Some(req_cursor) = requested_cursor {
+            let mut need_resync_reason: Option<&'static str> =
+                snap_store_err.then_some("catchup_watermark_read_error");
+
+            if need_resync_reason.is_none() && snap.last_seq > req_cursor.seq {
+                let store = Arc::clone(runtime.store());
+                let after = req_cursor.seq;
+                let events_res = tokio::task::spawn_blocking(move || {
+                    store.load_events_after(after, MAX_SSE_CATCHUP_EVENTS + 1)
+                })
+                .await
+                .unwrap_or_else(|_| Err(McpError::Storage("sse catchup task failed".into())));
+                match events_res {
                     Ok(rows) if rows.len() > MAX_SSE_CATCHUP_EVENTS => {
-                        let resync_ev = SseEvent::default()
-                            .event("resync_required")
-                            .id(snap.last_seq.to_string())
-                            .data(
-                                json!({
-                                    "type": "resync_required",
-                                    "reason": "catchup_limit_exceeded",
-                                    "after_seq": since_seq,
-                                    "last_seq": snap.last_seq,
-                                })
-                                .to_string(),
-                            );
-                        if tx.send(Ok(resync_ev)).await.is_err() {
-                            return;
-                        }
-                        replayed_seq = snap.last_seq;
+                        need_resync_reason = Some("catchup_limit_exceeded");
                     }
                     Ok(rows) => {
                         for (ev, ev_hash) in rows {
@@ -422,7 +750,7 @@ async fn admin_stream(
                                 proposal_id: extract_event_proposal_id(&ev),
                                 mode: snap.mode,
                             };
-                            if let Some(sse) = admin_stream_event_to_sse(&committed)
+                            if let Some(sse) = admin_stream_event_to_sse(&committed, &mut cursor)
                                 && tx.send(Ok(sse)).await.is_err()
                             {
                                 return;
@@ -438,36 +766,7 @@ async fn admin_stream(
                                     state_root_hash_hex: hex::encode(body.state_root_hash),
                                     timestamp: ev.timestamp,
                                 };
-                                if let Some(sse) = admin_stream_event_to_sse(&cp)
-                                    && tx.send(Ok(sse)).await.is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        if let Ok(alerts) =
-                            runtime
-                                .store()
-                                .list_alerts_after_seq(since_seq, MAX_SSE_CATCHUP_EVENTS)
-                        {
-                            for alert in alerts {
-                                replayed_alert_ids.insert(alert.id);
-                                let notice = AdminStreamEvent::HumanAlert { alert };
-                                if let Some(sse) = admin_stream_event_to_sse(&notice)
-                                    && tx.send(Ok(sse)).await.is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        if let Ok(receipts) = runtime
-                            .store()
-                            .list_revocations_after_seq(since_seq, MAX_SSE_CATCHUP_EVENTS)
-                        {
-                            for receipt in receipts {
-                                replayed_revocation_seqs.insert(receipt.revoked_seq);
-                                let notice = AdminStreamEvent::Revocation { receipt };
-                                if let Some(sse) = admin_stream_event_to_sse(&notice)
+                                if let Some(sse) = admin_stream_event_to_sse(&cp, &mut cursor)
                                     && tx.send(Ok(sse)).await.is_err()
                                 {
                                     return;
@@ -476,19 +775,112 @@ async fn admin_stream(
                         }
                     }
                     Err(_) => {
-                        let resync_ev = SseEvent::default().event("resync_required").data(
-                            json!({
-                                "type": "resync_required",
-                                "reason": "catchup_read_error",
-                                "last_seq": snap.last_seq,
-                            })
-                            .to_string(),
-                        );
-                        if tx.send(Ok(resync_ev)).await.is_err() {
-                            return;
-                        }
-                        replayed_seq = snap.last_seq;
+                        need_resync_reason = Some("catchup_read_error");
                     }
+                }
+            }
+
+            if need_resync_reason.is_none() {
+                let store = Arc::clone(runtime.store());
+                let alerts_res = tokio::task::spawn_blocking(move || {
+                    if req_cursor.alert_id >= 0 {
+                        store.list_alerts_after_id(req_cursor.alert_id, MAX_SSE_CATCHUP_EVENTS + 1)
+                    } else {
+                        store.list_alerts_after_seq(req_cursor.seq, MAX_SSE_CATCHUP_EVENTS + 1)
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| Err(McpError::Storage("sse alert catchup task failed".into())));
+                match alerts_res {
+                    Ok(alerts) if alerts.len() > MAX_SSE_CATCHUP_EVENTS => {
+                        need_resync_reason = Some("catchup_alerts_limit_exceeded");
+                    }
+                    Ok(alerts) => {
+                        for alert in alerts {
+                            replayed_alert_id = replayed_alert_id.max(alert.id);
+                            replayed_alert_ids.insert(alert.id);
+                            let notice = AdminStreamEvent::HumanAlert { alert };
+                            if let Some(sse) = admin_stream_event_to_sse(&notice, &mut cursor)
+                                && tx.send(Ok(sse)).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        need_resync_reason = Some("catchup_alerts_read_error");
+                    }
+                }
+            }
+
+            if need_resync_reason.is_none() {
+                let store = Arc::clone(runtime.store());
+                let rev_seq = req_cursor.rev_seq;
+                let rev_res = tokio::task::spawn_blocking(move || {
+                    store.list_revocations_after_seq(rev_seq, MAX_SSE_CATCHUP_EVENTS + 1)
+                })
+                .await
+                .unwrap_or_else(|_| Err(McpError::Storage("sse rev catchup task failed".into())));
+                match rev_res {
+                    Ok(receipts) if receipts.len() > MAX_SSE_CATCHUP_EVENTS => {
+                        need_resync_reason = Some("catchup_revocations_limit_exceeded");
+                    }
+                    Ok(receipts) => {
+                        for receipt in receipts {
+                            replayed_rev_seq = replayed_rev_seq.max(receipt.revoked_seq);
+                            replayed_revocation_seqs.insert(receipt.revoked_seq);
+                            let notice = AdminStreamEvent::Revocation { receipt };
+                            if let Some(sse) = admin_stream_event_to_sse(&notice, &mut cursor)
+                                && tx.send(Ok(sse)).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        need_resync_reason = Some("catchup_revocations_read_error");
+                    }
+                }
+            }
+
+            if let Some(reason) = need_resync_reason {
+                let cur = runtime.state_snapshot();
+                let store = Arc::clone(runtime.store());
+                let cur_last_seq = cur.last_seq;
+                let (alert_wm, rev_wm) = tokio::task::spawn_blocking(move || {
+                    (
+                        store
+                            .latest_alert_id_up_to_seq(cur_last_seq)
+                            .unwrap_or(snap_alert_id),
+                        store
+                            .latest_revocation_seq_up_to_seq(cur_last_seq)
+                            .unwrap_or(snap_rev_seq),
+                    )
+                })
+                .await
+                .unwrap_or((snap_alert_id, snap_rev_seq));
+                cursor = SseCursor {
+                    seq: cur.last_seq,
+                    alert_id: alert_wm,
+                    rev_seq: rev_wm,
+                };
+                replayed_seq = cursor.seq;
+                replayed_alert_id = cursor.alert_id;
+                replayed_rev_seq = cursor.rev_seq;
+                let resync_ev = SseEvent::default()
+                    .event("resync_required")
+                    .id(cursor.encode())
+                    .data(
+                        json!({
+                            "type": "resync_required",
+                            "reason": reason,
+                            "after_seq": req_cursor.seq,
+                            "last_seq": cur.last_seq,
+                        })
+                        .to_string(),
+                    );
+                if tx.send(Ok(resync_ev)).await.is_err() {
+                    return;
                 }
             }
         }
@@ -502,20 +894,22 @@ async fn admin_stream(
                             let duplicate = match &notice {
                                 AdminStreamEvent::EventCommitted { seq, .. }
                                 | AdminStreamEvent::Checkpoint { seq, .. } => {
-                                    after_seq.is_some() && *seq <= replayed_seq
+                                    *seq <= replayed_seq
                                 }
                                 AdminStreamEvent::HumanAlert { alert } => {
-                                    replayed_alert_ids.contains(&alert.id)
+                                    alert.id <= replayed_alert_id
+                                        || replayed_alert_ids.contains(&alert.id)
                                 }
                                 AdminStreamEvent::Revocation { receipt } => {
-                                    replayed_revocation_seqs.contains(&receipt.revoked_seq)
+                                    receipt.revoked_seq <= replayed_rev_seq
+                                        || replayed_revocation_seqs.contains(&receipt.revoked_seq)
                                 }
                                 AdminStreamEvent::EffectStatus { .. } => false,
                             };
                             if duplicate {
                                 continue;
                             }
-                            if let Some(sse) = admin_stream_event_to_sse(&notice)
+                            if let Some(sse) = admin_stream_event_to_sse(&notice, &mut cursor)
                                 && tx.send(Ok(sse)).await.is_err()
                             {
                                 break;
@@ -523,9 +917,34 @@ async fn admin_stream(
                         }
                         Err(RecvError::Lagged(skipped)) => {
                             let cur = runtime.state_snapshot();
+                            let store = Arc::clone(runtime.store());
+                            let cur_last_seq = cur.last_seq;
+                            let prev_alert_id = cursor.alert_id;
+                            let prev_rev_seq = cursor.rev_seq;
+                            let (latest_alert, latest_rev) =
+                                tokio::task::spawn_blocking(move || {
+                                    (
+                                        store
+                                            .latest_alert_id_up_to_seq(cur_last_seq)
+                                            .unwrap_or(prev_alert_id),
+                                        store
+                                            .latest_revocation_seq_up_to_seq(cur_last_seq)
+                                            .unwrap_or(prev_rev_seq),
+                                    )
+                                })
+                                .await
+                                .unwrap_or((prev_alert_id, prev_rev_seq));
+                            cursor = SseCursor {
+                                seq: cur.last_seq,
+                                alert_id: latest_alert,
+                                rev_seq: latest_rev,
+                            };
+                            replayed_seq = cursor.seq;
+                            replayed_alert_id = cursor.alert_id;
+                            replayed_rev_seq = cursor.rev_seq;
                             let resync = SseEvent::default()
                                 .event("resync_required")
-                                .id(cur.last_seq.to_string())
+                                .id(cursor.encode())
                                 .data(json!({
                                     "type": "resync_required",
                                     "reason": "broadcast_lagged",
@@ -545,6 +964,7 @@ async fn admin_stream(
 
     Sse::new(ChannelStream(stream_rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("heartbeat"))
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -664,7 +1084,7 @@ async fn admin_org_summary(
             continue;
         };
         let mut seen_targets: BTreeSet<&GroupId> = BTreeSet::new();
-        for (sub_id, leaf) in &prop.leaves {
+        for (sub_id, leaf) in prop.active_leaves() {
             if let Some(leaf_spec) = action_spec.policy.find_stage_leaf(leaf.stage_idx, sub_id) {
                 seen_targets.insert(leaf_spec.target_group());
             }
@@ -917,11 +1337,15 @@ async fn admin_agents(
         let effective_groups: Vec<&str> = eff_groups.iter().map(GroupId::as_str).collect();
         let pubkey_prefix_len = node.pubkey.as_bytes().len().min(16);
         let pubkey_hex_prefix = hex::encode(&node.pubkey.as_bytes()[..pubkey_prefix_len]);
-        let window_start = now.saturating_sub(esc_limit.window_secs as i64);
         let esc_in_window = snap
             .escalation_history
             .get(aid)
-            .map(|ts_list| ts_list.iter().filter(|&&t| t >= window_start).count())
+            .map(|ts_list| {
+                ts_list
+                    .iter()
+                    .filter(|&&t| is_within_escalation_window(t, now, esc_limit.window_secs))
+                    .count()
+            })
             .unwrap_or(0);
 
         last_id = Some(aid.as_str().to_owned());
@@ -973,7 +1397,6 @@ async fn admin_agent_detail(
     let esc_limit = constitution
         .map(|c| c.escalation_rate_limit())
         .unwrap_or_default();
-    let window_start = now.saturating_sub(esc_limit.window_secs as i64);
 
     let (status_label, suspended_until) = match node.status {
         AgentStatus::Active => ("active", None),
@@ -1025,7 +1448,7 @@ async fn admin_agent_detail(
     let recent_esc_timestamps: Vec<i64> = all_esc_timestamps
         .iter()
         .copied()
-        .filter(|&t| t >= window_start)
+        .filter(|&t| is_within_escalation_window(t, now, esc_limit.window_secs))
         .collect();
 
     let mut authored_proposals: Vec<&ProposalState> = snap
@@ -1042,15 +1465,22 @@ async fn admin_agent_detail(
         .collect();
 
     let exact_author = EventAuthor::Agent(aid.clone());
-    let vote_res = runtime.store().query_events(&EventQuery {
-        from_seq: None,
-        to_seq: None,
-        kind: Some("vote".to_owned()),
-        author: Some(exact_author.to_string()),
-        proposal_id: None,
-        limit: 200,
-        descending: true,
-    })?;
+    let store = Arc::clone(runtime.store());
+    let author_str = exact_author.to_string();
+    let vote_res = tokio::task::spawn_blocking(move || {
+        store.query_events(&EventQuery {
+            from_seq: None,
+            to_seq: None,
+            kind: Some("vote".to_owned()),
+            author: None,
+            author_exact: Some(author_str),
+            proposal_id: None,
+            limit: 50,
+            descending: true,
+        })
+    })
+    .await
+    .map_err(|e| McpError::Storage(format!("agent detail query task failed: {e}")))??;
     let recent_ballots: Vec<JsonValue> = vote_res
         .events
         .iter()
@@ -1479,15 +1909,20 @@ async fn admin_events(
         .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
     let limit = params.limit.unwrap_or(200).clamp(1, 1000);
 
-    let res = runtime.store().query_events(&EventQuery {
+    let query = EventQuery {
         from_seq: params.from_seq,
         to_seq: params.to_seq,
         kind: params.kind,
         author: params.author,
+        author_exact: None,
         proposal_id: params.proposal_id,
         limit,
         descending,
-    })?;
+    };
+    let store = Arc::clone(runtime.store());
+    let res = tokio::task::spawn_blocking(move || store.query_events(&query))
+        .await
+        .map_err(|e| McpError::Storage(format!("events query task failed: {e}")))??;
 
     let mut next_from_seq: Option<u64> = None;
     let mut next_to_seq: Option<u64> = None;
@@ -1570,9 +2005,11 @@ async fn admin_effects(
         .collect();
     pending.sort_by_key(|v| v.get("emitted_at").and_then(JsonValue::as_i64).unwrap_or(0));
 
-    let outcome_events = runtime
-        .store()
-        .load_recent_events_by_kind("action_outcome", 50)?;
+    let store = Arc::clone(runtime.store());
+    let outcome_events =
+        tokio::task::spawn_blocking(move || store.load_recent_events_by_kind("action_outcome", 50))
+            .await
+            .map_err(|e| McpError::Storage(format!("effects query task failed: {e}")))??;
     let recent_outcomes: Vec<JsonValue> = outcome_events
         .iter()
         .filter_map(|ev| {
@@ -1652,18 +2089,48 @@ async fn admin_state(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+struct PaginatedListQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    order: Option<String>,
+}
+
 async fn admin_checkpoints(
     AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
+    Query(query): Query<PaginatedListQuery>,
 ) -> McpResult<Json<JsonValue>> {
-    let events = runtime.store().load_events_by_kind_asc("checkpoint")?;
+    let limit = query.limit.unwrap_or(200).clamp(1, 1000);
+    let offset = query.offset.unwrap_or(0);
+    let descending = query
+        .order
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+    let store = Arc::clone(runtime.store());
+    let (events, total, has_more) = tokio::task::spawn_blocking(move || {
+        store.load_events_by_kind_paginated("checkpoint", limit, offset, descending)
+    })
+    .await
+    .map_err(|e| McpError::Storage(format!("checkpoints query task failed: {e}")))??;
     let cps = extract_raw_checkpoints(&events)?;
-    Ok(Json(json!({ "checkpoints": cps })))
+    Ok(Json(json!({
+        "checkpoints": cps,
+        "total": total,
+        "has_more": has_more,
+        "limit": limit,
+        "offset": offset,
+    })))
 }
 
 async fn admin_verify(
     AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
 ) -> McpResult<Json<crate::store::VerificationReport>> {
-    Ok(Json(runtime.store().verify_ledger(runtime.engine())?))
+    let store = Arc::clone(runtime.store());
+    let engine = Arc::clone(runtime.engine());
+    let report = tokio::task::spawn_blocking(move || store.verify_ledger(&engine))
+        .await
+        .map_err(|e| McpError::Storage(format!("verify_ledger task failed: {e}")))??;
+    Ok(Json(report))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1676,7 +2143,10 @@ async fn admin_alerts(
     Query(query): Query<AlertsQuery>,
 ) -> McpResult<Json<JsonValue>> {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let alerts = runtime.store().list_alerts(limit)?;
+    let store = Arc::clone(runtime.store());
+    let alerts = tokio::task::spawn_blocking(move || store.list_alerts(limit))
+        .await
+        .map_err(|e| McpError::Storage(format!("alerts query task failed: {e}")))??;
     let snap = runtime.state_snapshot();
     let esc_limit = snap
         .constitution()
@@ -1684,14 +2154,13 @@ async fn admin_alerts(
         .map(|c| c.escalation_rate_limit())
         .unwrap_or_default();
     let now = unix_now_secs();
-    let window_start = now.saturating_sub(esc_limit.window_secs as i64);
 
     let mut agent_saturation: BTreeMap<String, JsonValue> = BTreeMap::new();
     for (aid, timestamps) in &snap.escalation_history {
         let recent: Vec<i64> = timestamps
             .iter()
             .copied()
-            .filter(|&t| t >= window_start)
+            .filter(|&t| is_within_escalation_window(t, now, esc_limit.window_secs))
             .collect();
         if !recent.is_empty() {
             agent_saturation.insert(
@@ -1716,9 +2185,27 @@ async fn admin_alerts(
 
 async fn admin_revocations(
     AxumState(runtime): AxumState<Arc<GovernorRuntime>>,
+    Query(query): Query<PaginatedListQuery>,
 ) -> McpResult<Json<JsonValue>> {
-    let receipts = runtime.store().list_revocation_receipts()?;
-    Ok(Json(json!({ "revocations": receipts })))
+    let limit = query.limit.unwrap_or(200).clamp(1, 1000);
+    let offset = query.offset.unwrap_or(0);
+    let descending = query
+        .order
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+    let store = Arc::clone(runtime.store());
+    let (receipts, total, has_more) = tokio::task::spawn_blocking(move || {
+        store.list_revocation_receipts_paginated(limit, offset, descending)
+    })
+    .await
+    .map_err(|e| McpError::Storage(format!("revocations query task failed: {e}")))??;
+    Ok(Json(json!({
+        "revocations": receipts,
+        "total": total,
+        "has_more": has_more,
+        "limit": limit,
+        "offset": offset,
+    })))
 }
 
 async fn admin_submit_command(

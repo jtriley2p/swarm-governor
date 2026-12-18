@@ -6,13 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, AgentStatus, CanonicalBytes, CanonicalValue,
     Constitution, Effect, ExecutionContext, GovernorError, ParamFieldSpec, ParamType, PluginSpec,
-    ProposalId, ProposalState, State, TypedParams, TypedValue, from_cbor, to_canonical_cbor,
+    ProposalId, ProposalState, State, TypedParams, TypedValue, from_canonical_cbor,
+    to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
 pub const ACTION_SANCTION: &str = "std.sanction";
 pub const DEFAULT_MAX_STRIKES: Option<u32> = Some(3);
 pub const DEFAULT_SUSPEND_DURATION_BOUNDS: (u64, u64) = (60, 86_400);
+/// Maximum number of recent sanction audit records retained in `State.module_state["std.sanction"]`
+/// (full history remains permanently in the append-only event ledger).
+pub const MAX_SANCTION_RECORDS: usize = 1024;
 
 const fn default_max_strikes() -> Option<u32> {
     DEFAULT_MAX_STRIKES
@@ -171,17 +175,30 @@ impl SanctionActionModule {
     /// Read the module's current state from `State.module_state`.
     pub fn read_state(state: &State) -> Result<SanctionModuleState, GovernorError> {
         match state.module_state_entry(ACTION_SANCTION) {
-            Some(bytes) => from_cbor(bytes.as_slice()),
+            Some(bytes) => from_canonical_cbor(bytes.as_slice()),
             None => Ok(SanctionModuleState::default()),
         }
     }
 
+    fn config_from_constitution(
+        constitution: &Constitution,
+    ) -> Result<SanctionGenesisConfig, GovernorError> {
+        match constitution.module_genesis.get(ACTION_SANCTION) {
+            Some(bytes) => Self::decode_genesis_cfg(bytes),
+            None => Ok(SanctionGenesisConfig::default()),
+        }
+    }
+
     fn decode_genesis_cfg(bytes: &CanonicalBytes) -> Result<SanctionGenesisConfig, GovernorError> {
-        let val = CanonicalValue::from_cbor_bytes(bytes.as_slice())?;
+        let val: CanonicalValue =
+            from_canonical_cbor(bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+                plugin: ACTION_SANCTION.to_owned(),
+                message: e.to_string(),
+            })?;
         if val.is_null() {
             return Ok(SanctionGenesisConfig::default());
         }
-        from_cbor(bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+        from_canonical_cbor(bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
             plugin: ACTION_SANCTION.to_owned(),
             message: e.to_string(),
         })
@@ -245,6 +262,13 @@ impl ActionModule for SanctionActionModule {
         action_type: &ActionType,
         spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
+        let cfg_val: CanonicalValue = from_canonical_cbor(spec.module.config.as_slice())?;
+        if !cfg_val.is_null() {
+            return Err(GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: "std.sanction action module.config must be canonical null".into(),
+            });
+        }
         match spec.params_schema.get("target_agent") {
             Some(ParamFieldSpec {
                 ty: ParamType::AgentId,
@@ -256,6 +280,8 @@ impl ActionModule for SanctionActionModule {
                 )));
             }
         }
+        let mut allows_suspend = false;
+        let mut allows_non_suspend = false;
         match spec.params_schema.get("mode") {
             Some(ParamFieldSpec {
                 ty: ParamType::Enum { variants },
@@ -267,11 +293,15 @@ impl ActionModule for SanctionActionModule {
                     )));
                 }
                 for v in variants {
-                    SanctionMode::from_str_variant(v).map_err(|_| {
+                    let parsed_mode = SanctionMode::from_str_variant(v).map_err(|_| {
                         GovernorError::InvalidConstitution(format!(
                             "std.sanction action `{action_type}` `mode` enum has invalid variant `{v}`"
                         ))
                     })?;
+                    match parsed_mode {
+                        SanctionMode::Suspend => allows_suspend = true,
+                        SanctionMode::Admonish | SanctionMode::Expel => allows_non_suspend = true,
+                    }
                 }
             }
             _ => {
@@ -280,12 +310,25 @@ impl ActionModule for SanctionActionModule {
                 )));
             }
         }
-        if let Some(dur) = spec.params_schema.get("duration_secs")
-            && !matches!(dur.ty, ParamType::U64 { .. })
-        {
-            return Err(GovernorError::InvalidConstitution(format!(
-                "std.sanction action `{action_type}` `duration_secs` must have type U64"
-            )));
+        match spec.params_schema.get("duration_secs") {
+            Some(dur) => {
+                if !matches!(dur.ty, ParamType::U64 { .. }) {
+                    return Err(GovernorError::InvalidConstitution(format!(
+                        "std.sanction action `{action_type}` `duration_secs` must have type U64"
+                    )));
+                }
+                if dur.required && (!allows_suspend || allows_non_suspend) {
+                    return Err(GovernorError::InvalidConstitution(format!(
+                        "std.sanction action `{action_type}` cannot mark `duration_secs` required when non-suspend modes are enabled or suspend is disabled"
+                    )));
+                }
+            }
+            None if allows_suspend => {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "std.sanction action `{action_type}` enables `suspend` mode and must declare `duration_secs: U64`"
+                )));
+            }
+            None => {}
         }
         Ok(())
     }
@@ -298,7 +341,7 @@ impl ActionModule for SanctionActionModule {
         params: &TypedParams,
     ) -> Result<(), GovernorError> {
         let parsed = SanctionParams::parse(params)?;
-        let mod_state = Self::read_state(state)?;
+        let config = Self::config_from_constitution(state.constitution()?)?;
 
         match parsed.mode {
             SanctionMode::Admonish | SanctionMode::Expel => {
@@ -315,7 +358,7 @@ impl ActionModule for SanctionActionModule {
                         "`duration_secs` is required for sanction mode `suspend`".into(),
                     )
                 })?;
-                let (min_d, max_d) = mod_state.config.suspend_duration_bounds;
+                let (min_d, max_d) = config.suspend_duration_bounds;
                 if d < min_d || d > max_d {
                     return Err(GovernorError::InvalidParams(format!(
                         "suspend `duration_secs` {d} outside constitutional bounds [{min_d}, {max_d}]"
@@ -419,6 +462,10 @@ impl ActionModule for SanctionActionModule {
         }
 
         if applied {
+            if mod_state.records.len() >= MAX_SANCTION_RECORDS {
+                let excess = mod_state.records.len() + 1 - MAX_SANCTION_RECORDS;
+                mod_state.records.drain(0..excess);
+            }
             mod_state.records.push(SanctionRecord {
                 proposal_id: proposal.id.clone(),
                 target_agent: parsed.target_agent,
@@ -443,7 +490,7 @@ impl ActionModule for SanctionActionModule {
         let Some(bytes) = state.module_state_entry(ACTION_SANCTION) else {
             return Ok(None);
         };
-        let mod_state: SanctionModuleState = from_cbor(bytes.as_slice())?;
+        let mod_state: SanctionModuleState = from_canonical_cbor(bytes.as_slice())?;
         let mut records_arr = Vec::with_capacity(mod_state.records.len());
         for rec in &mod_state.records {
             let mut m = BTreeMap::new();

@@ -283,9 +283,21 @@ impl State {
     #[inline]
     pub fn next_seq(&self) -> u64 {
         if self.is_initialized() {
-            self.last_seq + 1
+            self.last_seq.saturating_add(1)
         } else {
             0
+        }
+    }
+
+    /// Checked next expected sequence number (`ArithmeticOverflow` if `last_seq == u64::MAX`).
+    #[inline]
+    pub fn checked_next_seq(&self) -> Result<u64, GovernorError> {
+        if self.is_initialized() {
+            self.last_seq
+                .checked_add(1)
+                .ok_or(GovernorError::ArithmeticOverflow)
+        } else {
+            Ok(0)
         }
     }
 
@@ -434,7 +446,21 @@ impl State {
         if !self.is_initialized() {
             0
         } else {
-            self.last_nonce(author) + 1
+            self.last_nonce(author).saturating_add(1)
+        }
+    }
+
+    /// Checked expected next nonce for `author` (`ArithmeticOverflow` if `last_nonce == u64::MAX`).
+    pub fn checked_expected_next_nonce(
+        &self,
+        author: &EventAuthor,
+    ) -> Result<u64, GovernorError> {
+        if !self.is_initialized() {
+            Ok(0)
+        } else {
+            self.last_nonce(author)
+                .checked_add(1)
+                .ok_or(GovernorError::ArithmeticOverflow)
         }
     }
 
@@ -474,21 +500,33 @@ impl State {
         self.module_state.insert(key.into(), value);
     }
 
-    /// Validate that a candidate agent public key is non-empty and neither revoked nor colliding.
-    ///
-    /// Scheme registration, role compatibility (`KeyRole::Agent`), and byte-format checks are
-    /// enforced by [`crate::GovernorEngine::validate_pubkey_for_role`].
-    pub fn validate_new_agent_pubkey(&self, pubkey: &PublicKey) -> Result<(), GovernorError> {
+    /// Validate that a candidate agent public key is non-empty, not revoked, and does not
+    /// collide with server or human-root keys (cross-role key separation).
+    pub fn validate_agent_pubkey_not_revoked_or_cross_role(
+        &self,
+        pubkey: &PublicKey,
+    ) -> Result<(), GovernorError> {
         let constitution = self.constitution()?;
         if pubkey.alg.trim().is_empty() || pubkey.bytes.is_empty() {
             return Err(GovernorError::SignatureAlgorithmMismatch);
         }
         if self.revoked_pubkeys.contains(pubkey)
-            || self.org_graph.contains_pubkey(pubkey)
             || pubkey == &constitution.server_pubkey
             || pubkey == &constitution.server_checkpoint_pubkey
             || constitution.human_root_pubkeys.values().any(|rk| rk == pubkey)
         {
+            return Err(GovernorError::DuplicateOrRevokedPublicKey);
+        }
+        Ok(())
+    }
+
+    /// Validate that a candidate agent public key is non-empty and neither revoked nor colliding.
+    ///
+    /// Scheme registration, role compatibility (`KeyRole::Agent`), and byte-format checks are
+    /// enforced by [`crate::GovernorEngine::validate_pubkey_for_role`].
+    pub fn validate_new_agent_pubkey(&self, pubkey: &PublicKey) -> Result<(), GovernorError> {
+        self.validate_agent_pubkey_not_revoked_or_cross_role(pubkey)?;
+        if self.org_graph.contains_pubkey(pubkey) {
             return Err(GovernorError::DuplicateOrRevokedPublicKey);
         }
         Ok(())
@@ -547,12 +585,12 @@ impl State {
     pub fn record_escalation(&mut self, agent_id: &AgentId, now: i64) -> Result<(), GovernorError> {
         let rate = self.constitution()?.escalation_rate_limit();
         let window = rate.window_secs as i64;
-        let cutoff = now.saturating_sub(window);
+        let cutoff = i128::from(now) - i128::from(rate.window_secs);
         let history = self
             .escalation_history
             .entry(agent_id.clone())
             .or_default();
-        history.retain(|&ts| ts > cutoff);
+        history.retain(|&ts| i128::from(ts) > cutoff);
         if history.len() >= rate.max_count as usize {
             let retry_after = history[0].saturating_add(window);
             return Err(GovernorError::EscalationRateLimited { retry_after });

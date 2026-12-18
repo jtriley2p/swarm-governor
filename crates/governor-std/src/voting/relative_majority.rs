@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use governor_core::{
     AgentId, BallotChoiceSpec, BallotInput, BallotSchema, CanonicalBytes, CanonicalValue,
     EvalContext, FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS, FailureOutcome, GovernorError, PluginSpec,
-    PolicyOutcome, Ratio, VotingRulePlugin, Weight, from_cbor, to_canonical_cbor,
+    PolicyOutcome, Ratio, VotingRulePlugin, Weight, from_canonical_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +62,7 @@ impl VotingRulePlugin for RelativeMajorityRule {
 
     fn validate_config(&self, cfg: &CanonicalBytes) -> Result<(), GovernorError> {
         let parsed: RelativeMajorityConfig =
-            from_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+            from_canonical_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
             })?;
@@ -116,7 +116,7 @@ impl VotingRulePlugin for RelativeMajorityRule {
         tally_bytes: &CanonicalBytes,
         ctx: &EvalContext,
     ) -> Result<PolicyOutcome, GovernorError> {
-        let cfg: RelativeMajorityConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: RelativeMajorityConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let tally = WeightedTally::from_bytes(tally_bytes)?;
         if tally.eligible_weight == 0 {
             return Ok(PolicyOutcome::Failed(FailureOutcome::non_blocking(
@@ -188,14 +188,15 @@ impl VotingRulePlugin for RelativeMajorityRule {
         remaining_active_weight: u128,
         ctx: &EvalContext,
     ) -> Result<bool, GovernorError> {
-        let cfg: RelativeMajorityConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: RelativeMajorityConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let tally = WeightedTally::from_bytes(tally_bytes)?;
         if tally.eligible_weight == 0 {
             return Ok(false);
         }
         let quorum = cfg.quorum.unwrap_or(ctx.default_quorum);
-        let max_cast = tally.cast_weight.saturating_add(remaining_active_weight);
-        let max_approve = tally.approve_weight.saturating_add(remaining_active_weight);
+        let clamped_remaining = remaining_active_weight.min(tally.uncast_weight()?);
+        let max_cast = tally.cast_weight.saturating_add(clamped_remaining);
+        let max_approve = tally.approve_weight.saturating_add(clamped_remaining);
         Ok(quorum.met_inclusive(max_cast, tally.eligible_weight)?
             && cfg
                 .threshold

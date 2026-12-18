@@ -7,8 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use governor_core::{
     ActionSpec, ActionType, AgentId, AgentStatus, BallotSchema, BallotValue, BallotVisibility,
     CanonicalValue, Constitution, DigestAlg, EvidenceRef, GovernanceMode, GovernorEngine, GroupId,
-    OrgGraph, Policy, ProposalId, ProposalState, ProposalStatus, ResolvedOutcome, State,
-    SubPolicyId, TypedParams, TypedValue, blake3_hash,
+    OrgGraph, ParamsSchema, Policy, PolicyOutcome, ProposalId, ProposalState, ProposalStatus,
+    ResolvedOutcome, State, SubPolicyId, TypedParams, TypedValue, blake3_hash,
+};
+use governor_std::{
+    ACTION_SANCTION, ACTION_TYPED_KV, SanctionActionModule, TypedKvActionModule, TypedKvValue,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,22 +42,94 @@ impl UntrustedText {
     }
 }
 
+/// Returns `true` iff `s` is a strict RFC 6838 `type/subtype` MIME media type with no parameters,
+/// whitespace, control characters, or prompt-injection surface.
+pub fn is_strict_mime_type(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false;
+    }
+    let Some((ty, sub)) = s.split_once('/') else {
+        return false;
+    };
+    if ty.is_empty() || sub.is_empty() || sub.contains('/') {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        part.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
+        })
+    };
+    valid_part(ty) && valid_part(sub)
+}
+
+fn frame_canonical_value_untrusted(val: &CanonicalValue) -> CanonicalValue {
+    match val {
+        CanonicalValue::Null | CanonicalValue::Bool(_) | CanonicalValue::Int(_) => val.clone(),
+        CanonicalValue::String(s) => UntrustedText::new(s).to_canonical_value(),
+        CanonicalValue::Bytes(b) => {
+            let mut m = BTreeMap::new();
+            m.insert("untrusted".into(), CanonicalValue::Bool(true));
+            m.insert("encoding".into(), CanonicalValue::String("hex".into()));
+            m.insert("hex".into(), CanonicalValue::String(hex::encode(b)));
+            CanonicalValue::Map(m)
+        }
+        CanonicalValue::Array(items) => {
+            CanonicalValue::Array(items.iter().map(frame_canonical_value_untrusted).collect())
+        }
+        CanonicalValue::Map(entries) => {
+            let framed_entries = entries
+                .iter()
+                .map(|(k, v)| {
+                    let mut pair = BTreeMap::new();
+                    pair.insert("key".into(), UntrustedText::new(k).to_canonical_value());
+                    pair.insert("value".into(), frame_canonical_value_untrusted(v));
+                    CanonicalValue::Map(pair)
+                })
+                .collect();
+            let mut m = BTreeMap::new();
+            m.insert("untrusted".into(), CanonicalValue::Bool(true));
+            m.insert("entries".into(), CanonicalValue::Array(framed_entries));
+            CanonicalValue::Map(m)
+        }
+    }
+}
+
+/// Frame any untrusted strings/bytes inside `BallotValue::Structured` while keeping validated
+/// discrete `BallotValue::Choice` tags intact.
+pub fn frame_ballot_value(val: &BallotValue) -> BallotValue {
+    match val {
+        BallotValue::Choice(tag) => BallotValue::Choice(tag.clone()),
+        BallotValue::Structured(inner) => {
+            BallotValue::Structured(frame_canonical_value_untrusted(inner))
+        }
+    }
+}
+
 /// Framed representation of an `EvidenceRef` separating trusted digest metadata from untrusted strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FramedEvidenceRef {
     pub digest_alg: DigestAlg,
     pub digest_hex: String,
     pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted_media_type: Option<UntrustedText>,
     pub untrusted_uri: UntrustedText,
     pub untrusted_label: Option<UntrustedText>,
 }
 
 impl FramedEvidenceRef {
     pub fn from_ref(ev: &EvidenceRef) -> Self {
+        let (media_type, untrusted_media_type) = match ev.media_type.as_deref() {
+            Some(mt) if is_strict_mime_type(mt) => (Some(mt.to_owned()), None),
+            Some(mt) => (None, Some(UntrustedText::new(mt))),
+            None => (None, None),
+        };
         Self {
             digest_alg: ev.digest_alg,
             digest_hex: hex::encode(ev.digest),
-            media_type: ev.media_type.clone(),
+            media_type,
+            untrusted_media_type,
             untrusted_uri: UntrustedText::new(&ev.uri),
             untrusted_label: ev.label.as_deref().map(UntrustedText::new),
         }
@@ -230,6 +305,46 @@ pub struct AgentStatusProjection {
     pub registered_actions: Vec<String>,
 }
 
+/// Filter constitutional action parameter schemas to actions permitted for `agent_id`
+/// (authorized proposers, respecting live role and `IsolatedFrom` boundaries).
+pub fn visible_action_schemas_for_agent(
+    state: &State,
+    agent_id: &AgentId,
+) -> BTreeMap<String, ParamsSchema> {
+    let Ok(constitution) = state.constitution() else {
+        return BTreeMap::new();
+    };
+    let Some(agent) = state.org_graph.agents.get(agent_id) else {
+        return BTreeMap::new();
+    };
+    if !agent.status.is_active() {
+        return BTreeMap::new();
+    }
+    let agent_eff_groups = state.org_graph.effective_groups_of_agent(agent_id);
+    let isolated_from_agent = groups_isolated_from(&state.org_graph, &agent_eff_groups);
+    constitution
+        .actions
+        .iter()
+        .filter(|(_, spec)| {
+            if !state.org_graph.is_active_member_of(agent_id, &spec.proposers) {
+                return false;
+            }
+            if !OrgGraph::is_all_active(&spec.proposers)
+                && (isolated_from_agent.contains(&spec.proposers)
+                    || state
+                        .org_graph
+                        .group_ancestors(&spec.proposers)
+                        .iter()
+                        .any(|anc| isolated_from_agent.contains(anc)))
+            {
+                return false;
+            }
+            true
+        })
+        .map(|(k, spec)| (k.as_str().to_owned(), spec.params_schema.clone()))
+        .collect()
+}
+
 /// Determine which MCP tools are visible to `agent_id` based on live `OrgGraph` roles & status (§5.2, §8).
 pub fn visible_tools_for_agent(
     state: &State,
@@ -332,10 +447,11 @@ pub fn build_agent_status_projection(
                 .clone()
         };
 
-        // 1. Collect `my_pending_votes` (active stage eligible unvoted seats for Active agents).
+        // 1. Collect `my_pending_votes` (active stage eligible unvoted seats on still-Pending leaves).
         if agent.status.is_active() && proposal.status.is_pending() {
             for (sub_id, leaf_state) in proposal.active_leaves() {
-                if leaf_state.weights.contains_key(agent_id)
+                if leaf_state.outcome == PolicyOutcome::Pending
+                    && leaf_state.weights.contains_key(agent_id)
                     && !leaf_state.ballots.contains_key(agent_id)
                 {
                     let (rule_kind, ballot_schema) =
@@ -386,7 +502,7 @@ pub fn build_agent_status_projection(
                     proposal_id: proposal.id.clone(),
                     sub_policy_id: sub_id.clone(),
                     action_type: proposal.action_type.clone(),
-                    my_ballot: ballot.value.clone(),
+                    my_ballot: frame_ballot_value(&ballot.value),
                     my_reason: ballot.reason.as_deref().map(UntrustedText::new),
                     proposal_status: status_label.to_owned(),
                 });
@@ -466,19 +582,36 @@ pub fn build_agent_status_projection(
         });
     }
 
-    // 4. Generic plugin-projected `module_views` (sanitized against auditor_only, IsolatedFrom, *_seq, and prompt injection).
+    // 4. Module views sanitized with explicit typed contracts for standard modules
+    //    (`std.typed_kv`, `std.sanction`) and strict unconditional framing for custom modules.
     let mut module_views = BTreeMap::new();
     for (mod_id, module) in engine.action_modules() {
-        if let Some(raw_view) = module.project_state(state)?
-            && let Some(sanitized) = sanitize_module_view(
+        let sanitized = match mod_id.as_str() {
+            ACTION_TYPED_KV => project_sanitized_typed_kv(
                 state,
                 constitution,
                 agent_id,
                 &isolated_from_agent,
-                raw_view,
-            )
-        {
-            module_views.insert(mod_id.clone(), sanitized);
+            )?,
+            ACTION_SANCTION => project_sanitized_sanction(
+                state,
+                constitution,
+                agent_id,
+                &isolated_from_agent,
+            )?,
+            _ => match module.project_state(state)? {
+                Some(raw_view) => sanitize_generic_module_view(
+                    state,
+                    constitution,
+                    agent_id,
+                    &isolated_from_agent,
+                    raw_view,
+                ),
+                None => None,
+            },
+        };
+        if let Some(view) = sanitized {
+            module_views.insert(mod_id.clone(), view);
         }
     }
 
@@ -512,24 +645,187 @@ pub fn build_agent_status_projection(
     })
 }
 
-fn is_trusted_module_metadata_key(key: &str) -> bool {
-    matches!(
-        key,
-        "proposal_id"
-            | "target_agent"
-            | "agent_id"
-            | "proposer"
-            | "action_type"
-            | "mode"
-            | "status"
-            | "sub_policy_id"
-            | "handler_id"
-            | "group_id"
-            | "key_id"
-    )
+fn is_proposal_hidden_from_agent(
+    state: &State,
+    constitution: &Constitution,
+    agent_id: &AgentId,
+    isolated_from_agent: &BTreeSet<GroupId>,
+    proposal_id: &ProposalId,
+) -> bool {
+    let Some(prop) = state.proposal(proposal_id) else {
+        return false;
+    };
+    let Some(spec) = constitution.actions.get(&prop.action_type) else {
+        return false;
+    };
+    if constitution.resolved_visibility(spec) == BallotVisibility::AuditorOnly {
+        return true;
+    }
+    if &prop.proposer != agent_id
+        && !agent_participated(prop, agent_id)
+        && is_proposal_isolated_from(&state.org_graph, spec, prop, isolated_from_agent)
+    {
+        return true;
+    }
+    false
 }
 
-fn sanitize_module_view(
+/// Explicit typed projection for `std.typed_kv`:
+/// - Filters individual keys whose originating proposal is `auditor_only` or `IsolatedFrom`.
+/// - Unconditionally frames ALL string values (and string-list elements) in `UntrustedText`,
+///   regardless of key name (`status`, `mode`, `proposal_id`, etc.).
+/// - Never applies `"proposal_id"` or `"*_seq"` key-name heuristics to user-keyed KV entries.
+fn project_sanitized_typed_kv(
+    state: &State,
+    constitution: &Constitution,
+    agent_id: &AgentId,
+    isolated_from_agent: &BTreeSet<GroupId>,
+) -> McpResult<Option<CanonicalValue>> {
+    if state.module_state_entry(ACTION_TYPED_KV).is_none() {
+        return Ok(None);
+    }
+    let kv_state = TypedKvActionModule::read_state(state)?;
+    let mut out = BTreeMap::new();
+    for (k, v) in &kv_state.values {
+        let key_origin_hidden = kv_state.last_updated_by.get(k).is_some_and(|origin_pid| {
+            is_proposal_hidden_from_agent(
+                state,
+                constitution,
+                agent_id,
+                isolated_from_agent,
+                origin_pid,
+            )
+        });
+        let clean_val = match v {
+            TypedKvValue::U64(n) => {
+                if key_origin_hidden {
+                    continue;
+                }
+                CanonicalValue::Int(i128::from(*n))
+            }
+            TypedKvValue::Bool(b) => {
+                if key_origin_hidden {
+                    continue;
+                }
+                CanonicalValue::Bool(*b)
+            }
+            TypedKvValue::String(s) => {
+                if key_origin_hidden {
+                    continue;
+                }
+                UntrustedText::new(s).to_canonical_value()
+            }
+            TypedKvValue::StringList(items) => {
+                let per_item = kv_state.list_item_updated_by.get(k);
+                let filtered: Vec<CanonicalValue> = items
+                    .iter()
+                    .filter(|s| {
+                        let item_hidden = per_item
+                            .and_then(|m| m.get(s.as_str()))
+                            .is_some_and(|origin_pid| {
+                                is_proposal_hidden_from_agent(
+                                    state,
+                                    constitution,
+                                    agent_id,
+                                    isolated_from_agent,
+                                    origin_pid,
+                                )
+                            });
+                        !item_hidden
+                    })
+                    .map(|s| UntrustedText::new(s).to_canonical_value())
+                    .collect();
+                if key_origin_hidden && filtered.is_empty() {
+                    continue;
+                }
+                CanonicalValue::Array(filtered)
+            }
+        };
+        out.insert(k.clone(), clean_val);
+    }
+    Ok(Some(CanonicalValue::Map(out)))
+}
+
+/// Explicit typed projection for `std.sanction`:
+/// - Filters records referencing `auditor_only` or `IsolatedFrom` proposals.
+/// - Emits only the fixed kernel-verified schema fields and omits `applied_seq`.
+fn project_sanitized_sanction(
+    state: &State,
+    constitution: &Constitution,
+    agent_id: &AgentId,
+    isolated_from_agent: &BTreeSet<GroupId>,
+) -> McpResult<Option<CanonicalValue>> {
+    if state.module_state_entry(ACTION_SANCTION).is_none() {
+        return Ok(None);
+    }
+    let mod_state = SanctionActionModule::read_state(state)?;
+    let mut records_arr = Vec::with_capacity(mod_state.records.len());
+    for rec in &mod_state.records {
+        if is_proposal_hidden_from_agent(
+            state,
+            constitution,
+            agent_id,
+            isolated_from_agent,
+            &rec.proposal_id,
+        ) {
+            continue;
+        }
+        let mut m = BTreeMap::new();
+        m.insert(
+            "proposal_id".into(),
+            CanonicalValue::String(rec.proposal_id.to_string()),
+        );
+        m.insert(
+            "target_agent".into(),
+            CanonicalValue::String(rec.target_agent.to_string()),
+        );
+        m.insert(
+            "mode".into(),
+            CanonicalValue::String(rec.mode.as_str().to_owned()),
+        );
+        if let Some(d) = rec.duration_secs {
+            m.insert("duration_secs".into(), CanonicalValue::Int(i128::from(d)));
+        }
+        m.insert(
+            "strikes_after".into(),
+            CanonicalValue::Int(i128::from(rec.strikes_after)),
+        );
+        m.insert(
+            "auto_expelled".into(),
+            CanonicalValue::Bool(rec.auto_expelled),
+        );
+        m.insert(
+            "applied_at".into(),
+            CanonicalValue::Int(i128::from(rec.applied_at)),
+        );
+        records_arr.push(CanonicalValue::Map(m));
+    }
+    let mut root = BTreeMap::new();
+    root.insert(
+        "max_strikes".into(),
+        match mod_state.config.max_strikes {
+            Some(v) => CanonicalValue::Int(i128::from(v)),
+            None => CanonicalValue::Null,
+        },
+    );
+    root.insert("records".into(), CanonicalValue::Array(records_arr));
+    Ok(Some(CanonicalValue::Map(root)))
+}
+
+/// Returns `true` iff `k` is a strict identifier key (no spaces, quotes, newlines, or prompt text)
+/// safe to preserve as a JSON object property name in custom module projections.
+fn is_safe_module_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 64
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Fail-closed sanitizer for custom / non-standard `ActionModule::project_state` trees:
+/// unconditionally frames ALL strings in `UntrustedText`, frames any map containing non-identifier
+/// keys as untrusted key/value entries, strips `seq`/`*_seq` fields, and suppresses records
+/// referencing `auditor_only` or `IsolatedFrom` proposals.
+fn sanitize_generic_module_view(
     state: &State,
     constitution: &Constitution,
     agent_id: &AgentId,
@@ -550,56 +846,67 @@ fn sanitize_module_view(
             items
                 .into_iter()
                 .filter_map(|item| {
-                    sanitize_module_view(state, constitution, agent_id, isolated_from_agent, item)
+                    sanitize_generic_module_view(
+                        state,
+                        constitution,
+                        agent_id,
+                        isolated_from_agent,
+                        item,
+                    )
                 })
                 .collect(),
         )),
         CanonicalValue::Map(entries) => {
             // Hide any record referencing an `auditor_only` or `IsolatedFrom` proposal.
             if let Some(CanonicalValue::String(pid)) = entries.get("proposal_id")
-                && let Some(prop) = state.proposal(&ProposalId::new(pid))
-                && let Some(spec) = constitution.actions.get(&prop.action_type)
+                && is_proposal_hidden_from_agent(
+                    state,
+                    constitution,
+                    agent_id,
+                    isolated_from_agent,
+                    &ProposalId::new(pid),
+                )
             {
-                if constitution.resolved_visibility(spec) == BallotVisibility::AuditorOnly {
-                    return None;
-                }
-                if &prop.proposer != agent_id
-                    && !agent_participated(prop, agent_id)
-                    && is_proposal_isolated_from(
-                        &state.org_graph,
-                        spec,
-                        prop,
-                        isolated_from_agent,
-                    )
-                {
-                    return None;
-                }
+                return None;
             }
 
-            let mut out = BTreeMap::new();
+            let mut cleaned: Vec<(String, CanonicalValue)> = Vec::with_capacity(entries.len());
+            let mut has_unsafe_key = false;
             for (k, v) in entries {
                 // Never expose raw ledger sequence numbers to agents (§6.2).
                 if k == "seq" || k.ends_with("_seq") {
                     continue;
                 }
-                match v {
-                    CanonicalValue::String(s) if is_trusted_module_metadata_key(&k) => {
-                        out.insert(k, CanonicalValue::String(s));
+                if let Some(clean) = sanitize_generic_module_view(
+                    state,
+                    constitution,
+                    agent_id,
+                    isolated_from_agent,
+                    v,
+                ) {
+                    if !is_safe_module_key(&k) {
+                        has_unsafe_key = true;
                     }
-                    other => {
-                        if let Some(clean) = sanitize_module_view(
-                            state,
-                            constitution,
-                            agent_id,
-                            isolated_from_agent,
-                            other,
-                        ) {
-                            out.insert(k, clean);
-                        }
-                    }
+                    cleaned.push((k, clean));
                 }
             }
-            Some(CanonicalValue::Map(out))
+            if has_unsafe_key {
+                let framed_entries = cleaned
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let mut pair = BTreeMap::new();
+                        pair.insert("key".into(), UntrustedText::new(&k).to_canonical_value());
+                        pair.insert("value".into(), v);
+                        CanonicalValue::Map(pair)
+                    })
+                    .collect();
+                let mut m = BTreeMap::new();
+                m.insert("untrusted".into(), CanonicalValue::Bool(true));
+                m.insert("entries".into(), CanonicalValue::Array(framed_entries));
+                Some(CanonicalValue::Map(m))
+            } else {
+                Some(CanonicalValue::Map(cleaned.into_iter().collect()))
+            }
         }
     }
 }
@@ -640,6 +947,15 @@ fn is_proposal_isolated_from(
     if proposer_groups
         .iter()
         .any(|g| isolated_from_agent.contains(g))
+    {
+        return true;
+    }
+    if !OrgGraph::is_all_active(&spec.proposers)
+        && (isolated_from_agent.contains(&spec.proposers)
+            || graph
+                .group_ancestors(&spec.proposers)
+                .iter()
+                .any(|anc| isolated_from_agent.contains(anc)))
     {
         return true;
     }
@@ -720,7 +1036,7 @@ fn build_resolved_leaves(
                 .iter()
                 .map(|(voter_id, b)| PublicBallotView {
                     voter_id: voter_id.clone(),
-                    ballot: b.value.clone(),
+                    ballot: frame_ballot_value(&b.value),
                     weight: b.weight.to_string(),
                     reason: b.reason.as_deref().map(UntrustedText::new),
                 })
@@ -754,6 +1070,12 @@ fn build_blocking_reasons(
 
     let mut entries = Vec::new();
     for (sub_id, ls) in &proposal.leaves {
+        if ls.stage_idx != proposal.active_stage {
+            continue;
+        }
+        if !matches!(&ls.outcome, PolicyOutcome::Failed(f) if f.block_driven) {
+            continue;
+        }
         let (_, schema) = leaf_rule_and_schema(engine, spec, ls.stage_idx, sub_id)?;
         for (voter_id, b) in &ls.ballots {
             let is_blocking = b
@@ -762,7 +1084,12 @@ fn build_blocking_reasons(
                 .and_then(|tag| schema.find_choice(tag))
                 .is_some_and(|choice| choice.is_blocking);
             if is_blocking && let Some(ref r) = b.reason {
-                entries.push((voter_id.clone(), sub_id.clone(), b.value.clone(), r.clone()));
+                entries.push((
+                    voter_id.clone(),
+                    sub_id.clone(),
+                    frame_ballot_value(&b.value),
+                    r.clone(),
+                ));
             }
         }
     }

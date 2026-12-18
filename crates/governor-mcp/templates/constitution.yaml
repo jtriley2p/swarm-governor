@@ -17,6 +17,10 @@ swarm_graph_genesis:
       groups: [independent_jury]
     - id: juror_3
       groups: [independent_jury]
+    - id: juror_4
+      groups: [independent_jury]
+    - id: juror_5
+      groups: [independent_jury]
   isolated_from:
     - [workers, independent_jury]
 

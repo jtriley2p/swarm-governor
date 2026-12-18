@@ -1,8 +1,103 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { buildAdminUrl, buildAuthHeaders } from "./client";
+import { ApiError, buildAdminUrl, buildAuthHeaders } from "./client";
 import type { AdminStreamMessage } from "./types";
 import { useGovernorStore } from "../store/useGovernorStore";
+
+export const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
+export const MAX_SSE_EVENT_ID_LEN = 128;
+
+export function isEventStreamContentType(contentType: string | null | undefined): boolean {
+  return (contentType ?? "").toLowerCase().includes("text/event-stream");
+}
+
+/**
+ * Strictly validate SSE `id:` cursor values (`seq` or composite `seq:alert_id:rev_seq`)
+ * before echoing them back in the `Last-Event-ID` HTTP header.
+ */
+export function isValidSseEventId(id: string | null | undefined): id is string {
+  if (typeof id !== "string" || id.length === 0 || id.length > MAX_SSE_EVENT_ID_LEN) {
+    return false;
+  }
+  return /^[0-9]+(?::[0-9]+:[0-9]+)?$/.test(id);
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+export function parseAdminStreamFrame(rawData: string): AdminStreamMessage | null {
+  try {
+    const parsed: unknown = JSON.parse(rawData);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.type !== "string") {
+      return null;
+    }
+    switch (obj.type) {
+      case "sync":
+        if (!isFiniteNumber(obj.last_seq)) return null;
+        if (
+          obj.caught_up_from !== undefined &&
+          obj.caught_up_from !== null &&
+          !isFiniteNumber(obj.caught_up_from)
+        ) {
+          return null;
+        }
+        return parsed as AdminStreamMessage;
+      case "resync_required":
+        if (!isFiniteNumber(obj.last_seq)) return null;
+        return parsed as AdminStreamMessage;
+      case "event_committed":
+        if (
+          !isFiniteNumber(obj.seq) ||
+          typeof obj.kind !== "string" ||
+          typeof obj.author !== "string"
+        ) {
+          return null;
+        }
+        return parsed as AdminStreamMessage;
+      case "checkpoint":
+        if (
+          !isFiniteNumber(obj.seq) ||
+          !isFiniteNumber(obj.checkpoint_id) ||
+          !isFiniteNumber(obj.covers_seq)
+        ) {
+          return null;
+        }
+        return parsed as AdminStreamMessage;
+      case "human_alert": {
+        const alert = obj.alert;
+        if (!alert || typeof alert !== "object" || Array.isArray(alert)) return null;
+        const a = alert as Record<string, unknown>;
+        if (!isFiniteNumber(a.id) || typeof a.code !== "string") return null;
+        return parsed as AdminStreamMessage;
+      }
+      case "revocation": {
+        const receipt = obj.receipt;
+        if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return null;
+        const r = receipt as Record<string, unknown>;
+        if (typeof r.agent_id !== "string") return null;
+        return parsed as AdminStreamMessage;
+      }
+      case "effect_status":
+        if (
+          typeof obj.command_id !== "string" ||
+          typeof obj.handler_id !== "string" ||
+          typeof obj.status !== "string"
+        ) {
+          return null;
+        }
+        return parsed as AdminStreamMessage;
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
 
 interface ParsedSseFrame {
   id?: string;
@@ -14,9 +109,13 @@ export function parseSseChunk(
   buffer: string,
   onFrame: (frame: ParsedSseFrame) => void,
 ): string {
-  const normalized = buffer.replace(/\r\n/g, "\n");
+  // Defer normalizing a single trailing `\r` (not `\r\r`) so a CRLF (`\r\n`) split across
+  // stream chunks is never converted to `\n\n` (which would prematurely split a frame or drop `id:`).
+  const deferTrailingCr = buffer.endsWith("\r") && !buffer.endsWith("\r\r");
+  const head = deferTrailingCr ? buffer.slice(0, -1) : buffer;
+  const normalized = head.replace(/\r\n?/g, "\n");
   const blocks = normalized.split("\n\n");
-  const remainder = blocks.pop() ?? "";
+  const remainder = (blocks.pop() ?? "") + (deferTrailingCr ? "\r" : "");
 
   for (const block of blocks) {
     if (!block.trim()) continue;
@@ -31,9 +130,16 @@ export function parseSseChunk(
       const rawVal = sep === -1 ? "" : line.slice(sep + 1);
       const value = rawVal.startsWith(" ") ? rawVal.slice(1) : rawVal;
 
-      if (field === "id") id = value;
-      else if (field === "event") event = value;
-      else if (field === "data") dataLines.push(value);
+      if (field === "id") {
+        // Per WHATWG SSE spec, ignore `id:` fields containing NUL.
+        if (!value.includes("\0")) {
+          id = value;
+        }
+      } else if (field === "event") {
+        event = value;
+      } else if (field === "data") {
+        dataLines.push(value);
+      }
     }
 
     if (dataLines.length > 0) {
@@ -55,11 +161,22 @@ export function useAdminStream() {
   const queryClient = useQueryClient();
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
+  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
   const reconnectNonce = useGovernorStore((s) => s.streamReconnectNonce);
 
-  const lastSeqRef = useRef<number | null>(null);
+  const lastEventIdRef = useRef<string | null>(null);
+  const prevEpochRef = useRef<number>(connectionEpoch);
+  const prevBaseUrlRef = useRef<string>(adminBaseUrl);
 
   useEffect(() => {
+    // Reset stream cursor only when switching servers/credentials (`connectionEpoch` or
+    // `adminBaseUrl` changes), preserving the cursor across manual reconnects to the same server.
+    if (prevEpochRef.current !== connectionEpoch || prevBaseUrlRef.current !== adminBaseUrl) {
+      lastEventIdRef.current = null;
+      prevEpochRef.current = connectionEpoch;
+      prevBaseUrlRef.current = adminBaseUrl;
+    }
+
     let disposed = false;
     let attempt = 0;
     let abortCtrl: AbortController | null = null;
@@ -91,14 +208,6 @@ export function useAdminStream() {
       const store = useGovernorStore.getState();
       store.recordStreamMessage(msg);
 
-      if ("seq" in msg && typeof msg.seq === "number") {
-        lastSeqRef.current =
-          lastSeqRef.current === null ? msg.seq : Math.max(lastSeqRef.current, msg.seq);
-      } else if ("last_seq" in msg && typeof msg.last_seq === "number") {
-        lastSeqRef.current =
-          lastSeqRef.current === null ? msg.last_seq : Math.max(lastSeqRef.current, msg.last_seq);
-      }
-
       switch (msg.type) {
         case "sync":
           store.setStreamState({ status: "live", error: null });
@@ -111,6 +220,8 @@ export function useAdminStream() {
             "alerts",
             "effects",
             "revocations",
+            "events",
+            "checkpoints",
           );
           break;
         case "resync_required":
@@ -173,29 +284,37 @@ export function useAdminStream() {
       });
 
       abortCtrl = new AbortController();
-      const headers: Record<string, string> = {
-        Accept: "text/event-stream",
-        "Cache-Control": "no-cache",
-        ...buildAuthHeaders(adminToken),
-      };
-      if (lastSeqRef.current !== null) {
-        headers["Last-Event-ID"] = String(lastSeqRef.current);
-      }
-
-      const url = buildAdminUrl(
-        adminBaseUrl,
-        "/admin/stream",
-        lastSeqRef.current !== null ? { after_seq: lastSeqRef.current } : undefined,
-      );
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
       try {
+        // Do NOT send `Cache-Control` as a request header (it triggers CORS preflight failures);
+        // use fetch's `cache: "no-store"` option instead.
+        const headers: Record<string, string> = {
+          Accept: "text/event-stream",
+          ...buildAuthHeaders(adminToken),
+        };
+        if (lastEventIdRef.current !== null && isValidSseEventId(lastEventIdRef.current)) {
+          headers["Last-Event-ID"] = lastEventIdRef.current;
+        }
+
+        const url = buildAdminUrl(adminBaseUrl, "/admin/stream");
+
         const res = await fetch(url, {
           method: "GET",
+          cache: "no-store",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+          credentials: "omit",
           headers,
           signal: abortCtrl.signal,
         });
+        if (disposed) {
+          void res.body?.cancel().catch(() => {});
+          return;
+        }
 
         if (res.status === 401 || res.status === 403) {
+          void res.body?.cancel().catch(() => {});
           useGovernorStore.getState().setStreamState({
             status: "auth_error",
             error: "Admin bearer token required or invalid (HTTP 401)",
@@ -204,35 +323,40 @@ export function useAdminStream() {
         }
 
         if (!res.ok || !res.body) {
+          void res.body?.cancel().catch(() => {});
           throw new Error(`Stream HTTP ${res.status} ${res.statusText}`);
         }
 
-        attempt = 0;
-        useGovernorStore.getState().setStreamState({ status: "live", error: null });
+        const contentType = res.headers.get("content-type") ?? "";
+        if (!isEventStreamContentType(contentType)) {
+          void res.body.cancel().catch(() => {});
+          throw new Error(`Unexpected SSE content-type: ${contentType || "missing"}`);
+        }
 
-        const reader = res.body.getReader();
+        reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        let receivedValidFrame = false;
 
         while (!disposed) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (disposed || done) break;
           buffer += decoder.decode(value, { stream: true });
+          if (buffer.length > MAX_SSE_BUFFER_BYTES) {
+            abortCtrl.abort();
+            throw new Error("SSE frame buffer exceeded 2 MiB limit");
+          }
           buffer = parseSseChunk(buffer, (frame) => {
-            if (frame.id) {
-              const parsedId = Number.parseInt(frame.id, 10);
-              if (!Number.isNaN(parsedId)) {
-                lastSeqRef.current =
-                  lastSeqRef.current === null
-                    ? parsedId
-                    : Math.max(lastSeqRef.current, parsedId);
-              }
+            if (disposed) return;
+            const parsed = parseAdminStreamFrame(frame.data);
+            if (!parsed) return;
+            if (isValidSseEventId(frame.id)) {
+              lastEventIdRef.current = frame.id;
             }
-            try {
-              const parsed = JSON.parse(frame.data) as AdminStreamMessage;
-              handleMessage(parsed);
-            } catch {
-              // ignore malformed SSE data frame
+            handleMessage(parsed);
+            if (!receivedValidFrame) {
+              receivedValidFrame = true;
+              attempt = 0;
             }
           });
         }
@@ -240,11 +364,29 @@ export function useAdminStream() {
         if (disposed || (err instanceof DOMException && err.name === "AbortError")) {
           return;
         }
+        if (err instanceof ApiError && err.code === "invalid_token") {
+          useGovernorStore.getState().setStreamState({
+            status: "auth_error",
+            error: err.message,
+          });
+          return;
+        }
+        if (err instanceof ApiError && err.code === "invalid_base_url") {
+          useGovernorStore.getState().setStreamState({
+            status: "error",
+            error: err.message,
+          });
+          return;
+        }
         const message = err instanceof Error ? err.message : String(err);
         useGovernorStore.getState().setStreamState({
           status: "reconnecting",
           error: message,
         });
+      } finally {
+        if (reader) {
+          void reader.cancel().catch(() => {});
+        }
       }
 
       if (!disposed) {
@@ -256,7 +398,6 @@ export function useAdminStream() {
       }
     };
 
-    lastSeqRef.current = null;
     void connect();
 
     return () => {
@@ -265,5 +406,5 @@ export function useAdminStream() {
       if (retryTimer !== null) clearTimeout(retryTimer);
       if (flushTimer !== null) clearTimeout(flushTimer);
     };
-  }, [adminBaseUrl, adminToken, reconnectNonce, queryClient]);
+  }, [adminBaseUrl, adminToken, connectionEpoch, reconnectNonce, queryClient]);
 }

@@ -6,7 +6,8 @@
 //! - Exact `BLAKE3` or `SHA-256` digest verification against `EvidenceRef.digest`.
 //! - Wraps untrusted URI, label, and fetched bytes in explicit untrusted-data framing.
 
-use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -39,6 +40,37 @@ pub struct UntrustedEvidenceContent {
     pub encoding: String,
     pub delimited: String,
     pub content: String,
+}
+
+/// Validate strict RFC 6838 MIME `type/subtype` syntax (ASCII token characters only,
+/// no parameters, whitespace, control characters, or delimiter injection).
+pub fn is_valid_media_type(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false;
+    }
+    let Some((ty, sub)) = s.split_once('/') else {
+        return false;
+    };
+    if ty.is_empty() || sub.is_empty() || sub.contains('/') {
+        return false;
+    }
+    let is_rfc_token = |part: &str| {
+        let bytes = part.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.iter().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+')
+            })
+    };
+    is_rfc_token(ty) && is_rfc_token(sub)
+}
+
+/// Return `Some(media_type)` only when it passes strict [`is_valid_media_type`] validation;
+/// otherwise returns `None` so untrusted strings cannot bypass framing via `media_type`.
+pub fn sanitize_media_type(media_type: Option<&str>) -> Option<String> {
+    media_type
+        .filter(|m| is_valid_media_type(m))
+        .map(ToOwned::to_owned)
 }
 
 /// Structured response for `gov_fetch_evidence`, cleanly separating trusted metadata
@@ -87,6 +119,15 @@ impl EvidenceSource {
                 if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
                     return Err(McpError::Config(
                         "--evidence-base-url must be an http(s) URL with a host".into(),
+                    ));
+                }
+                if url.query().is_some()
+                    || url.fragment().is_some()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                {
+                    return Err(McpError::Config(
+                        "--evidence-base-url must not contain query, fragment, or userinfo".into(),
                     ));
                 }
                 if !url.path().ends_with('/') {
@@ -165,7 +206,7 @@ impl EvidenceSource {
         // 4. Fetch raw bytes with confinement and hard max_evidence_bytes cap (never truncate).
         let raw_bytes = match self {
             Self::None => unreachable!(),
-            Self::Directory(root) => read_confined_file(root, &ev_ref.uri, max_bytes)?,
+            Self::Directory(root) => read_confined_file(root, &ev_ref.uri, max_bytes).await?,
             Self::HttpBaseUrl { base, client } => {
                 fetch_confined_http(client, base, &ev_ref.uri, max_bytes).await?
             }
@@ -182,12 +223,16 @@ impl EvidenceSource {
             }
         };
         if computed != ev_ref.digest {
-            return Err(McpError::Evidence(format!(
-                "evidence digest mismatch for `{}`: expected {}, computed {}",
-                ev_ref.uri,
-                hex::encode(ev_ref.digest),
-                hex::encode(computed)
-            )));
+            tracing::warn!(
+                proposal_id = %proposal_id,
+                uri = %ev_ref.uri,
+                expected = %hex::encode(ev_ref.digest),
+                computed = %hex::encode(computed),
+                "evidence digest verification failed"
+            );
+            return Err(McpError::Evidence(
+                "evidence digest verification failed (digest mismatch)".into(),
+            ));
         }
 
         // 6. Wrap content in explicit untrusted-data framing.
@@ -212,7 +257,7 @@ impl EvidenceSource {
             digest_alg: ev_ref.digest_alg,
             digest_hex: hex::encode(ev_ref.digest),
             digest_verified: true,
-            media_type: ev_ref.media_type.clone(),
+            media_type: sanitize_media_type(ev_ref.media_type.as_deref()),
             byte_len: raw_bytes.len(),
             untrusted_uri: UntrustedText::new(&ev_ref.uri),
             untrusted_label: ev_ref.label.as_deref().map(UntrustedText::new),
@@ -241,12 +286,23 @@ fn find_evidence_ref(
     None
 }
 
+fn has_forbidden_percent_escape(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains('%')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+        || lower.contains("%25")
+}
+
 fn validate_relative_evidence_path<'a>(rel: &'a str, uri: &str) -> McpResult<&'a str> {
     if rel.is_empty()
         || rel.contains('\0')
         || rel.contains('\\')
         || rel.contains('?')
         || rel.contains('#')
+        || rel.contains('%')
         || rel.starts_with('/')
         || rel.contains("://")
     {
@@ -264,7 +320,95 @@ fn validate_relative_evidence_path<'a>(rel: &'a str, uri: &str) -> McpResult<&'a
     Ok(rel)
 }
 
-fn read_confined_file(root: &Path, uri: &str, max_bytes: usize) -> McpResult<Vec<u8>> {
+/// Open a regular file strictly confined beneath `root` by walking `rel_path` component-by-component
+/// with `openat(..., O_NOFOLLOW | O_CLOEXEC)` so neither final-component nor intermediate-directory
+/// symlink-swap TOCTOU races can escape `root` (and using platform-accurate `libc` flag constants).
+#[cfg(unix)]
+fn open_confined_file_unix(root: &Path, rel_path: &Path, uri: &str) -> McpResult<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+        McpError::Evidence(format!("invalid evidence root path for `{uri}`"))
+    })?;
+    // SAFETY: `root_c` is a valid NUL-terminated path string; returned fd is immediately wrapped in `OwnedFd`.
+    let root_raw = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(McpError::Evidence(format!(
+            "evidence directory not accessible for `{uri}`: {err}"
+        )));
+    }
+    // SAFETY: `root_raw >= 0` is a freshly opened owned file descriptor.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    let comps: Vec<&std::ffi::OsStr> = rel_path
+        .components()
+        .map(|c| match c {
+            Component::Normal(s) => Ok(s),
+            _ => Err(McpError::Evidence(format!(
+                "path traversal rejected in evidence URI `{uri}`"
+            ))),
+        })
+        .collect::<McpResult<Vec<_>>>()?;
+
+    if comps.is_empty() {
+        return Err(McpError::Evidence(format!(
+            "evidence URI `{uri}` has empty path"
+        )));
+    }
+
+    for seg in &comps[..comps.len() - 1] {
+        let seg_c = CString::new(seg.as_bytes()).map_err(|_| {
+            McpError::Evidence(format!("invalid path component in evidence URI `{uri}`"))
+        })?;
+        // SAFETY: `dir_fd` is an open directory FD and `seg_c` is a NUL-terminated single path segment.
+        let next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                seg_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(McpError::Evidence(format!(
+                "evidence artifact `{uri}` not accessible: {err}"
+            )));
+        }
+        // SAFETY: `next_raw >= 0` is a freshly opened owned directory FD.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    let leaf_c = CString::new(comps[comps.len() - 1].as_bytes()).map_err(|_| {
+        McpError::Evidence(format!("invalid filename in evidence URI `{uri}`"))
+    })?;
+    // SAFETY: `dir_fd` is an open directory FD and `leaf_c` is a NUL-terminated filename.
+    let leaf_raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if leaf_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(McpError::Evidence(format!(
+            "evidence artifact `{uri}` not accessible: {err}"
+        )));
+    }
+    // SAFETY: `leaf_raw >= 0` is a freshly opened owned file FD.
+    let leaf_fd = unsafe { OwnedFd::from_raw_fd(leaf_raw) };
+    Ok(std::fs::File::from(leaf_fd))
+}
+
+async fn read_confined_file(root: &Path, uri: &str, max_bytes: usize) -> McpResult<Vec<u8>> {
     let rel = uri
         .strip_prefix("evidence://")
         .or_else(|| uri.strip_prefix("file://"))
@@ -278,17 +422,50 @@ fn read_confined_file(root: &Path, uri: &str, max_bytes: usize) -> McpResult<Vec
         )));
     }
 
-    let candidate = root.join(rel_path);
-    let canon = candidate.canonicalize().map_err(|e| {
-        McpError::Evidence(format!("evidence artifact `{uri}` not accessible: {e}"))
-    })?;
-    if !canon.starts_with(root) || !canon.is_file() {
+    let root = root.to_path_buf();
+    let rel_path = rel_path.to_path_buf();
+    let uri_owned = uri.to_owned();
+    tokio::task::spawn_blocking(move || {
+        read_confined_file_blocking(&root, &rel_path, &uri_owned, max_bytes)
+    })
+    .await
+    .map_err(|e| McpError::Evidence(format!("evidence file read task failed: {e}")))?
+}
+
+fn read_confined_file_blocking(
+    root: &Path,
+    rel_path: &Path,
+    uri: &str,
+    max_bytes: usize,
+) -> McpResult<Vec<u8>> {
+    #[cfg(unix)]
+    let file = open_confined_file_unix(root, rel_path, uri)?;
+
+    #[cfg(not(unix))]
+    let file = {
+        let candidate = root.join(rel_path);
+        let canon = candidate.canonicalize().map_err(|e| {
+            McpError::Evidence(format!("evidence artifact `{uri}` not accessible: {e}"))
+        })?;
+        if !canon.starts_with(root) {
+            return Err(McpError::Evidence(format!(
+                "evidence artifact `{uri}` escapes configured --evidence-dir"
+            )));
+        }
+        OpenOptions::new().read(true).open(&canon).map_err(|e| {
+            McpError::Evidence(format!("evidence artifact `{uri}` not accessible: {e}"))
+        })?
+    };
+
+    // Verify regular file type directly on the OPENED file descriptor (prevents TOCTOU
+    // symlink, FIFO, socket, or device swap races).
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
         return Err(McpError::Evidence(format!(
-            "evidence artifact `{uri}` escapes configured --evidence-dir"
+            "evidence artifact `{uri}` is not a regular file"
         )));
     }
 
-    let file = File::open(&canon)?;
     let mut buf = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit).read_to_end(&mut buf)?;
@@ -306,34 +483,39 @@ async fn fetch_confined_http(
     uri: &str,
     max_bytes: usize,
 ) -> McpResult<Vec<u8>> {
-    let target = if uri.starts_with("http://") || uri.starts_with("https://") {
-        // Reject percent-encoded traversal/separator escapes (%2e, %2f, %5c, %00) and backslashes
-        // before parsing so upstream proxies/servers cannot decode escapes outside `base.path()`.
-        let lower = uri.to_ascii_lowercase();
-        if lower.contains("%2e")
-            || lower.contains("%2f")
-            || lower.contains("%5c")
-            || lower.contains("%00")
-            || uri.contains('\\')
-        {
-            return Err(McpError::Evidence(format!(
-                "rejected encoded path traversal or unsafe escape in evidence URL `{uri}`"
-            )));
-        }
+    // Reject percent-encoded escapes (%2e, %2f, %5c, %00, %25, or any `%`) and backslashes
+    // across ALL URI branches before URL parsing/joining so upstream proxies/servers cannot
+    // decode traversal escapes outside `base.path()`.
+    if has_forbidden_percent_escape(uri) || uri.contains('\\') || uri.contains('\0') {
+        return Err(McpError::Evidence(format!(
+            "rejected encoded path traversal or unsafe escape in evidence URL `{uri}`"
+        )));
+    }
+
+    let lower_uri = uri.to_ascii_lowercase();
+    let target = if lower_uri.starts_with("http://") || lower_uri.starts_with("https://") {
         let parsed = Url::parse(uri)
             .map_err(|e| McpError::Evidence(format!("invalid evidence URL `{uri}`: {e}")))?;
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(McpError::Evidence(format!(
-                "query strings and fragments are forbidden in evidence URL `{uri}`"
-            )));
-        }
         parsed
     } else {
-        let rel = uri.strip_prefix("evidence://").unwrap_or(uri);
+        let rel = uri
+            .get(..11)
+            .filter(|p| p.eq_ignore_ascii_case("evidence://"))
+            .map(|_| &uri[11..])
+            .unwrap_or(uri);
         let rel = validate_relative_evidence_path(rel, uri)?;
         base.join(rel)
             .map_err(|e| McpError::Evidence(format!("invalid evidence URI `{uri}`: {e}")))?
     };
+
+    if has_forbidden_percent_escape(target.as_str())
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return Err(McpError::Evidence(format!(
+            "rejected unsafe percent-escape, query, or fragment in evidence URL `{uri}`"
+        )));
+    }
 
     if target.scheme() != base.scheme()
         || target.host_str() != base.host_str()

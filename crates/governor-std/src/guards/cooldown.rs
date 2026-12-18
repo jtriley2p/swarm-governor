@@ -1,12 +1,12 @@
 //! `std.cooldown_and_revisions` — post-failure cooldown + `supersedes` revision waiver
 //! on `block_driven` failures.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use governor_core::{
     ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution, GovernorError,
     HashBytes, PluginSpec, ProposalGuard, ProposalGuardCtx, ProposalId, ProposalResolvedCtx,
-    ProposalStatus, ResolvedOutcome, State, from_cbor, to_canonical_cbor,
+    ProposalStatus, ResolvedOutcome, State, from_canonical_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,10 +95,29 @@ pub struct CooldownKey {
     pub dedup_key: Option<HashBytes>,
 }
 
+/// Recorded active post-failure cooldown for a `(proposer, action_type, dedup_key)` tuple.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CooldownEntry {
+    pub until: i64,
+    pub source_proposal: ProposalId,
+    pub block_driven: bool,
+}
+
+/// Recorded active non-blocking post-failure cooldown (never waivable via `supersedes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonBlockingCooldownEntry {
+    pub until: i64,
+    pub source_proposal: ProposalId,
+}
+
 /// Persistent state stored in `State.module_state["guard.std.cooldown_and_revisions"]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CooldownGuardState {
-    pub failure_cooldowns: BTreeMap<CooldownKey, i64>,
+    pub failure_cooldowns: BTreeMap<CooldownKey, CooldownEntry>,
+    /// Separate non-blocking failure cooldowns so a concurrent `block_driven` failure or
+    /// superseding revision can never overwrite, shorten, or clear a non-blocking cooldown.
+    #[serde(default)]
+    pub non_blocking_cooldowns: BTreeMap<CooldownKey, NonBlockingCooldownEntry>,
     pub superseded_by: BTreeMap<ProposalId, ProposalId>,
     pub revision_depths: BTreeMap<ProposalId, u32>,
 }
@@ -110,7 +129,7 @@ pub struct CooldownAndRevisionsGuard;
 impl CooldownAndRevisionsGuard {
     pub fn read_state(state: &State) -> Result<CooldownGuardState, GovernorError> {
         match state.module_state_entry(STATE_KEY) {
-            Some(bytes) => from_cbor(bytes.as_slice()),
+            Some(bytes) => from_canonical_cbor(bytes.as_slice()),
             None => Ok(CooldownGuardState::default()),
         }
     }
@@ -121,6 +140,77 @@ impl CooldownAndRevisionsGuard {
     ) -> Result<(), GovernorError> {
         state.set_module_state(STATE_KEY, CanonicalBytes(to_canonical_cbor(guard_state)?));
         Ok(())
+    }
+
+    /// Compute the maximum configured `revision_window_secs` across all `std.cooldown_and_revisions`
+    /// guards in `constitution` so pruning never drops revision metadata still within any action's window.
+    fn max_revision_window_secs(constitution: &Constitution) -> i64 {
+        let mut max_w: u64 = 0;
+        let consider = |spec: &PluginSpec, acc: &mut u64| {
+            if spec.kind == GUARD_COOLDOWN_AND_REVISIONS
+                && let Ok(c) = from_canonical_cbor::<CooldownAndRevisionsConfig>(spec.config.as_slice())
+            {
+                *acc = (*acc).max(c.revision_window_secs);
+            }
+        };
+        for g in &constitution.default_guards {
+            consider(g, &mut max_w);
+        }
+        for act in constitution.actions.values() {
+            for g in &act.guards {
+                consider(g, &mut max_w);
+            }
+        }
+        max_w.min(i64::MAX as u64) as i64
+    }
+
+    /// Prune expired cooldowns and aged `superseded_by` / `revision_depths` entries outside
+    /// every configured `revision_window_secs`. Returns `true` if any entries were removed.
+    fn prune_expired(
+        state: &State,
+        constitution: &Constitution,
+        guard_state: &mut CooldownGuardState,
+        now: i64,
+    ) -> bool {
+        let before = guard_state.failure_cooldowns.len()
+            + guard_state.non_blocking_cooldowns.len()
+            + guard_state.superseded_by.len()
+            + guard_state.revision_depths.len();
+
+        guard_state
+            .failure_cooldowns
+            .retain(|_, entry| now < entry.until);
+        guard_state
+            .non_blocking_cooldowns
+            .retain(|_, entry| now < entry.until);
+
+        let max_rev_window = Self::max_revision_window_secs(constitution);
+        let is_still_within_window = |pid: &ProposalId| -> bool {
+            if state.pending_proposal(pid).is_some() {
+                return true;
+            }
+            match state.resolved_proposal(pid) {
+                Some(p) => match p.status {
+                    ProposalStatus::Resolved { resolved_at, .. } => {
+                        now.saturating_sub(resolved_at) <= max_rev_window
+                    }
+                    ProposalStatus::Pending => true,
+                },
+                None => false,
+            }
+        };
+        guard_state
+            .superseded_by
+            .retain(|prev_id, _| is_still_within_window(prev_id));
+        guard_state
+            .revision_depths
+            .retain(|pid, _| is_still_within_window(pid));
+
+        let after = guard_state.failure_cooldowns.len()
+            + guard_state.non_blocking_cooldowns.len()
+            + guard_state.superseded_by.len()
+            + guard_state.revision_depths.len();
+        after < before
     }
 }
 
@@ -150,9 +240,11 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
         let parsed: CooldownAndRevisionsConfig =
-            from_cbor(cfg_bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
-                plugin: self.id().to_owned(),
-                message: e.to_string(),
+            from_canonical_cbor(cfg_bytes.as_slice()).map_err(|e| {
+                GovernorError::InvalidPluginConfig {
+                    plugin: self.id().to_owned(),
+                    message: e.to_string(),
+                }
             })?;
         parsed.validate()
     }
@@ -163,10 +255,11 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
         ctx: &ProposalGuardCtx<'_>,
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let cfg: CooldownAndRevisionsConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: CooldownAndRevisionsConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let dedup_key =
             compute_effective_dedup_key(ctx.effective_guards, ctx.action_type, ctx.params)?;
         let mut guard_state = Self::read_state(state)?;
+        let mut dirty = Self::prune_expired(state, ctx.constitution, &mut guard_state, ctx.now);
 
         let reject = |msg: String, retry_after: Option<i64>| GovernorError::GuardRejected {
             guard: self.id().to_owned(),
@@ -174,7 +267,53 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
             retry_after,
         };
 
+        let ck = CooldownKey {
+            proposer: ctx.proposer.clone(),
+            action_type: ctx.action_type.clone(),
+            dedup_key: dedup_key.map(HashBytes),
+        };
+
+        // Unconditionally enforce any active non-blocking failure cooldown first — neither
+        // normal proposals nor `supersedes` revisions may waive a non-blocking failure cooldown.
+        if let Some(nb) = guard_state.non_blocking_cooldowns.get(&ck)
+            && ctx.now < nb.until
+        {
+            return Err(reject(
+                format!(
+                    "post-failure cooldown active until {} (non-blocking failure `{}` cannot be waived via supersedes)",
+                    nb.until, nb.source_proposal
+                ),
+                Some(nb.until),
+            ));
+        }
+
         if let Some(prev_id) = ctx.supersedes {
+            // If an active post-failure cooldown exists for this key, a `supersedes` waiver
+            // is only allowed when the active cooldown itself was block-driven AND `prev_id`
+            // is the exact proposal that triggered that cooldown.
+            if let Some(entry) = guard_state.failure_cooldowns.get(&ck)
+                && ctx.now < entry.until
+            {
+                if !entry.block_driven {
+                    return Err(reject(
+                        format!(
+                            "post-failure cooldown active until {} (non-blocking failure `{}` cannot be waived via supersedes)",
+                            entry.until, entry.source_proposal
+                        ),
+                        Some(entry.until),
+                    ));
+                }
+                if &entry.source_proposal != prev_id {
+                    return Err(reject(
+                        format!(
+                            "post-failure cooldown active until {} (must supersede active block-driven failure `{}`)",
+                            entry.until, entry.source_proposal
+                        ),
+                        Some(entry.until),
+                    ));
+                }
+            }
+
             let prev = state.proposal(prev_id).ok_or_else(|| {
                 reject(
                     format!("supersedes target proposal `{prev_id}` does not exist"),
@@ -253,11 +392,27 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
                     None,
                 ));
             }
-            if ctx.params_hash == prev.params_hash.0 {
-                return Err(reject(
-                    "superseding proposal must materially change params_hash".into(),
-                    None,
-                ));
+            // Enforce params_hash uniqueness across the entire supersedes ancestor chain
+            // to prevent A -> B -> A oscillation within max_revisions.
+            let mut ancestor_id = Some(prev_id);
+            let mut visited = BTreeSet::new();
+            while let Some(anc_id) = ancestor_id {
+                if !visited.insert(anc_id.clone()) {
+                    break;
+                }
+                if let Some(anc) = state.proposal(anc_id) {
+                    if ctx.params_hash == anc.params_hash.0 {
+                        return Err(reject(
+                            format!(
+                                "superseding proposal must materially change params_hash (matches `{anc_id}`)"
+                            ),
+                            None,
+                        ));
+                    }
+                    ancestor_id = anc.supersedes.as_ref();
+                } else {
+                    break;
+                }
             }
 
             guard_state
@@ -266,21 +421,18 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
             guard_state
                 .revision_depths
                 .insert(ctx.proposal_id.clone(), next_depth);
+            dirty = true;
+        } else if let Some(entry) = guard_state.failure_cooldowns.get(&ck)
+            && ctx.now < entry.until
+        {
+            return Err(reject(
+                format!("post-failure cooldown active until {}", entry.until),
+                Some(entry.until),
+            ));
+        }
+
+        if dirty {
             Self::write_state(state, &guard_state)?;
-        } else {
-            let ck = CooldownKey {
-                proposer: ctx.proposer.clone(),
-                action_type: ctx.action_type.clone(),
-                dedup_key: dedup_key.map(HashBytes),
-            };
-            if let Some(&until) = guard_state.failure_cooldowns.get(&ck)
-                && ctx.now < until
-            {
-                return Err(reject(
-                    format!("post-failure cooldown active until {until}"),
-                    Some(until),
-                ));
-            }
         }
 
         Ok(())
@@ -292,7 +444,7 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
         ctx: &ProposalResolvedCtx<'_>,
         cfg_bytes: &CanonicalBytes,
     ) -> Result<(), GovernorError> {
-        let cfg: CooldownAndRevisionsConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: CooldownAndRevisionsConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let dedup_key = compute_effective_dedup_key(
             ctx.effective_guards,
             &ctx.proposal.action_type,
@@ -303,27 +455,57 @@ impl ProposalGuard for CooldownAndRevisionsGuard {
             action_type: ctx.proposal.action_type.clone(),
             dedup_key: dedup_key.map(HashBytes),
         };
+        let mut guard_state = Self::read_state(state)?;
+        let mut dirty = Self::prune_expired(state, ctx.constitution, &mut guard_state, ctx.now);
         match ctx.outcome {
             ResolvedOutcome::Passed => {
-                // If a superseding revision succeeded, clear any lingering cooldown for that key.
-                if ctx.proposal.supersedes.is_some() {
-                    let mut guard_state = Self::read_state(state)?;
-                    if guard_state.failure_cooldowns.remove(&ck).is_some() {
-                        Self::write_state(state, &guard_state)?;
-                    }
+                // If a superseding revision succeeded, clear the cooldown ONLY when it
+                // supersedes the exact proposal that set the active cooldown.
+                if let Some(sup_id) = ctx.proposal.supersedes.as_ref()
+                    && guard_state
+                        .failure_cooldowns
+                        .get(&ck)
+                        .is_some_and(|e| &e.source_proposal == sup_id)
+                {
+                    guard_state.failure_cooldowns.remove(&ck);
+                    dirty = true;
                 }
-                Ok(())
             }
-            ResolvedOutcome::Failed(_) => {
-                if cfg.cooldown_secs == 0 {
-                    return Ok(());
+            ResolvedOutcome::Failed(failure) => {
+                if cfg.cooldown_secs > 0 {
+                    let until = ctx.now.saturating_add(cfg.cooldown_secs as i64);
+                    if !failure.block_driven {
+                        // Never shorten an active non-blocking cooldown.
+                        let should_update = guard_state
+                            .non_blocking_cooldowns
+                            .get(&ck)
+                            .is_none_or(|existing| until >= existing.until);
+                        if should_update {
+                            guard_state.non_blocking_cooldowns.insert(
+                                ck.clone(),
+                                NonBlockingCooldownEntry {
+                                    until,
+                                    source_proposal: ctx.proposal.id.clone(),
+                                },
+                            );
+                        }
+                    } else {
+                        guard_state.failure_cooldowns.insert(
+                            ck,
+                            CooldownEntry {
+                                until,
+                                source_proposal: ctx.proposal.id.clone(),
+                                block_driven: true,
+                            },
+                        );
+                    }
+                    dirty = true;
                 }
-                let mut guard_state = Self::read_state(state)?;
-                guard_state
-                    .failure_cooldowns
-                    .insert(ck, ctx.now.saturating_add(cfg.cooldown_secs as i64));
-                Self::write_state(state, &guard_state)
             }
         }
+        if dirty {
+            Self::write_state(state, &guard_state)?;
+        }
+        Ok(())
     }
 }

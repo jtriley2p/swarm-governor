@@ -323,11 +323,10 @@ export interface EffectsResponse {
 export interface RevocationReceipt {
   agent_id: string;
   pubkey_alg: string;
-  pubkey_hash_hex: string;
+  pubkey_hex: string;
   revoked_seq: number;
   timestamp: number;
-  server_sig_alg: string;
-  server_sig_hex: string;
+  signature_hex: string;
 }
 
 export interface RevocationsResponse {
@@ -356,6 +355,7 @@ export type AdminStreamMessage =
       last_checkpoint_id: number;
       mode: GovernanceMode;
       caught_up_from: number | null;
+      catchup_pending?: boolean;
       server_time: number;
     }
   | {

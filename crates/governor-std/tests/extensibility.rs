@@ -212,6 +212,15 @@ impl ActionModule for CustomBudgetModule {
         Ok(CanonicalBytes(to_canonical_cbor(&cfg)?))
     }
 
+    fn validate_genesis_config(
+        &self,
+        genesis_cfg: &CanonicalBytes,
+        _constitution: &Constitution,
+    ) -> Result<(), GovernorError> {
+        let _: BudgetGenesis = from_cbor(genesis_cfg.as_slice())?;
+        Ok(())
+    }
+
     fn init_state(
         &self,
         genesis_cfg: &CanonicalBytes,

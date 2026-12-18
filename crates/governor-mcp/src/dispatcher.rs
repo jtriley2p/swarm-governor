@@ -7,7 +7,7 @@
 //!   - `builtin.sanction` (agent revocation/termination hook)
 //!   - `HttpWebhookHandler` (generic domain HTTP webhook handler)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -173,13 +173,67 @@ pub async fn dispatch_with_retry(
 // Built-in Idempotent Handlers
 // ---------------------------------------------------------------------------
 
+/// Maximum webhook error response bytes read and recorded into `ActionOutcomePayload.detail`.
+pub const MAX_WEBHOOK_ERROR_BODY_BYTES: usize = 4096;
+
+/// Maximum number of recently processed `CommandId`s cached in memory per webhook handler.
+pub const MAX_PROCESSED_COMMANDS: usize = 10_000;
+
+struct BoundedProcessedCommands {
+    set: HashSet<CommandId>,
+    order: VecDeque<CommandId>,
+    capacity: usize,
+}
+
+impl BoundedProcessedCommands {
+    fn new(capacity: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn contains(&self, id: &CommandId) -> bool {
+        self.set.contains(id)
+    }
+
+    fn insert(&mut self, id: CommandId) {
+        if !self.set.insert(id) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// Validate that a configured webhook URL uses `http` or `https`, includes a host, and has no
+/// embedded credentials (which could leak into ledger outcome details or logs).
+pub fn validate_webhook_url(raw: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid webhook URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("webhook URL must use http:// or https:// with a valid host".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "webhook URL must not contain embedded userinfo credentials (use header auth instead)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 struct WebhookActionHandler {
     log_label: Option<&'static str>,
     webhook_url: Option<String>,
     default_detail: &'static str,
     client: reqwest::Client,
     in_flight: Mutex<BTreeSet<CommandId>>,
-    processed: Mutex<BTreeSet<CommandId>>,
+    processed: Mutex<BoundedProcessedCommands>,
 }
 
 impl WebhookActionHandler {
@@ -194,11 +248,13 @@ impl WebhookActionHandler {
             webhook_url,
             default_detail,
             client: reqwest::Client::builder()
+                // Disable HTTP redirects to prevent SSRF / signed DispatchProof forwarding.
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
                 .build()
                 .expect("reqwest client"),
             in_flight: Mutex::new(BTreeSet::new()),
-            processed: Mutex::new(BTreeSet::new()),
+            processed: Mutex::new(BoundedProcessedCommands::new(MAX_PROCESSED_COMMANDS)),
         }
     }
 }
@@ -324,11 +380,37 @@ impl ActionHandler for HttpWebhookHandler {
     }
 }
 
+async fn read_bounded_error_body(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len() >= max_bytes {
+            truncated = true;
+            break;
+        }
+        let remaining = max_bytes - buf.len();
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("...[truncated]");
+    }
+    text
+}
+
 async fn post_signed_dispatch(
     client: &reqwest::Client,
     url: &str,
     dispatch: &SignedActionDispatch,
 ) -> Result<String, DispatchError> {
+    if let Err(msg) = validate_webhook_url(url) {
+        return Err(DispatchError::Permanent(msg));
+    }
     let resp = client
         .post(url)
         .header("X-Governor-Command-Id", dispatch.command.command_id.to_string())
@@ -338,10 +420,12 @@ async fn post_signed_dispatch(
         .map_err(|e| DispatchError::Transient(format!("HTTP request failed: {e}")))?;
 
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
     if status.is_success() {
+        // Discard 2xx response bodies without buffering in memory.
+        drop(resp);
         return Ok(format!("http_{}", status.as_u16()));
     }
+    let text = read_bounded_error_body(resp, MAX_WEBHOOK_ERROR_BODY_BYTES).await;
     if status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408 {
         return Err(DispatchError::Transient(format!(
             "HTTP {}: {}",

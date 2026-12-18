@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use governor_core::payloads::RegisterAgentPayload;
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
-    Effect, ExecutionContext, GovernorError, GroupId, PluginSpec, ProposalState, PublicKey, State,
-    TypedParams, TypedValue, from_cbor, to_canonical_cbor,
+    Effect, ExecutionContext, GovernorError, GroupId, ParamFieldSpec, ParamType, PluginSpec,
+    ProposalState, PublicKey, State, TypedParams, TypedValue, from_canonical_cbor,
+    to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,10 +37,17 @@ struct ParsedRegisterAgentParams {
 impl ParsedRegisterAgentParams {
     fn parse(params: &TypedParams, default_alg: &str) -> Result<Self, GovernorError> {
         let agent_id = match params.get("agent_id") {
-            Some(TypedValue::AgentId(aid)) if !aid.as_str().trim().is_empty() => aid.clone(),
+            Some(TypedValue::AgentId(aid))
+                if !aid.as_str().trim().is_empty()
+                    && aid.as_str().trim() == aid.as_str()
+                    && aid.as_str().len() <= 128
+                    && !aid.as_str().chars().any(|c| c.is_control()) =>
+            {
+                aid.clone()
+            }
             _ => {
                 return Err(GovernorError::InvalidParams(
-                    "std.register_agent requires non-empty `agent_id`".into(),
+                    "std.register_agent requires non-empty, trimmed `agent_id` (<= 128 bytes, no control characters)".into(),
                 ));
             }
         };
@@ -53,16 +61,38 @@ impl ParsedRegisterAgentParams {
         };
         let pubkey_alg = match params.get("pubkey_alg") {
             None => default_alg.to_owned(),
-            Some(TypedValue::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+            Some(TypedValue::String(s)) if !s.trim().is_empty() && s.trim() == s => s.clone(),
             _ => {
                 return Err(GovernorError::InvalidParams(
-                    "std.register_agent `pubkey_alg` must be a non-empty string".into(),
+                    "std.register_agent `pubkey_alg` must be a non-empty, trimmed string".into(),
                 ));
             }
         };
         let groups = match params.get("groups") {
-            Some(TypedValue::StringList(gs)) => gs.iter().cloned().map(GroupId::new).collect(),
-            _ => BTreeSet::new(),
+            None => BTreeSet::new(),
+            Some(TypedValue::StringList(gs)) => {
+                let mut set = BTreeSet::new();
+                for g in gs {
+                    if g.trim().is_empty() || g.trim() != g {
+                        return Err(GovernorError::InvalidParams(
+                            "std.register_agent `groups` entries must be non-empty trimmed group IDs"
+                                .into(),
+                        ));
+                    }
+                    let gid = GroupId::new(g.clone());
+                    if !set.insert(gid) {
+                        return Err(GovernorError::InvalidParams(format!(
+                            "std.register_agent `groups` contains duplicate group `{g}`"
+                        )));
+                    }
+                }
+                set
+            }
+            Some(_) => {
+                return Err(GovernorError::InvalidParams(
+                    "std.register_agent `groups` must be a StringList".into(),
+                ));
+            }
         };
         Ok(Self {
             agent_id,
@@ -101,7 +131,7 @@ impl ActionModule for RegisterAgentActionModule {
         spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
         let cfg: RegisterAgentActionConfig =
-            from_cbor(spec.module.config.as_slice()).map_err(|e| {
+            from_canonical_cbor(spec.module.config.as_slice()).map_err(|e| {
                 GovernorError::InvalidPluginConfig {
                     plugin: self.id().to_owned(),
                     message: e.to_string(),
@@ -115,6 +145,42 @@ impl ActionModule for RegisterAgentActionModule {
                 )));
             }
         }
+        match spec.params_schema.get("agent_id") {
+            Some(ParamFieldSpec {
+                ty: ParamType::AgentId,
+                required: true,
+            }) => {}
+            _ => {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "std.register_agent `{action_type}` must declare required `agent_id: AgentId`"
+                )));
+            }
+        }
+        match spec.params_schema.get("pubkey") {
+            Some(ParamFieldSpec {
+                ty: ParamType::Bytes { .. },
+                required: true,
+            }) => {}
+            _ => {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "std.register_agent `{action_type}` must declare required `pubkey: Bytes`"
+                )));
+            }
+        }
+        if let Some(alg) = spec.params_schema.get("pubkey_alg")
+            && !matches!(alg.ty, ParamType::String { .. })
+        {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "std.register_agent `{action_type}` `pubkey_alg` must have type String"
+            )));
+        }
+        if let Some(grps) = spec.params_schema.get("groups")
+            && !matches!(grps.ty, ParamType::StringList { .. })
+        {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "std.register_agent `{action_type}` `groups` must have type StringList"
+            )));
+        }
         Ok(())
     }
 
@@ -125,14 +191,30 @@ impl ActionModule for RegisterAgentActionModule {
         _proposer: &AgentId,
         params: &TypedParams,
     ) -> Result<(), GovernorError> {
-        let cfg: RegisterAgentActionConfig = from_cbor(spec.module.config.as_slice())?;
+        let cfg: RegisterAgentActionConfig = from_canonical_cbor(spec.module.config.as_slice())?;
         let default_alg = state.constitution()?.server_pubkey.alg.as_str();
         let parsed = ParsedRegisterAgentParams::parse(params, default_alg)?;
 
+        let mut effective_groups = BTreeSet::new();
         for gid in &parsed.groups {
             if !cfg.allowed_groups.contains(gid) {
                 return Err(GovernorError::ImmutableGraphGuardrail(format!(
                     "group `{gid}` is not in action allowed_groups"
+                )));
+            }
+            state.org_graph.ensure_concrete_group(gid)?;
+            if state.org_graph.is_or_under_jury_pool(gid) {
+                return Err(GovernorError::ImmutableGraphGuardrail(format!(
+                    "cannot register into JuryPool group `{gid}` via agent action"
+                )));
+            }
+            effective_groups.extend(state.org_graph.group_ancestors(gid));
+        }
+        for (ga, gb) in &state.org_graph.isolated_from {
+            if effective_groups.contains(ga) && effective_groups.contains(gb) {
+                return Err(GovernorError::IsolationViolation(format!(
+                    "proposed agent `{}` cannot belong to isolated groups `{ga}` and `{gb}`",
+                    parsed.agent_id
                 )));
             }
         }
@@ -162,7 +244,7 @@ impl ActionModule for RegisterAgentActionModule {
         proposal: &ProposalState,
         effects: &mut Vec<Effect>,
     ) -> Result<(), GovernorError> {
-        let cfg: RegisterAgentActionConfig = from_cbor(spec.module.config.as_slice())?;
+        let cfg: RegisterAgentActionConfig = from_canonical_cbor(spec.module.config.as_slice())?;
         let parsed = ParsedRegisterAgentParams::parse(
             &proposal.params,
             ctx.constitution.server_pubkey.alg.as_str(),

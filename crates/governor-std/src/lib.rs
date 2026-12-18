@@ -27,10 +27,10 @@ pub use actions::{
 };
 pub use guards::{
     ActiveProposalCapConfig, ActiveProposalCapGuard, CooldownAndRevisionsConfig,
-    CooldownAndRevisionsGuard, CooldownGuardState, CooldownKey, DEFAULT_COOLDOWN_SECS,
-    DEFAULT_MAX_ACTIVE_PROPOSALS, DEFAULT_MAX_REVISIONS, DEFAULT_REVISION_WINDOW_SECS,
-    DedupKeyConfig, DedupKeyGuard, GUARD_ACTIVE_PROPOSAL_CAP, GUARD_COOLDOWN_AND_REVISIONS,
-    GUARD_DEDUP_KEY, compute_dedup_key, compute_effective_dedup_key,
+    CooldownAndRevisionsGuard, CooldownEntry, CooldownGuardState, CooldownKey,
+    DEFAULT_COOLDOWN_SECS, DEFAULT_MAX_ACTIVE_PROPOSALS, DEFAULT_MAX_REVISIONS,
+    DEFAULT_REVISION_WINDOW_SECS, DedupKeyConfig, DedupKeyGuard, GUARD_ACTIVE_PROPOSAL_CAP,
+    GUARD_COOLDOWN_AND_REVISIONS, GUARD_DEDUP_KEY, compute_dedup_key, compute_effective_dedup_key,
 };
 #[cfg(feature = "ecdsa-p384")]
 pub use signatures::EcdsaP384Scheme;

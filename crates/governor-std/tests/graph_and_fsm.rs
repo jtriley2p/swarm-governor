@@ -1312,7 +1312,11 @@ fn escalation_rate_limit_pause_rotate_key_checkpoint_and_typed_kv() {
         vec!["never_disable_audit".to_string()]
     );
 
-    // Verify std.typed_kv projects cleanly.
+    // Verify std.typed_kv projects cleanly and records last_updated_by.
+    assert_eq!(
+        kv_state.last_updated_by.get("banned_keywords"),
+        Some(&ProposalId::new(format!("prop-{}", up_ev.seq)))
+    );
     let kv_proj = TypedKvActionModule.project_state(&h.state).unwrap().unwrap();
     assert_eq!(
         kv_proj.as_map().unwrap().get("banned_keywords"),
@@ -1322,4 +1326,742 @@ fn escalation_rate_limit_pause_rotate_key_checkpoint_and_typed_kv() {
     );
 
     h.verify_full_replay();
+}
+
+#[test]
+fn sec_review_cooldown_stale_supersedes_bypass_and_oscillation_rejected() {
+    let (c, rid, rpk, spk, scpk) = base_graph_and_constitution();
+    let mut h = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
+
+    let mut p_a = TypedParams::new();
+    p_a.insert("artifact_id".into(), TypedValue::String("doc-sec".into()));
+    p_a.insert("patch".into(), TypedValue::String("v1".into()));
+
+    // 1. P1 fails with a block-driven failure (sets cooldown for 300s, revision_window 900s).
+    let (ev1, _) = h
+        .submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: p_a.clone(),
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    let p1 = ProposalId::from_seq(ev1.seq);
+    h.submit(
+        EventAuthor::Agent(AgentId::new("w2")),
+        EventKind::Vote,
+        &VotePayload {
+            proposal_id: p1.clone(),
+            sub_policy_id: None,
+            value: BallotValue::choice("block"),
+            reason: Some("needs fix".into()),
+        },
+    )
+    .unwrap();
+
+    // 2. Test A -> B -> A oscillation rejection within the supersedes chain.
+    let mut p_b = p_a.clone();
+    p_b.insert("patch".into(), TypedValue::String("v2".into()));
+    let (ev2, _) = h
+        .submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: p_b.clone(),
+                supersedes: Some(p1.clone()),
+            },
+        )
+        .unwrap();
+    let p2 = ProposalId::from_seq(ev2.seq);
+    h.submit(
+        EventAuthor::Agent(AgentId::new("w2")),
+        EventKind::Vote,
+        &VotePayload {
+            proposal_id: p2.clone(),
+            sub_policy_id: None,
+            value: BallotValue::choice("block"),
+            reason: Some("still needs fix".into()),
+        },
+    )
+    .unwrap();
+
+    // Trying to supersede p2 with p_a (matching ancestor p1's params_hash) MUST be rejected!
+    assert!(matches!(
+        h.submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: p_a.clone(),
+                supersedes: Some(p2.clone()),
+            },
+        ),
+        Err(GovernorError::GuardRejected { .. })
+    ));
+
+    // 3. Test stale block-driven supersedes bypass after a later non-blocking failure:
+    //    Wait past p2's 300s cooldown (still well within p2's 900s revision_window).
+    h.now += 350;
+    let mut p_c = p_a.clone();
+    p_c.insert("patch".into(), TypedValue::String("v3".into()));
+    let (ev3, _) = h
+        .submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: p_c,
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    let p3 = ProposalId::from_seq(ev3.seq);
+    // Let p3 expire without quorum (non-blocking failure -> non-waivable cooldown!).
+    h.now += 400;
+    h.submit(
+        EventAuthor::Server,
+        EventKind::ProposalExpired,
+        &ProposalExpiredPayload {
+            proposal_id: p3.clone(),
+        },
+    )
+    .unwrap();
+    // Now p3 has an active non-blocking cooldown, while p2 is still an un-superseded block-driven failure
+    // within revision_window (350 + 400 = 750 <= 900)!
+    // Attempting to bypass p3's cooldown by citing stale block-driven p2 MUST fail!
+    let mut p_d = p_a.clone();
+    p_d.insert("patch".into(), TypedValue::String("v4".into()));
+    assert!(matches!(
+        h.submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: p_d,
+                supersedes: Some(p2),
+            },
+        ),
+        Err(GovernorError::GuardRejected { retry_after: Some(_), .. })
+    ));
+
+    h.verify_full_replay();
+}
+
+#[test]
+fn sec_review_std_batch3_regressions() {
+    use governor_core::plugin::{ActionModule, EvalContext, VotingRulePlugin};
+    use governor_core::voting::Policy;
+    use governor_std::actions::escalate::EscalateActionModule;
+    use governor_std::actions::register_agent::{
+        RegisterAgentActionConfig, RegisterAgentActionModule,
+    };
+    use governor_std::actions::sanction::SanctionActionModule;
+    use governor_std::actions::typed_kv::{
+        TypedKvActionModule, TypedKvGenesisConfig, TypedKvKeySpec, TypedKvKeyType, TypedKvValue,
+    };
+    use governor_std::guards::cooldown::CooldownAndRevisionsGuard;
+    use governor_std::voting::{
+        AbsoluteThresholdConfig, AbsoluteThresholdRule, ConsensusConfig, ConsensusRule,
+        RelativeMajorityConfig, RelativeMajorityRule, SociocracyConfig, SociocracyRule,
+    };
+
+    let (mut c, rid, rpk, spk, scpk) = base_graph_and_constitution();
+
+    // 1. TypedKvGenesisConfig rejects whitespace-only initial StringList items and unknown fields.
+    let ws_cfg = TypedKvGenesisConfig {
+        keys: BTreeMap::from([(
+            "rules".into(),
+            TypedKvKeySpec {
+                ty: TypedKvKeyType::StringList {
+                    max_items: Some(10),
+                    max_item_bytes: Some(64),
+                },
+                initial: TypedKvValue::StringList(vec!["   ".into()]),
+            },
+        )]),
+    };
+    assert!(ws_cfg.validate_structure().is_err());
+
+    let mut unknown_map = BTreeMap::new();
+    unknown_map.insert("keys".into(), CanonicalValue::Map(BTreeMap::new()));
+    unknown_map.insert("extra_bogus".into(), CanonicalValue::Bool(true));
+    let bad_cbor = CanonicalBytes(to_canonical_cbor(&CanonicalValue::Map(unknown_map)).unwrap());
+    assert!(
+        TypedKvActionModule
+            .validate_genesis_config(&bad_cbor, &c)
+            .is_err()
+    );
+
+    // 2. SanctionActionModule & EscalateActionModule reject non-null spec.module.config,
+    //    and SanctionActionModule rejects inconsistent mode/duration_secs schemas.
+    let mut bad_sanc = c
+        .actions
+        .get(&ActionType::new("sanction_agent"))
+        .unwrap()
+        .clone();
+    bad_sanc.module.config = CanonicalBytes(to_canonical_cbor(&123u64).unwrap());
+    assert!(
+        SanctionActionModule
+            .validate_action_spec(&c, &ActionType::new("sanction_agent"), &bad_sanc)
+            .is_err()
+    );
+
+    let mut bad_sanc_dur = c
+        .actions
+        .get(&ActionType::new("sanction_agent"))
+        .unwrap()
+        .clone();
+    bad_sanc_dur.params_schema.remove("duration_secs");
+    assert!(
+        SanctionActionModule
+            .validate_action_spec(&c, &ActionType::new("sanction_agent"), &bad_sanc_dur)
+            .is_err()
+    );
+    let mut bad_sanc_req = c
+        .actions
+        .get(&ActionType::new("sanction_agent"))
+        .unwrap()
+        .clone();
+    bad_sanc_req
+        .params_schema
+        .get_mut("duration_secs")
+        .unwrap()
+        .required = true;
+    assert!(
+        SanctionActionModule
+            .validate_action_spec(&c, &ActionType::new("sanction_agent"), &bad_sanc_req)
+            .is_err()
+    );
+
+    let bad_esc = ActionSpec {
+        module: PluginSpec::new(
+            "std.escalate",
+            CanonicalBytes(to_canonical_cbor(&"bogus").unwrap()),
+        ),
+        scope: None,
+        proposers: GroupId::new("all_active"),
+        policy: Policy::Immediate,
+        params_schema: BTreeMap::new(),
+        exclude_voters: vec![],
+        guards: vec![],
+        overrides: Default::default(),
+    };
+    assert!(
+        EscalateActionModule
+            .validate_action_spec(&c, &ActionType::new("esc"), &bad_esc)
+            .is_err()
+    );
+
+    // 3. RegisterAgentActionModule validate_action_spec enforces params_schema,
+    //    and validate_proposal checks live isolated_from + untrimmed pubkey_alg + duplicate groups.
+    let reg_spec_bad_schema = ActionSpec {
+        module: RegisterAgentActionConfig::spec([GroupId::new("pod_a")].into_iter().collect())
+            .unwrap(),
+        scope: None,
+        proposers: GroupId::new("all_active"),
+        policy: Policy::Immediate,
+        params_schema: BTreeMap::new(), // missing agent_id & pubkey!
+        exclude_voters: vec![],
+        guards: vec![],
+        overrides: Default::default(),
+    };
+    assert!(
+        RegisterAgentActionModule
+            .validate_action_spec(&c, &ActionType::new("reg"), &reg_spec_bad_schema)
+            .is_err()
+    );
+
+    // Add two isolated groups `iso_x` and `iso_y` and a valid register_agent action allowing both.
+    c.swarm_graph_genesis.groups.insert(
+        GroupId::new("iso_x"),
+        governor_core::GroupNode {
+            kind: governor_core::GroupKind::Pod,
+            metadata: BTreeMap::new(),
+        },
+    );
+    c.swarm_graph_genesis.groups.insert(
+        GroupId::new("iso_y"),
+        governor_core::GroupNode {
+            kind: governor_core::GroupKind::Pod,
+            metadata: BTreeMap::new(),
+        },
+    );
+    c.swarm_graph_genesis
+        .isolated_from
+        .insert((GroupId::new("iso_x"), GroupId::new("iso_y")));
+    let reg_spec_ok = ActionSpec {
+        module: RegisterAgentActionConfig::spec(
+            [GroupId::new("iso_x"), GroupId::new("iso_y")]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap(),
+        scope: None,
+        proposers: GroupId::new("all_active"),
+        policy: Policy::Immediate,
+        params_schema: BTreeMap::from([
+            (
+                "agent_id".into(),
+                ParamFieldSpec {
+                    ty: ParamType::AgentId,
+                    required: true,
+                },
+            ),
+            (
+                "pubkey".into(),
+                ParamFieldSpec {
+                    ty: ParamType::Bytes { max_bytes: None },
+                    required: true,
+                },
+            ),
+            (
+                "pubkey_alg".into(),
+                ParamFieldSpec {
+                    ty: ParamType::String { max_bytes: None },
+                    required: false,
+                },
+            ),
+            (
+                "groups".into(),
+                ParamFieldSpec {
+                    ty: ParamType::StringList {
+                        max_items: None,
+                        max_item_bytes: None,
+                    },
+                    required: false,
+                },
+            ),
+        ]),
+        exclude_voters: vec![],
+        guards: vec![],
+        overrides: Default::default(),
+    };
+    c.actions
+        .insert(ActionType::new("register_worker"), reg_spec_ok);
+
+    let mut h = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
+
+    // 4. std.typed_kv rejects unused optional fields (e.g. `item` on U64 or `item` on op="clear").
+    let mut bad_kv_u64 = TypedParams::new();
+    bad_kv_u64.insert(
+        "param".into(),
+        TypedValue::Enum("default_proposal_ttl_secs".into()),
+    );
+    bad_kv_u64.insert("u64_value".into(), TypedValue::U64(180));
+    bad_kv_u64.insert("item".into(), TypedValue::String("sneaky_noise".into()));
+    assert!(matches!(
+        h.submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("update_param"),
+                params: bad_kv_u64,
+                supersedes: None,
+            },
+        ),
+        Err(GovernorError::InvalidParams(_))
+    ));
+
+    let mut bad_kv_clear = TypedParams::new();
+    bad_kv_clear.insert("param".into(), TypedValue::Enum("banned_keywords".into()));
+    bad_kv_clear.insert("op".into(), TypedValue::Enum("clear".into()));
+    bad_kv_clear.insert("item".into(), TypedValue::String("sneaky_noise".into()));
+    assert!(matches!(
+        h.submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("update_param"),
+                params: bad_kv_clear,
+                supersedes: None,
+            },
+        ),
+        Err(GovernorError::InvalidParams(_))
+    ));
+
+    // 5. std.register_agent rejects isolated groups, duplicate groups, and untrimmed pubkey_alg at Proposal time.
+    let new_pk = MockSignatureScheme::ml_dsa_pubkey("new_agent_1");
+    let mut bad_reg_iso = TypedParams::new();
+    bad_reg_iso.insert(
+        "agent_id".into(),
+        TypedValue::AgentId(AgentId::new("new_agent_1")),
+    );
+    bad_reg_iso.insert("pubkey".into(), TypedValue::Bytes(new_pk.bytes.clone()));
+    bad_reg_iso.insert(
+        "groups".into(),
+        TypedValue::StringList(vec!["iso_x".into(), "iso_y".into()]),
+    );
+    assert!(matches!(
+        h.submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("register_worker"),
+                params: bad_reg_iso,
+                supersedes: None,
+            },
+        ),
+        Err(GovernorError::IsolationViolation(_))
+    ));
+
+    let mut bad_reg_dup = TypedParams::new();
+    bad_reg_dup.insert(
+        "agent_id".into(),
+        TypedValue::AgentId(AgentId::new("new_agent_1")),
+    );
+    bad_reg_dup.insert("pubkey".into(), TypedValue::Bytes(new_pk.bytes.clone()));
+    bad_reg_dup.insert(
+        "groups".into(),
+        TypedValue::StringList(vec!["iso_x".into(), "iso_x".into()]),
+    );
+    assert!(matches!(
+        h.submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("register_worker"),
+                params: bad_reg_dup,
+                supersedes: None,
+            },
+        ),
+        Err(GovernorError::InvalidParams(_))
+    ));
+
+    let mut bad_reg_alg = TypedParams::new();
+    bad_reg_alg.insert(
+        "agent_id".into(),
+        TypedValue::AgentId(AgentId::new("new_agent_1")),
+    );
+    bad_reg_alg.insert("pubkey".into(), TypedValue::Bytes(new_pk.bytes));
+    bad_reg_alg.insert("pubkey_alg".into(), TypedValue::String(" ml-dsa-65 ".into()));
+    bad_reg_alg.insert("groups".into(), TypedValue::StringList(vec!["iso_x".into()]));
+    assert!(matches!(
+        h.submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("register_worker"),
+                params: bad_reg_alg,
+                supersedes: None,
+            },
+        ),
+        Err(GovernorError::InvalidParams(_))
+    ));
+
+    // 6. CooldownGuardState prunes expired cooldowns & aged superseded_by/revision_depths.
+    let mut p_a = TypedParams::new();
+    p_a.insert("artifact_id".into(), TypedValue::String("art-prune".into()));
+    p_a.insert("patch".into(), TypedValue::String("prune_v1".into()));
+    let (ev1, _) = h
+        .submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: p_a.clone(),
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    let p1 = ProposalId::from_seq(ev1.seq);
+    h.submit(
+        EventAuthor::Agent(AgentId::new("w2")),
+        EventKind::Vote,
+        &VotePayload {
+            proposal_id: p1.clone(),
+            sub_policy_id: None,
+            value: BallotValue::choice("block"),
+            reason: Some("blocking to trigger cooldown".into()),
+        },
+    )
+    .unwrap();
+    let mut p_b = p_a.clone();
+    p_b.insert("patch".into(), TypedValue::String("prune_v2".into()));
+    let (ev2, _) = h
+        .submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: p_b,
+                supersedes: Some(p1.clone()),
+            },
+        )
+        .unwrap();
+    let p2 = ProposalId::from_seq(ev2.seq);
+    h.submit(
+        EventAuthor::Agent(AgentId::new("w2")),
+        EventKind::Vote,
+        &VotePayload {
+            proposal_id: p2,
+            sub_policy_id: None,
+            value: BallotValue::choice("block"),
+            reason: Some("second block".into()),
+        },
+    )
+    .unwrap();
+    let gs_before = CooldownAndRevisionsGuard::read_state(&h.state).unwrap();
+    assert!(!gs_before.failure_cooldowns.is_empty());
+    assert!(!gs_before.superseded_by.is_empty());
+    assert!(!gs_before.revision_depths.is_empty());
+
+    // Advance past both cooldown (300s) and revision_window (900s), then submit a new proposal.
+    h.now += 1_000;
+    let mut p_c = p_a.clone();
+    p_c.insert("patch".into(), TypedValue::String("prune_v3".into()));
+    h.submit(
+        EventAuthor::Agent(AgentId::new("w1")),
+        EventKind::Proposal,
+        &ProposalPayload {
+            action_type: ActionType::new("pod_consensus"),
+            params: p_c,
+            supersedes: None,
+        },
+    )
+    .unwrap();
+    let gs_after = CooldownAndRevisionsGuard::read_state(&h.state).unwrap();
+    assert!(gs_after.failure_cooldowns.is_empty());
+    assert!(gs_after.superseded_by.is_empty());
+    assert!(gs_after.revision_depths.is_empty());
+
+    // 7. VotingRulePlugin::can_still_pass clamps oversized `remaining_active_weight` to `tally.uncast_weight()`.
+    let weights = BTreeMap::from([
+        (AgentId::new("v1"), Weight::ONE),
+        (AgentId::new("v2"), Weight::ONE),
+    ]);
+    let eval_ctx = EvalContext {
+        default_quorum: Ratio::new(1, 2).unwrap(),
+        early_finalize: true,
+        is_expired: false,
+    };
+    let abs_cfg = CanonicalBytes(
+        to_canonical_cbor(&AbsoluteThresholdConfig::new(Ratio::new(1, 1).unwrap())).unwrap(),
+    );
+    let mut abs_tally = AbsoluteThresholdRule.init_tally(&abs_cfg, &weights).unwrap();
+    abs_tally = AbsoluteThresholdRule
+        .record_ballot(
+            &abs_cfg,
+            &abs_tally,
+            &governor_core::BallotInput {
+                voter: &AgentId::new("v1"),
+                weight: Weight::ONE,
+                value: &BallotValue::choice("reject"),
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        !AbsoluteThresholdRule
+            .can_still_pass(&abs_cfg, &abs_tally, 1_000 * Weight::ONE.as_u128(), &eval_ctx)
+            .unwrap()
+    );
+
+    let rel_cfg = CanonicalBytes(
+        to_canonical_cbor(&RelativeMajorityConfig::new(
+            Ratio::new(2, 3).unwrap(),
+            Some(Ratio::new(1, 1).unwrap()),
+        ))
+        .unwrap(),
+    );
+    let mut rel_tally = RelativeMajorityRule.init_tally(&rel_cfg, &weights).unwrap();
+    rel_tally = RelativeMajorityRule
+        .record_ballot(
+            &rel_cfg,
+            &rel_tally,
+            &governor_core::BallotInput {
+                voter: &AgentId::new("v1"),
+                weight: Weight::ONE,
+                value: &BallotValue::choice("reject"),
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        !RelativeMajorityRule
+            .can_still_pass(&rel_cfg, &rel_tally, 1_000 * Weight::ONE.as_u128(), &eval_ctx)
+            .unwrap()
+    );
+
+    let con_cfg = CanonicalBytes(
+        to_canonical_cbor(&ConsensusConfig::new(
+            Some(Ratio::new(1, 2).unwrap()),
+            Ratio::new(1, 1).unwrap(),
+        ))
+        .unwrap(),
+    );
+    let mut con_tally = ConsensusRule.init_tally(&con_cfg, &weights).unwrap();
+    con_tally = ConsensusRule
+        .record_ballot(
+            &con_cfg,
+            &con_tally,
+            &governor_core::BallotInput {
+                voter: &AgentId::new("v1"),
+                weight: Weight::ONE,
+                value: &BallotValue::choice("stand_aside"),
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        !ConsensusRule
+            .can_still_pass(&con_cfg, &con_tally, 1_000 * Weight::ONE.as_u128(), &eval_ctx)
+            .unwrap()
+    );
+
+    let soc_cfg = CanonicalBytes(
+        to_canonical_cbor(&SociocracyConfig::new(Some(Ratio::new(1, 1).unwrap()))).unwrap(),
+    );
+    let mut soc_tally = SociocracyRule.init_tally(&soc_cfg, &weights).unwrap();
+    soc_tally = SociocracyRule
+        .record_ballot(
+            &soc_cfg,
+            &soc_tally,
+            &governor_core::BallotInput {
+                voter: &AgentId::new("v1"),
+                weight: Weight::ONE,
+                value: &BallotValue::choice("consent"),
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        SociocracyRule
+            .can_still_pass(&soc_cfg, &soc_tally, u128::MAX, &eval_ctx)
+            .unwrap()
+    );
+
+    h.verify_full_replay();
+}
+
+#[test]
+fn sec_diff_audit_cooldown_concurrent_block_and_non_canonical_genesis_and_untrimmed_agent_id() {
+    use governor_std::actions::register_agent::RegisterAgentActionModule;
+    use governor_std::actions::sanction::SanctionActionModule;
+    use governor_std::actions::typed_kv::TypedKvActionModule;
+    use governor_std::guards::cooldown::CooldownAndRevisionsGuard;
+
+    // 1. Concurrent `block_driven: true` failure MUST NOT overwrite/waive an active non-blocking
+    //    failure cooldown on the same `(proposer, action_type, dedup_key: None)`.
+    let (mut c, rid, rpk, spk, scpk) = base_graph_and_constitution();
+    // Remove `std.dedup_key` from `pod_consensus` so concurrent proposals share `dedup_key: None`.
+    c.actions
+        .get_mut(&ActionType::new("pod_consensus"))
+        .unwrap()
+        .guards
+        .retain(|g| g.kind != "std.dedup_key");
+    let mut h2 = TestHarness::new(c, rid, rpk, spk, scpk, 1_000);
+    let mut a1 = TypedParams::new();
+    a1.insert("artifact_id".into(), TypedValue::String("nb_art_1".into()));
+    a1.insert("patch".into(), TypedValue::String("nb_first".into()));
+    let (e1, _) = h2
+        .submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: a1,
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    let prop1 = ProposalId::from_seq(e1.seq);
+
+    h2.now += 10;
+    let mut a2 = TypedParams::new();
+    a2.insert("artifact_id".into(), TypedValue::String("blk_art_2".into()));
+    a2.insert("patch".into(), TypedValue::String("blk_second".into()));
+    let (e2, _) = h2
+        .submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: a2,
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    let prop2 = ProposalId::from_seq(e2.seq);
+
+    // Expire prop1 (prop2 still has 10s left).
+    h2.now = h2.state.pending_proposal(&prop1).unwrap().stage_expires_at;
+    h2.submit(
+        EventAuthor::Server,
+        EventKind::ProposalExpired,
+        &governor_core::payloads::ProposalExpiredPayload {
+            proposal_id: prop1.clone(),
+        },
+    )
+    .unwrap();
+
+    // Block prop2 while prop1's non-blocking cooldown is active.
+    h2.submit(
+        EventAuthor::Agent(AgentId::new("w2")),
+        EventKind::Vote,
+        &VotePayload {
+            proposal_id: prop2.clone(),
+            sub_policy_id: None,
+            value: BallotValue::choice("block"),
+            reason: Some("block decoy".into()),
+        },
+    )
+    .unwrap();
+
+    let gs = CooldownAndRevisionsGuard::read_state(&h2.state).unwrap();
+    assert!(!gs.non_blocking_cooldowns.is_empty());
+    assert!(!gs.failure_cooldowns.is_empty());
+
+    // Attempting to bypass prop1's non-blocking cooldown by superseding prop2 MUST fail!
+    let mut a3 = TypedParams::new();
+    a3.insert("artifact_id".into(), TypedValue::String("bypass_art".into()));
+    a3.insert("patch".into(), TypedValue::String("bypass_attempt".into()));
+    let err = h2
+        .submit(
+            EventAuthor::Agent(AgentId::new("w1")),
+            EventKind::Proposal,
+            &ProposalPayload {
+                action_type: ActionType::new("pod_consensus"),
+                params: a3,
+                supersedes: Some(prop2),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, GovernorError::GuardRejected { .. }),
+        "superseding concurrent block_driven failure must NOT waive active non-blocking cooldown: {err:?}"
+    );
+
+    // 2. Non-canonical CBOR `undefined` (0xf7) rejected by `std.sanction` and `std.typed_kv` genesis validation.
+    let constitution = h2.state.constitution().unwrap();
+    let undef = CanonicalBytes(vec![0xf7]);
+    assert!(
+        SanctionActionModule
+            .validate_genesis_config(&undef, constitution)
+            .is_err()
+    );
+    assert!(
+        TypedKvActionModule
+            .validate_genesis_config(&undef, constitution)
+            .is_err()
+    );
+
+    // 3. `std.register_agent` rejects untrimmed or control-character `agent_id`.
+    let spec = constitution
+        .actions
+        .get(&ActionType::new("pod_consensus"))
+        .unwrap();
+    let mut bad_reg = TypedParams::new();
+    bad_reg.insert("agent_id".into(), TypedValue::AgentId(AgentId::new("bob ")));
+    bad_reg.insert("pubkey".into(), TypedValue::Bytes(vec![1u8; 32]));
+    assert!(
+        RegisterAgentActionModule
+            .validate_proposal(&h2.state, spec, &AgentId::new("w1"), &bad_reg)
+            .is_err()
+    );
+
+    h2.verify_full_replay();
 }

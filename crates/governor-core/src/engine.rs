@@ -39,8 +39,8 @@ use crate::types::{
     ZERO_HASH,
 };
 use crate::voting::{
-    FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS, FailureOutcome, Policy, PolicyOutcome, VoterTarget,
-    evaluate_policy_tree,
+    FAILURE_EXECUTION_FAILED, FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS, FailureOutcome, Policy,
+    PolicyOutcome, VoterTarget, evaluate_policy_tree,
 };
 
 /// Compute the deterministic linear-chain hash of a sequenced `Event`:
@@ -176,6 +176,38 @@ impl GovernorEngine {
         scheme.validate_pubkey(&pubkey.bytes)
     }
 
+    /// Validate that `pubkey`'s algorithm is registered, pinned in `constitution.plugin_manifest`
+    /// at its exact registered version, permitted for `role`, and well-formed.
+    pub fn validate_pinned_pubkey_for_role(
+        &self,
+        constitution: &Constitution,
+        pubkey: &PublicKey,
+        role: KeyRole,
+    ) -> Result<(), GovernorError> {
+        let scheme = self.require_pinned_signature_scheme(constitution, &pubkey.alg)?;
+        if !scheme.supports_role(role) {
+            return Err(GovernorError::SignatureAlgorithmMismatch);
+        }
+        scheme.validate_pubkey(&pubkey.bytes)
+    }
+
+    fn require_pinned_signature_scheme(
+        &self,
+        constitution: &Constitution,
+        alg: &str,
+    ) -> Result<&Arc<dyn SignatureScheme>, GovernorError> {
+        let scheme = self.require_signature_scheme(alg)?;
+        match constitution.plugin_manifest.get(alg) {
+            Some(declared) if declared == scheme.version() => Ok(scheme),
+            Some(declared) => Err(GovernorError::PluginVersionMismatch {
+                id: alg.to_owned(),
+                expected: declared.clone(),
+                got: scheme.version().to_owned(),
+            }),
+            None => Err(GovernorError::SignatureAlgorithmMismatch),
+        }
+    }
+
     /// Verify raw signature bytes against `expected_pubkey` for `role` using the registered
     /// [`SignatureScheme`] (useful for out-of-band session auth, checkpoint headers, and proofs).
     pub fn verify_raw(
@@ -227,12 +259,29 @@ impl GovernorEngine {
         constitution: &Constitution,
     ) -> Result<PluginManifest, GovernorError> {
         let mut manifest = PluginManifest::new();
+        let mut categories: BTreeMap<String, &'static str> = BTreeMap::new();
+        let mut insert_entry = |category: &'static str,
+                                id: String,
+                                ver: &'static str|
+         -> Result<(), GovernorError> {
+            if let Some(&prev_cat) = categories.get(&id)
+                && prev_cat != category
+            {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "plugin ID `{id}` collides across `{prev_cat}` and `{category}` registries"
+                )));
+            }
+            categories.insert(id.clone(), category);
+            manifest.insert(id, ver.to_owned());
+            Ok(())
+        };
 
         // Always record the active WeightResolver so replay fails closed if switched.
-        manifest.insert(
+        insert_entry(
+            "weight_resolver",
             self.weight_resolver.id().to_owned(),
-            self.weight_resolver.version().to_owned(),
-        );
+            self.weight_resolver.version(),
+        )?;
 
         // Pin every SignatureScheme referenced by Genesis #0 keys.
         for pk in constitution
@@ -243,31 +292,31 @@ impl GovernorEngine {
             .chain(constitution.swarm_graph_genesis.agents.values().map(|a| &a.pubkey))
         {
             let scheme = self.require_signature_scheme(&pk.alg)?;
-            manifest.insert(pk.alg.clone(), scheme.version().to_owned());
+            insert_entry("signature_scheme", pk.alg.clone(), scheme.version())?;
         }
 
         for mod_id in constitution.module_genesis.keys() {
             let module = self.require_action_module(mod_id)?;
-            manifest.insert(mod_id.clone(), module.version().to_owned());
+            insert_entry("action_module", mod_id.clone(), module.version())?;
         }
 
         for g in &constitution.default_guards {
             let guard = self.require_proposal_guard(&g.kind)?;
-            manifest.insert(g.kind.clone(), guard.version().to_owned());
+            insert_entry("proposal_guard", g.kind.clone(), guard.version())?;
         }
 
         for spec in constitution.actions.values() {
             let module = self.require_action_module(&spec.module.kind)?;
-            manifest.insert(spec.module.kind.clone(), module.version().to_owned());
+            insert_entry("action_module", spec.module.kind.clone(), module.version())?;
 
             for g in &spec.guards {
                 let guard = self.require_proposal_guard(&g.kind)?;
-                manifest.insert(g.kind.clone(), guard.version().to_owned());
+                insert_entry("proposal_guard", g.kind.clone(), guard.version())?;
             }
 
             for leaf in spec.policy.collect_leaves("") {
                 let rule = self.require_voting_rule(&leaf.leaf.rule.kind)?;
-                manifest.insert(leaf.leaf.rule.kind.clone(), rule.version().to_owned());
+                insert_entry("voting_rule", leaf.leaf.rule.kind.clone(), rule.version())?;
             }
         }
 
@@ -284,10 +333,11 @@ impl GovernorEngine {
     /// registered plugin at the exact version, and that every plugin referenced by `constitution`
     /// is declared in `constitution.plugin_manifest`.
     pub fn validate_manifest(&self, constitution: &Constitution) -> Result<(), GovernorError> {
-        // 1. Every declared entry in plugin_manifest must be registered at the exact expected version.
+        // 1. Every declared entry in plugin_manifest must be unambiguously registered at the exact
+        //    expected version (rejecting cross-registry ID collisions).
         for (id, expected_ver) in &constitution.plugin_manifest {
             let actual_ver = self
-                .registered_plugin_version(id)
+                .registered_plugin_version(id)?
                 .ok_or_else(|| GovernorError::MissingPlugin(id.clone()))?;
             if actual_ver != expected_ver.as_str() {
                 return Err(GovernorError::PluginVersionMismatch {
@@ -396,9 +446,24 @@ impl GovernorEngine {
             self.validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
         }
 
-        // Validate module genesis configs.
-        for (mod_id, cfg) in &constitution.module_genesis {
+        // Validate module genesis configs for all modules referenced by `module_genesis` or
+        // `actions`, passing canonical `Null` when omitted from `module_genesis` (matching
+        // `apply_genesis` initialization).
+        let mut referenced_modules: BTreeSet<&str> = constitution
+            .module_genesis
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for spec in constitution.actions.values() {
+            referenced_modules.insert(spec.module.kind.as_str());
+        }
+        let null_cbor = CanonicalBytes(to_canonical_cbor(&CanonicalValue::Null)?);
+        for mod_id in referenced_modules {
             let module = self.require_action_module(mod_id)?;
+            let cfg = constitution
+                .module_genesis
+                .get(mod_id)
+                .unwrap_or(&null_cbor);
             module.validate_genesis_config(cfg, constitution)?;
         }
 
@@ -441,14 +506,48 @@ impl GovernorEngine {
         now: i64,
         entropy: [u8; 32],
     ) -> Result<Event, GovernorError> {
-        if state.is_initialized() && now < state.last_timestamp {
-            return Err(GovernorError::NonMonotonicTimestamp {
-                prev: state.last_timestamp,
-                got: now,
-            });
-        }
+        let sig_preverified = if state.is_initialized() {
+            if command.kind == EventKind::Genesis {
+                return Err(GovernorError::AlreadyInitialized);
+            }
+            if now < state.last_timestamp {
+                return Err(GovernorError::NonMonotonicTimestamp {
+                    prev: state.last_timestamp,
+                    got: now,
+                });
+            }
 
-        // Determine whether this command needs a host-supplied `sortition_seed`.
+            let constitution = state.constitution()?;
+            self.validate_manifest(constitution)?;
+
+            // Authenticate and check nonce, checkpoint, and pause state BEFORE decoding
+            // untrusted payload CBOR bytes.
+            let expected_nonce = state.checked_expected_next_nonce(&command.author)?;
+            if command.author_nonce != expected_nonce {
+                return Err(GovernorError::NonceMismatch {
+                    expected: expected_nonce,
+                    got: command.author_nonce,
+                });
+            }
+            if !state.is_recent_checkpoint(command.recent_checkpoint) {
+                return Err(GovernorError::StaleCheckpoint);
+            }
+            verify_author_and_signature(state, constitution, &command, self)?;
+            if state.mode == GovernanceMode::Paused
+                && (matches!(command.author, EventAuthor::Agent(_))
+                    || matches!(
+                        command.kind,
+                        EventKind::ProposalExpired | EventKind::JurorReplaced
+                    ))
+            {
+                return Err(GovernorError::SystemPaused);
+            }
+            true
+        } else {
+            false
+        };
+
+        // Determine whether this authenticated proposal needs a host-supplied `sortition_seed`.
         let server_meta = if state.is_initialized() && command.kind == EventKind::Proposal {
             let constitution = state.constitution()?;
             let payload: ProposalPayload = from_canonical_cbor(command.payload.as_slice())?;
@@ -464,7 +563,7 @@ impl GovernorEngine {
         };
 
         let event = Event {
-            seq: state.next_seq(),
+            seq: state.checked_next_seq()?,
             prev_hash: if state.is_initialized() {
                 state.head_hash.0
             } else {
@@ -475,9 +574,9 @@ impl GovernorEngine {
             command,
         };
 
-        // Dry-run through `self.apply_event` to guarantee 100% parity between `ingest`
+        // Dry-run through `self.apply_event_inner` to guarantee 100% parity between `ingest`
         // validation and deterministic replay (including custom WeightResolver & plugins).
-        let _ = self.apply_event(state, &event)?;
+        let _ = self.apply_event_inner(state, &event, sig_preverified)?;
 
         Ok(event)
     }
@@ -493,6 +592,15 @@ impl GovernorEngine {
         state: &State,
         event: &Event,
     ) -> Result<(State, Vec<Effect>), GovernorError> {
+        self.apply_event_inner(state, event, false)
+    }
+
+    fn apply_event_inner(
+        &self,
+        state: &State,
+        event: &Event,
+        sig_preverified: bool,
+    ) -> Result<(State, Vec<Effect>), GovernorError> {
         if !state.is_initialized() {
             return self.apply_genesis(event);
         }
@@ -507,7 +615,7 @@ impl GovernorEngine {
         self.validate_manifest(constitution)?;
 
         // 1. Chain linkage & monotonic timestamp checks.
-        let expected_seq = state.next_seq();
+        let expected_seq = state.checked_next_seq()?;
         if event.seq != expected_seq {
             return Err(GovernorError::SequenceMismatch {
                 expected: expected_seq,
@@ -525,7 +633,7 @@ impl GovernorEngine {
         }
 
         // 2. Strict sequential per-author nonce & rolling recent_checkpoint binding.
-        let expected_nonce = state.expected_next_nonce(&event.command.author);
+        let expected_nonce = state.checked_expected_next_nonce(&event.command.author)?;
         if event.command.author_nonce != expected_nonce {
             return Err(GovernorError::NonceMismatch {
                 expected: expected_nonce,
@@ -537,7 +645,9 @@ impl GovernorEngine {
         }
 
         // 3. Author-to-kind authorization and algorithm-to-principal signature verification.
-        verify_author_and_signature(state, constitution, &event.command, self)?;
+        if !sig_preverified {
+            verify_author_and_signature(state, constitution, &event.command, self)?;
+        }
 
         // 4. Reject unexpected `server_meta` on non-Proposal events.
         if event.command.kind != EventKind::Proposal && event.server_meta.is_some() {
@@ -608,7 +718,7 @@ impl GovernorEngine {
             }
             EventKind::RegisterAgent => {
                 let payload: RegisterAgentPayload = from_canonical_cbor(raw_payload)?;
-                self.validate_pubkey_for_role(&payload.pubkey, KeyRole::Agent)?;
+                self.validate_pinned_pubkey_for_role(constitution, &payload.pubkey, KeyRole::Agent)?;
                 next.register_agent(payload, None)?;
             }
             EventKind::Expel => {
@@ -617,7 +727,11 @@ impl GovernorEngine {
             }
             EventKind::RotateAgentKey => {
                 let payload: RotateAgentKeyPayload = from_canonical_cbor(raw_payload)?;
-                self.validate_pubkey_for_role(&payload.new_pubkey, KeyRole::Agent)?;
+                self.validate_pinned_pubkey_for_role(
+                    constitution,
+                    &payload.new_pubkey,
+                    KeyRole::Agent,
+                )?;
                 apply_rotate_agent_key(&mut next, payload, event.seq, &mut effects)?;
             }
             EventKind::LiftSanction => {
@@ -754,14 +868,27 @@ impl GovernorEngine {
 
         let payload: GenesisPayload = from_canonical_cbor(event.command.payload.as_slice())?;
         let constitution = payload.constitution;
-        self.validate_constitution(&constitution)?;
 
+        // Verify the signing HumanRoot key and signature BEFORE running full constitution
+        // and plugin validation.
         let root_pk = constitution
             .human_root_pubkeys
             .get(&key_id)
             .ok_or_else(|| GovernorError::UnknownHumanRootKey(key_id.clone()))?;
+        self.validate_pubkey_for_role(root_pk, KeyRole::HumanRoot)
+            .map_err(|e| match e {
+                GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
+                    format!(
+                        "human root key `{key_id}` algorithm `{}` is not permitted for human roots",
+                        root_pk.alg
+                    ),
+                ),
+                other => other,
+            })?;
         let root_scheme = self.require_signature_scheme(&root_pk.alg)?;
         verify_signed_command(&event.command, root_pk, root_scheme.as_ref())?;
+
+        self.validate_constitution(&constitution)?;
 
         let ev_hash = event_hash(event)?;
         let mut state = State::uninitialized();
@@ -799,23 +926,33 @@ impl GovernorEngine {
         Ok((state, Vec::new()))
     }
 
-    fn registered_plugin_version(&self, id: &str) -> Option<&'static str> {
+    fn registered_plugin_version(&self, id: &str) -> Result<Option<&'static str>, GovernorError> {
+        let mut found: Option<(&'static str, &'static str)> = None;
+        let mut record = |cat: &'static str, ver: &'static str| -> Result<(), GovernorError> {
+            if let Some((prev_cat, _)) = found {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "plugin ID `{id}` is registered in multiple registries (`{prev_cat}` and `{cat}`)"
+                )));
+            }
+            found = Some((cat, ver));
+            Ok(())
+        };
         if self.weight_resolver.id() == id {
-            return Some(self.weight_resolver.version());
+            record("weight_resolver", self.weight_resolver.version())?;
         }
         if let Some(s) = self.signature_schemes.get(id) {
-            return Some(s.version());
+            record("signature_scheme", s.version())?;
         }
         if let Some(r) = self.voting_rules.get(id) {
-            return Some(r.version());
+            record("voting_rule", r.version())?;
         }
         if let Some(m) = self.action_modules.get(id) {
-            return Some(m.version());
+            record("action_module", m.version())?;
         }
         if let Some(g) = self.proposal_guards.get(id) {
-            return Some(g.version());
+            record("proposal_guard", g.version())?;
         }
-        None
+        Ok(found.map(|(_, v)| v))
     }
 
     fn require_signature_scheme(&self, id: &str) -> Result<&Arc<dyn SignatureScheme>, GovernorError> {
@@ -896,7 +1033,10 @@ fn apply_checkpoint(
     next: &mut State,
     body: CheckpointBody,
 ) -> Result<(), GovernorError> {
-    let expected_cp_id = prev.last_checkpoint_id + 1;
+    let expected_cp_id = prev
+        .last_checkpoint_id
+        .checked_add(1)
+        .ok_or(GovernorError::ArithmeticOverflow)?;
     if body.checkpoint_id != expected_cp_id {
         return Err(GovernorError::InvalidCheckpoint(format!(
             "expected checkpoint_id {expected_cp_id}, got {}",
@@ -967,6 +1107,9 @@ fn verify_author_and_signature(
                 .agents
                 .get(agent_id)
                 .ok_or_else(|| GovernorError::UnknownAgent(agent_id.clone()))?;
+            if !agent.status.is_active() {
+                return Err(GovernorError::AgentNotActive(agent_id.clone()));
+            }
             (&agent.pubkey, KeyRole::Agent)
         }
         (author, kind) => {
@@ -976,7 +1119,7 @@ fn verify_author_and_signature(
             });
         }
     };
-    let scheme = engine.require_signature_scheme(&pk.alg)?;
+    let scheme = engine.require_pinned_signature_scheme(constitution, &pk.alg)?;
     if !scheme.supports_role(role) {
         return Err(GovernorError::SignatureAlgorithmMismatch);
     }
@@ -1121,27 +1264,33 @@ fn apply_proposal(
     let module = ctx.engine.require_action_module(&spec.module.kind)?;
     module.validate_proposal(state, spec, &proposer, &payload.params)?;
     for pk in module.proposed_agent_pubkeys(state, spec, &payload.params)? {
-        ctx.engine.validate_pubkey_for_role(&pk, KeyRole::Agent)?;
+        ctx.engine
+            .validate_pinned_pubkey_for_role(ctx.constitution, &pk, KeyRole::Agent)?;
+        state.validate_new_agent_pubkey(&pk)?;
     }
 
-    // 4. Verify `sortition_seed` presence strictly matches `spec.policy.contains_sortition()`.
-    let sortition_seed = match (
-        ctx.event
-            .server_meta
-            .as_ref()
-            .and_then(|m| m.sortition_seed),
-        spec.policy.contains_sortition(),
-    ) {
-        (Some(seed), true) => Some(seed),
+    // 3b. Validate `supersedes` references an existing proposal (prevents unbounded unvalidated
+    //     strings from being persisted when no guard inspects `supersedes`).
+    if let Some(ref sup_id) = payload.supersedes
+        && state.proposal(sup_id).is_none()
+    {
+        return Err(GovernorError::UnknownProposal(sup_id.clone()));
+    }
+
+    // 4. Verify `server_meta` and `sortition_seed` presence strictly matches
+    //    `spec.policy.contains_sortition()` (rejects `Some(ServerEventMeta { sortition_seed: None })`
+    //    so one `SignedCommand` cannot have two distinct valid `event_hash` encodings).
+    let sortition_seed = match (&ctx.event.server_meta, spec.policy.contains_sortition()) {
+        (Some(ServerEventMeta { sortition_seed: Some(seed) }), true) => Some(*seed),
         (None, false) => None,
-        (None, true) => {
+        (None, true) | (Some(ServerEventMeta { sortition_seed: None }), true) => {
             return Err(GovernorError::InvalidServerMeta(
                 "sortition policy proposal requires server_meta.sortition_seed".into(),
             ));
         }
         (Some(_), false) => {
             return Err(GovernorError::InvalidServerMeta(
-                "non-sortition proposal must not carry sortition_seed".into(),
+                "non-sortition proposal must not carry server_meta".into(),
             ));
         }
     };
@@ -1194,6 +1343,8 @@ fn apply_proposal(
     };
 
     // Handle `Policy::Immediate` (e.g. proposal-routed `std.escalate`).
+    // Archive the resolved proposal BEFORE executing the module and notifying guards so
+    // `state.proposal(&id)` matches the voted `Passed` lifecycle ordering.
     if matches!(spec.policy, Policy::Immediate) {
         let outcome = ResolvedOutcome::Passed;
         proposal.status = ProposalStatus::Resolved {
@@ -1201,53 +1352,76 @@ fn apply_proposal(
             resolved_at: ctx.event.timestamp,
             resolved_seq: ctx.event.seq,
         };
+        let passed_proposal = state.archive_resolved_proposal(proposal)?;
         let exec_ctx = ExecutionContext {
             constitution: ctx.constitution,
             resolving_seq: ctx.event.seq,
             resolving_event_hash: ctx.ev_hash,
             timestamp: ctx.event.timestamp,
         };
-        let before_agents: BTreeSet<AgentId> = state.org_graph.agents.keys().cloned().collect();
-        module.execute(state, &exec_ctx, spec, &proposal, effects)?;
+        let before_pubkeys: BTreeMap<AgentId, PublicKey> = state
+            .org_graph
+            .agents
+            .iter()
+            .map(|(aid, node)| (aid.clone(), node.pubkey.clone()))
+            .collect();
+        module.execute(state, &exec_ctx, spec, &passed_proposal, effects)?;
         for (aid, node) in &state.org_graph.agents {
-            if !before_agents.contains(aid) {
-                ctx.engine
-                    .validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
+            let prev_pk = before_pubkeys.get(aid);
+            let changed = prev_pk.map(|prev| prev != &node.pubkey).unwrap_or(true);
+            if changed {
+                ctx.engine.validate_pinned_pubkey_for_role(
+                    ctx.constitution,
+                    &node.pubkey,
+                    KeyRole::Agent,
+                )?;
+                state.validate_agent_pubkey_not_revoked_or_cross_role(&node.pubkey)?;
+                if let Some(prev) = prev_pk
+                    && !state.revoked_pubkeys.contains(prev)
+                {
+                    return Err(GovernorError::DuplicateOrRevokedPublicKey);
+                }
             }
         }
-        notify_guards_resolved(state, ctx, spec, &proposal, &outcome)?;
-        state.archive_resolved_proposal(proposal)?;
+        state.org_graph.validate(ctx.constitution.max_weight())?;
+        notify_guards_resolved(state, ctx, spec, &passed_proposal, &outcome)?;
         return Ok(());
     }
 
-    // Open Stage 0 leaves; fail-closed with `InsufficientEligibleVoters` at proposal creation.
-    open_stage_leaves(
+    // Open Stage 0 leaves atomically; fail-closed with `InsufficientEligibleVoters` at proposal creation.
+    let stage0_leaves = build_stage_leaves(
         ctx.engine,
         &state.org_graph,
         spec,
-        &mut proposal,
+        &proposal,
         0,
         ctx.event.timestamp,
     )?;
+    for (id, leaf) in stage0_leaves {
+        proposal.leaves.insert(id, leaf);
+    }
 
     state.pending_proposals.insert(proposal_id, proposal);
     Ok(())
 }
 
-/// Snapshot eligible voters/weights, seat sortition jurors, and initialize plugin tallies for `stage_idx`.
-fn open_stage_leaves(
+/// Purely build eligible voter/weight snapshots, seated sortition jurors, and initial plugin
+/// tallies for `stage_idx` without mutating `proposal`. Committing all leaves together avoids
+/// archiving half-initialized stage state if a later leaf fails.
+fn build_stage_leaves(
     engine: &GovernorEngine,
     graph: &OrgGraph,
     spec: &ActionSpec,
-    proposal: &mut ProposalState,
+    proposal: &ProposalState,
     stage_idx: usize,
     opened_at: i64,
-) -> Result<(), GovernorError> {
+) -> Result<Vec<(crate::types::SubPolicyId, LeafState)>, GovernorError> {
     let (stage_policy, prefix) = spec
         .policy
         .stage_policy(stage_idx)
         .ok_or_else(|| GovernorError::InvalidPolicy(format!("invalid stage {stage_idx}")))?;
 
+    let mut built_leaves = Vec::new();
     for item in stage_policy.collect_leaves(&prefix) {
         let mut eligible = graph.active_members_of_group(item.leaf.target_group());
         for ex in &proposal.excluded_voters {
@@ -1290,12 +1464,21 @@ fn open_stage_leaves(
                     target_group: group,
                     action_scope: spec.scope.as_deref(),
                 };
-                let w: BTreeMap<AgentId, Weight> = engine
+                let resolved = engine
                     .weight_resolver
-                    .resolve_weights(graph, &wctx, &eligible)
-                    .into_iter()
-                    .filter(|(_, wt)| *wt > Weight::ZERO)
-                    .collect();
+                    .resolve_weights(graph, &wctx, &eligible);
+                let mut w = BTreeMap::new();
+                for (aid, wt) in resolved {
+                    if !eligible.contains(&aid) {
+                        return Err(GovernorError::InvalidPolicy(format!(
+                            "weight resolver returned ineligible voter `{aid}` for leaf `{}`",
+                            item.id
+                        )));
+                    }
+                    if wt > Weight::ZERO {
+                        w.insert(aid, wt);
+                    }
+                }
                 if w.is_empty() {
                     return Err(GovernorError::InsufficientEligibleVoters(item.id));
                 }
@@ -1316,7 +1499,7 @@ fn open_stage_leaves(
         let rule_plugin = engine.require_voting_rule(&item.leaf.rule.kind)?;
         let tally = rule_plugin.init_tally(&item.leaf.rule.config, &weights)?;
 
-        proposal.leaves.insert(
+        built_leaves.push((
             item.id,
             LeafState {
                 stage_idx,
@@ -1326,10 +1509,10 @@ fn open_stage_leaves(
                 tally,
                 outcome: PolicyOutcome::Pending,
             },
-        );
+        ));
     }
 
-    Ok(())
+    Ok(built_leaves)
 }
 
 fn apply_vote(
@@ -1571,17 +1754,16 @@ fn evaluate_and_progress_proposal(
         }
         PolicyOutcome::Passed if active_stage + 1 < spec.policy.stage_count() => {
             // Advance to next Sequential stage purely inside `apply_event`.
+            // Build all next-stage leaves before mutating `proposal` so a mid-stage
+            // `InsufficientEligibleVoters` error never archives half-initialized stage state.
             let next_stage = active_stage + 1;
             let ttl = ctx.constitution.resolved_ttl(spec) as i64;
-            let open_res = {
+            let built_res = {
                 let proposal = state
                     .pending_proposals
-                    .get_mut(proposal_id)
+                    .get(proposal_id)
                     .expect("pending proposal exists");
-                proposal.active_stage = next_stage;
-                proposal.stage_opened_at = ctx.event.timestamp;
-                proposal.stage_expires_at = ctx.event.timestamp.saturating_add(ttl);
-                open_stage_leaves(
+                build_stage_leaves(
                     ctx.engine,
                     &state.org_graph,
                     spec,
@@ -1590,8 +1772,20 @@ fn evaluate_and_progress_proposal(
                     ctx.event.timestamp,
                 )
             };
-            match open_res {
-                Ok(()) => Ok(()),
+            match built_res {
+                Ok(next_leaves) => {
+                    let proposal = state
+                        .pending_proposals
+                        .get_mut(proposal_id)
+                        .expect("pending proposal exists");
+                    proposal.active_stage = next_stage;
+                    proposal.stage_opened_at = ctx.event.timestamp;
+                    proposal.stage_expires_at = ctx.event.timestamp.saturating_add(ttl);
+                    for (id, leaf) in next_leaves {
+                        proposal.leaves.insert(id, leaf);
+                    }
+                    Ok(())
+                }
                 Err(GovernorError::InsufficientEligibleVoters(sub_id)) => {
                     // Fail-closed: Stage 2+ pool exhaustion resolves Failed and alerts humans.
                     finalize_failed_proposal(
@@ -1616,9 +1810,15 @@ fn evaluate_and_progress_proposal(
             }
         }
         PolicyOutcome::Passed => {
-            // Final stage passed: resolve Passed, archive into running digest, notify guards, and execute ActionModule.
+            // Final stage passed: run ActionModule::execute and post-execution invariant checks
+            // against a staged copy of `(state, effects)`. On domain execution error, discard
+            // partial mutations, archive the proposal as `execution_failed`, notify guards, and
+            // emit a HumanAlert so a failing execution can never wedge `pending_proposals`.
+            let module = ctx.engine.require_action_module(&spec.module.kind)?;
+            let mut staged_state = state.clone();
+            let mut staged_effects = effects.clone();
             let outcome = ResolvedOutcome::Passed;
-            let mut proposal = state
+            let mut proposal = staged_state
                 .pending_proposals
                 .remove(proposal_id)
                 .expect("pending proposal exists");
@@ -1627,24 +1827,83 @@ fn evaluate_and_progress_proposal(
                 resolved_at: ctx.event.timestamp,
                 resolved_seq: ctx.event.seq,
             };
-            let passed_proposal = state.archive_resolved_proposal(proposal)?;
-            notify_guards_resolved(state, ctx, spec, &passed_proposal, &outcome)?;
-            let module = ctx.engine.require_action_module(&spec.module.kind)?;
+            let passed_proposal = staged_state.archive_resolved_proposal(proposal)?;
             let exec_ctx = ExecutionContext {
                 constitution: ctx.constitution,
                 resolving_seq: ctx.event.seq,
                 resolving_event_hash: ctx.ev_hash,
                 timestamp: ctx.event.timestamp,
             };
-            let before_agents: BTreeSet<AgentId> = state.org_graph.agents.keys().cloned().collect();
-            module.execute(state, &exec_ctx, spec, &passed_proposal, effects)?;
-            for (aid, node) in &state.org_graph.agents {
-                if !before_agents.contains(aid) {
-                    ctx.engine
-                        .validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
+            let before_pubkeys: BTreeMap<AgentId, PublicKey> = staged_state
+                .org_graph
+                .agents
+                .iter()
+                .map(|(aid, node)| (aid.clone(), node.pubkey.clone()))
+                .collect();
+            let exec_result = module
+                .execute(
+                    &mut staged_state,
+                    &exec_ctx,
+                    spec,
+                    &passed_proposal,
+                    &mut staged_effects,
+                )
+                .and_then(|()| {
+                    for (aid, node) in &staged_state.org_graph.agents {
+                        let prev_pk = before_pubkeys.get(aid);
+                        let changed = prev_pk.map(|prev| prev != &node.pubkey).unwrap_or(true);
+                        if changed {
+                            ctx.engine.validate_pinned_pubkey_for_role(
+                                ctx.constitution,
+                                &node.pubkey,
+                                KeyRole::Agent,
+                            )?;
+                            staged_state
+                                .validate_agent_pubkey_not_revoked_or_cross_role(&node.pubkey)?;
+                            if let Some(prev) = prev_pk
+                                && !staged_state.revoked_pubkeys.contains(prev)
+                            {
+                                return Err(GovernorError::DuplicateOrRevokedPublicKey);
+                            }
+                        }
+                    }
+                    staged_state
+                        .org_graph
+                        .validate(ctx.constitution.max_weight())
+                });
+            match exec_result {
+                Ok(()) => {
+                    notify_guards_resolved(
+                        &mut staged_state,
+                        ctx,
+                        spec,
+                        &passed_proposal,
+                        &outcome,
+                    )?;
+                    *state = staged_state;
+                    *effects = staged_effects;
+                    Ok(())
+                }
+                Err(exec_err) => {
+                    finalize_failed_proposal(
+                        state,
+                        ctx,
+                        spec,
+                        proposal_id,
+                        FailureOutcome::non_blocking(FAILURE_EXECUTION_FAILED),
+                    )?;
+                    effects.push(Effect::HumanAlert {
+                        code: FAILURE_EXECUTION_FAILED.into(),
+                        message: format!(
+                            "passed proposal `{proposal_id}` ({}) execution failed: {exec_err}",
+                            spec.module.kind
+                        ),
+                        proposal_id: Some(proposal_id.clone()),
+                        seq: ctx.event.seq,
+                    });
+                    Ok(())
                 }
             }
-            Ok(())
         }
         PolicyOutcome::Failed(failure) => {
             finalize_failed_proposal(state, ctx, spec, proposal_id, failure)
@@ -1702,6 +1961,12 @@ fn apply_juror_replaced(
     payload: JurorReplacedPayload,
 ) -> Result<(), GovernorError> {
     let proposal = state.require_pending_proposal(&payload.proposal_id)?;
+    if ctx.event.timestamp >= proposal.stage_expires_at {
+        return Err(GovernorError::InvalidJurorReplacement(format!(
+            "proposal `{}` active stage has expired (expires_at {}, now {})",
+            payload.proposal_id, proposal.stage_expires_at, ctx.event.timestamp
+        )));
+    }
 
     let spec = ctx
         .constitution

@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
-    Effect, ExecutionContext, GovernorError, PayloadCaps, PluginSpec, ProposalState, State,
-    TypedParams, TypedValue, from_cbor, to_canonical_cbor, validate_string_list,
+    Effect, ExecutionContext, GovernorError, PayloadCaps, PluginSpec, ProposalId, ProposalState,
+    State, TypedParams, TypedValue, from_canonical_cbor, to_canonical_cbor, validate_string_list,
 };
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +90,7 @@ impl TypedKvValue {
 
 /// Schema + initial value for one key in `std.typed_kv`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypedKvKeySpec {
     #[serde(rename = "type")]
     pub ty: TypedKvKeyType,
@@ -98,6 +99,7 @@ pub struct TypedKvKeySpec {
 
 /// Genesis configuration for `std.typed_kv` (`Constitution.module_genesis["std.typed_kv"]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypedKvGenesisConfig {
     pub keys: BTreeMap<String, TypedKvKeySpec>,
 }
@@ -169,6 +171,13 @@ impl TypedKvActionConfig {
 pub struct TypedKvState {
     pub schema: BTreeMap<String, TypedKvKeyType>,
     pub values: BTreeMap<String, TypedKvValue>,
+    /// Originating proposal ID for the latest mutation of each key (omitted for genesis defaults).
+    #[serde(default)]
+    pub last_updated_by: BTreeMap<String, ProposalId>,
+    /// Per-element originating proposal IDs for `StringList` keys so a subsequent public
+    /// `ListAdd` / `ListRemove` cannot overwrite provenance and declassify hidden items.
+    #[serde(default)]
+    pub list_item_updated_by: BTreeMap<String, BTreeMap<String, ProposalId>>,
 }
 
 /// Raw YAML-friendly genesis key spec where `initial` is an untagged `CanonicalValue`.
@@ -201,17 +210,21 @@ impl TypedKvActionModule {
     /// Read the current `TypedKvState` from `State.module_state`.
     pub fn read_state(state: &State) -> Result<TypedKvState, GovernorError> {
         match state.module_state_entry(ACTION_TYPED_KV) {
-            Some(bytes) => from_cbor(bytes.as_slice()),
+            Some(bytes) => from_canonical_cbor(bytes.as_slice()),
             None => Ok(TypedKvState::default()),
         }
     }
 
     fn decode_genesis_cfg(bytes: &CanonicalBytes) -> Result<TypedKvGenesisConfig, GovernorError> {
-        let val = CanonicalValue::from_cbor_bytes(bytes.as_slice())?;
+        let val: CanonicalValue =
+            from_canonical_cbor(bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+                plugin: ACTION_TYPED_KV.to_owned(),
+                message: e.to_string(),
+            })?;
         if val.is_null() {
             return Ok(TypedKvGenesisConfig::default());
         }
-        from_cbor(bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+        from_canonical_cbor(bytes.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
             plugin: ACTION_TYPED_KV.to_owned(),
             message: e.to_string(),
         })
@@ -270,7 +283,12 @@ impl ActionModule for TypedKvActionModule {
             schema.insert(name.clone(), spec.ty);
             values.insert(name, spec.initial);
         }
-        let state = TypedKvState { schema, values };
+        let state = TypedKvState {
+            schema,
+            values,
+            last_updated_by: BTreeMap::new(),
+            list_item_updated_by: BTreeMap::new(),
+        };
         Ok(Some(CanonicalBytes(to_canonical_cbor(&state)?)))
     }
 
@@ -297,7 +315,7 @@ impl ActionModule for TypedKvActionModule {
         spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
         let cfg: TypedKvActionConfig =
-            from_cbor(spec.module.config.as_slice()).map_err(|e| {
+            from_canonical_cbor(spec.module.config.as_slice()).map_err(|e| {
                 GovernorError::InvalidPluginConfig {
                     plugin: self.id().to_owned(),
                     message: e.to_string(),
@@ -322,6 +340,11 @@ impl ActionModule for TypedKvActionModule {
                     "std.typed_kv action `{action_type}` references undeclared key `{key}`"
                 )));
             }
+        }
+        if spec.params_schema.contains_key("key") && spec.params_schema.contains_key("param") {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "std.typed_kv action `{action_type}` cannot declare both `key` and `param` in params_schema"
+            )));
         }
         let has_key_param = spec
             .params_schema
@@ -348,7 +371,7 @@ impl ActionModule for TypedKvActionModule {
         _proposer: &AgentId,
         params: &TypedParams,
     ) -> Result<(), GovernorError> {
-        let cfg: TypedKvActionConfig = from_cbor(spec.module.config.as_slice())?;
+        let cfg: TypedKvActionConfig = from_canonical_cbor(spec.module.config.as_slice())?;
         let kv_state = Self::read_state(state)?;
         let caps = state.constitution()?.payload_caps();
         let (_key, _mutation) = parse_and_validate_mutation(params, &cfg, &kv_state, &caps)?;
@@ -363,7 +386,7 @@ impl ActionModule for TypedKvActionModule {
         proposal: &ProposalState,
         effects: &mut Vec<Effect>,
     ) -> Result<(), GovernorError> {
-        let cfg: TypedKvActionConfig = from_cbor(spec.module.config.as_slice())?;
+        let cfg: TypedKvActionConfig = from_canonical_cbor(spec.module.config.as_slice())?;
         let mut kv_state = Self::read_state(state)?;
         let caps = ctx.constitution.payload_caps();
         let (key, mutation) =
@@ -377,7 +400,21 @@ impl ActionModule for TypedKvActionModule {
 
         match mutation {
             KvMutation::Set(val) => {
-                kv_state.values.insert(key_owned, val);
+                if let TypedKvValue::StringList(ref items) = val {
+                    let per_item = items
+                        .iter()
+                        .map(|s| (s.clone(), proposal.id.clone()))
+                        .collect();
+                    kv_state
+                        .list_item_updated_by
+                        .insert(key_owned.clone(), per_item);
+                } else {
+                    kv_state.list_item_updated_by.remove(&key_owned);
+                }
+                kv_state.values.insert(key_owned.clone(), val);
+                kv_state
+                    .last_updated_by
+                    .insert(key_owned, proposal.id.clone());
             }
             KvMutation::ListAdd(item) => {
                 let max_items = match key_ty {
@@ -390,7 +427,15 @@ impl ActionModule for TypedKvActionModule {
                     && !list.contains(&item)
                 {
                     if list.len() < max_items {
-                        list.push(item);
+                        list.push(item.clone());
+                        kv_state
+                            .list_item_updated_by
+                            .entry(key_owned.clone())
+                            .or_default()
+                            .insert(item, proposal.id.clone());
+                        kv_state
+                            .last_updated_by
+                            .insert(key_owned, proposal.id.clone());
                     } else {
                         effects.push(Effect::HumanAlert {
                             code: "typed_kv_list_full".into(),
@@ -406,12 +451,30 @@ impl ActionModule for TypedKvActionModule {
             }
             KvMutation::ListRemove(item) => {
                 if let Some(TypedKvValue::StringList(list)) = kv_state.values.get_mut(&key_owned) {
+                    let before_len = list.len();
                     list.retain(|x| x != &item);
+                    if list.len() < before_len {
+                        if let Some(per_item) = kv_state.list_item_updated_by.get_mut(&key_owned) {
+                            per_item.remove(&item);
+                            if per_item.is_empty() {
+                                kv_state.list_item_updated_by.remove(&key_owned);
+                            }
+                        }
+                        kv_state
+                            .last_updated_by
+                            .insert(key_owned, proposal.id.clone());
+                    }
                 }
             }
             KvMutation::ListClear => {
-                if let Some(TypedKvValue::StringList(list)) = kv_state.values.get_mut(&key_owned) {
+                if let Some(TypedKvValue::StringList(list)) = kv_state.values.get_mut(&key_owned)
+                    && !list.is_empty()
+                {
                     list.clear();
+                    kv_state.list_item_updated_by.remove(&key_owned);
+                    kv_state
+                        .last_updated_by
+                        .insert(key_owned, proposal.id.clone());
                 }
             }
         }
@@ -427,7 +490,7 @@ impl ActionModule for TypedKvActionModule {
         let Some(bytes) = state.module_state_entry(ACTION_TYPED_KV) else {
             return Ok(None);
         };
-        let kv_state: TypedKvState = from_cbor(bytes.as_slice())?;
+        let kv_state: TypedKvState = from_canonical_cbor(bytes.as_slice())?;
         let mut map = BTreeMap::new();
         for (k, v) in &kv_state.values {
             map.insert(k.clone(), v.to_canonical_value());
@@ -513,16 +576,47 @@ fn validate_kv_value(
                 max_items,
                 max_item_bytes,
             },
-        ) => validate_string_list(
-            items,
-            max_items.unwrap_or(caps.max_list_items),
-            max_item_bytes.unwrap_or(caps.max_list_item_bytes),
-            name,
-        ),
+        ) => {
+            validate_string_list(
+                items,
+                max_items.unwrap_or(caps.max_list_items),
+                max_item_bytes.unwrap_or(caps.max_list_item_bytes),
+                name,
+            )?;
+            if items.iter().any(|s| s.trim().is_empty()) {
+                return Err(GovernorError::InvalidParams(format!(
+                    "typed_kv key `{name}` string_list items must be non-empty / non-whitespace"
+                )));
+            }
+            Ok(())
+        }
         _ => Err(GovernorError::InvalidParams(format!(
             "typed_kv key `{name}` value type mismatch"
         ))),
     }
+}
+
+const KV_RESERVED_FIELDS: &[&str] = &[
+    "key",
+    "param",
+    "u64_value",
+    "bool_value",
+    "string_value",
+    "value",
+    "op",
+    "item",
+];
+
+fn ensure_only_params(params: &TypedParams, allowed_kv: &[&str]) -> Result<(), GovernorError> {
+    for k in params.keys() {
+        let ks = k.as_str();
+        if KV_RESERVED_FIELDS.contains(&ks) && !allowed_kv.contains(&ks) {
+            return Err(GovernorError::InvalidParams(format!(
+                "unexpected or unused parameter `{k}` for std.typed_kv mutation"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_and_validate_mutation<'a>(
@@ -531,8 +625,14 @@ fn parse_and_validate_mutation<'a>(
     kv_state: &TypedKvState,
     caps: &PayloadCaps,
 ) -> Result<(&'a str, KvMutation), GovernorError> {
-    let key = match params.get("key").or_else(|| params.get("param")) {
-        Some(TypedValue::Enum(s)) | Some(TypedValue::String(s)) => s.as_str(),
+    let (key_field, key) = match (params.get("key"), params.get("param")) {
+        (Some(_), Some(_)) => {
+            return Err(GovernorError::InvalidParams(
+                "std.typed_kv cannot specify both `key` and `param`".into(),
+            ));
+        }
+        (Some(TypedValue::Enum(s) | TypedValue::String(s)), None) => ("key", s.as_str()),
+        (None, Some(TypedValue::Enum(s) | TypedValue::String(s))) => ("param", s.as_str()),
         _ => {
             return Err(GovernorError::InvalidParams(
                 "std.typed_kv requires enum or string `key` (or `param`)".into(),
@@ -551,38 +651,59 @@ fn parse_and_validate_mutation<'a>(
 
     match key_ty {
         TypedKvKeyType::U64 { .. } => {
-            let v = match params.get("u64_value").or_else(|| params.get("value")) {
-                Some(TypedValue::U64(v)) => *v,
+            let (val_field, v) = match (params.get("u64_value"), params.get("value")) {
+                (Some(_), Some(_)) => {
+                    return Err(GovernorError::InvalidParams(format!(
+                        "updating u64 key `{key}` cannot specify both `u64_value` and `value`"
+                    )));
+                }
+                (Some(TypedValue::U64(v)), None) => ("u64_value", *v),
+                (None, Some(TypedValue::U64(v))) => ("value", *v),
                 _ => {
                     return Err(GovernorError::InvalidParams(format!(
                         "updating u64 key `{key}` requires `u64_value` (or `value`)"
                     )));
                 }
             };
+            ensure_only_params(params, &[key_field, val_field])?;
             let val = TypedKvValue::U64(v);
             validate_kv_value(key, &val, key_ty, caps)?;
             Ok((key, KvMutation::Set(val)))
         }
         TypedKvKeyType::Bool => {
-            let v = match params.get("bool_value").or_else(|| params.get("value")) {
-                Some(TypedValue::Bool(v)) => *v,
+            let (val_field, v) = match (params.get("bool_value"), params.get("value")) {
+                (Some(_), Some(_)) => {
+                    return Err(GovernorError::InvalidParams(format!(
+                        "updating bool key `{key}` cannot specify both `bool_value` and `value`"
+                    )));
+                }
+                (Some(TypedValue::Bool(v)), None) => ("bool_value", *v),
+                (None, Some(TypedValue::Bool(v))) => ("value", *v),
                 _ => {
                     return Err(GovernorError::InvalidParams(format!(
                         "updating bool key `{key}` requires `bool_value` (or `value`)"
                     )));
                 }
             };
+            ensure_only_params(params, &[key_field, val_field])?;
             Ok((key, KvMutation::Set(TypedKvValue::Bool(v))))
         }
         TypedKvKeyType::String { .. } => {
-            let v = match params.get("string_value").or_else(|| params.get("value")) {
-                Some(TypedValue::String(v)) => v.clone(),
+            let (val_field, v) = match (params.get("string_value"), params.get("value")) {
+                (Some(_), Some(_)) => {
+                    return Err(GovernorError::InvalidParams(format!(
+                        "updating string key `{key}` cannot specify both `string_value` and `value`"
+                    )));
+                }
+                (Some(TypedValue::String(v)), None) => ("string_value", v.clone()),
+                (None, Some(TypedValue::String(v))) => ("value", v.clone()),
                 _ => {
                     return Err(GovernorError::InvalidParams(format!(
                         "updating string key `{key}` requires `string_value` (or `value`)"
                     )));
                 }
             };
+            ensure_only_params(params, &[key_field, val_field])?;
             let val = TypedKvValue::String(v);
             validate_kv_value(key, &val, key_ty, caps)?;
             Ok((key, KvMutation::Set(val)))
@@ -598,23 +719,31 @@ fn parse_and_validate_mutation<'a>(
             };
             let max_item = max_item_bytes.unwrap_or(caps.max_list_item_bytes);
             match op_str {
-                "add" | "remove" => match params.get("item") {
-                    Some(TypedValue::String(s)) if !s.trim().is_empty() && s.len() <= max_item => {
-                        let m = if op_str == "add" {
-                            KvMutation::ListAdd(s.clone())
-                        } else {
-                            KvMutation::ListRemove(s.clone())
-                        };
-                        Ok((key, m))
+                "add" | "remove" => {
+                    ensure_only_params(params, &[key_field, "op", "item"])?;
+                    match params.get("item") {
+                        Some(TypedValue::String(s))
+                            if !s.trim().is_empty() && s.len() <= max_item =>
+                        {
+                            let m = if op_str == "add" {
+                                KvMutation::ListAdd(s.clone())
+                            } else {
+                                KvMutation::ListRemove(s.clone())
+                            };
+                            Ok((key, m))
+                        }
+                        Some(TypedValue::String(_)) => Err(GovernorError::InvalidParams(format!(
+                            "list `item` must be non-empty and <= {max_item} bytes"
+                        ))),
+                        _ => Err(GovernorError::InvalidParams(
+                            "list `add`/`remove` requires string `item`".into(),
+                        )),
                     }
-                    Some(TypedValue::String(_)) => Err(GovernorError::InvalidParams(format!(
-                        "list `item` must be non-empty and <= {max_item} bytes"
-                    ))),
-                    _ => Err(GovernorError::InvalidParams(
-                        "list `add`/`remove` requires string `item`".into(),
-                    )),
-                },
-                "clear" => Ok((key, KvMutation::ListClear)),
+                }
+                "clear" => {
+                    ensure_only_params(params, &[key_field, "op"])?;
+                    Ok((key, KvMutation::ListClear))
+                }
                 other => Err(GovernorError::InvalidParams(format!(
                     "invalid list op `{other}`"
                 ))),

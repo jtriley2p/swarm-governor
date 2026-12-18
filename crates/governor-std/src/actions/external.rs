@@ -3,7 +3,7 @@
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
     Effect, ExecutionContext, GovernorError, PluginSpec, ProposalState, State, TypedParams,
-    from_cbor, to_canonical_cbor,
+    from_canonical_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,7 +64,7 @@ impl ActionModule for ExternalHandlerActionModule {
         spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
         let cfg: ExternalHandlerConfig =
-            from_cbor(spec.module.config.as_slice()).map_err(|e| {
+            from_canonical_cbor(spec.module.config.as_slice()).map_err(|e| {
                 GovernorError::InvalidPluginConfig {
                     plugin: self.id().to_owned(),
                     message: e.to_string(),
@@ -91,7 +91,7 @@ impl ActionModule for ExternalHandlerActionModule {
         proposal: &ProposalState,
         effects: &mut Vec<Effect>,
     ) -> Result<(), GovernorError> {
-        let cfg: ExternalHandlerConfig = from_cbor(spec.module.config.as_slice())?;
+        let cfg: ExternalHandlerConfig = from_canonical_cbor(spec.module.config.as_slice())?;
         ctx.emit_proposal_action(state, proposal, cfg.handler_id, 0, effects)?;
         Ok(())
     }

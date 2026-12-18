@@ -9,8 +9,8 @@ pub use active_cap::{
     GUARD_ACTIVE_PROPOSAL_CAP,
 };
 pub use cooldown::{
-    CooldownAndRevisionsConfig, CooldownAndRevisionsGuard, CooldownGuardState, CooldownKey,
-    DEFAULT_COOLDOWN_SECS, DEFAULT_MAX_REVISIONS, DEFAULT_REVISION_WINDOW_SECS,
+    CooldownAndRevisionsConfig, CooldownAndRevisionsGuard, CooldownEntry, CooldownGuardState,
+    CooldownKey, DEFAULT_COOLDOWN_SECS, DEFAULT_MAX_REVISIONS, DEFAULT_REVISION_WINDOW_SECS,
     GUARD_COOLDOWN_AND_REVISIONS,
 };
 pub use dedup::{

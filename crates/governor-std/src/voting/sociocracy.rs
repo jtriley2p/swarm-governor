@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use governor_core::{
     AgentId, BallotChoiceSpec, BallotInput, BallotSchema, CanonicalBytes, CanonicalValue,
     EvalContext, GovernorError, PluginSpec, PolicyOutcome, Ratio, VotingRulePlugin, Weight,
-    from_cbor, to_canonical_cbor,
+    from_canonical_cbor, to_canonical_cbor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +62,7 @@ impl VotingRulePlugin for SociocracyRule {
 
     fn validate_config(&self, cfg: &CanonicalBytes) -> Result<(), GovernorError> {
         let parsed: SociocracyConfig =
-            from_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
+            from_canonical_cbor(cfg.as_slice()).map_err(|e| GovernorError::InvalidPluginConfig {
                 plugin: self.id().to_owned(),
                 message: e.to_string(),
             })?;
@@ -114,7 +114,7 @@ impl VotingRulePlugin for SociocracyRule {
         tally_bytes: &CanonicalBytes,
         ctx: &EvalContext,
     ) -> Result<PolicyOutcome, GovernorError> {
-        let cfg: SociocracyConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: SociocracyConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let tally = WeightedTally::from_bytes(tally_bytes)?;
         // Sociocracy defaults to lazy consensus `0/1` unless overridden on the leaf.
         eval_blocking_tally(
@@ -133,13 +133,14 @@ impl VotingRulePlugin for SociocracyRule {
         remaining_active_weight: u128,
         _ctx: &EvalContext,
     ) -> Result<bool, GovernorError> {
-        let cfg: SociocracyConfig = from_cbor(cfg_bytes.as_slice())?;
+        let cfg: SociocracyConfig = from_canonical_cbor(cfg_bytes.as_slice())?;
         let tally = WeightedTally::from_bytes(tally_bytes)?;
         if tally.eligible_weight == 0 || tally.block_count > 0 {
             return Ok(false);
         }
         let quorum = cfg.quorum.unwrap_or(Ratio::ZERO);
-        let max_cast = tally.cast_weight.saturating_add(remaining_active_weight);
+        let clamped_remaining = remaining_active_weight.min(tally.uncast_weight()?);
+        let max_cast = tally.cast_weight.saturating_add(clamped_remaining);
         quorum.met_inclusive(max_cast, tally.eligible_weight)
     }
 

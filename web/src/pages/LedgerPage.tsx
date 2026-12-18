@@ -26,6 +26,7 @@ function parseOptionalInt(raw: string): number | undefined {
 export function LedgerPage() {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
+  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
   const filters = useGovernorStore((s) => s.ledgerFilters);
   const setLedgerFilters = useGovernorStore((s) => s.setLedgerFilters);
   const resetLedgerFilters = useGovernorStore((s) => s.resetLedgerFilters);
@@ -40,7 +41,7 @@ export function LedgerPage() {
     queryKey: [
       "events",
       adminBaseUrl,
-      adminToken,
+      connectionEpoch,
       filters.kind,
       filters.author,
       filters.proposalId,
@@ -118,7 +119,8 @@ export function LedgerPage() {
     if (
       lastItem.index >= allEvents.length - 15 &&
       eventsQuery.hasNextPage &&
-      !eventsQuery.isFetchingNextPage
+      !eventsQuery.isFetchingNextPage &&
+      !eventsQuery.isFetchNextPageError
     ) {
       void eventsQuery.fetchNextPage();
     }
@@ -127,6 +129,7 @@ export function LedgerPage() {
     allEvents.length,
     eventsQuery.hasNextPage,
     eventsQuery.isFetchingNextPage,
+    eventsQuery.isFetchNextPageError,
     eventsQuery.fetchNextPage,
   ]);
 
@@ -250,6 +253,25 @@ export function LedgerPage() {
             <div className="p-[var(--component-card-padding)]">
               <FlintLoader label="Loading ledger events" />
             </div>
+          ) : eventsQuery.isError && allEvents.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-[var(--space-3)] px-[var(--component-card-padding)] py-[var(--space-8)]">
+              <div className="flex items-center gap-[var(--space-2)] text-[var(--color-status-danger)]">
+                <FlintIcon role="error" size={16} />
+                <span className="flint-small text-[var(--color-text-default)]">
+                  Failed to load ledger events:{" "}
+                  {eventsQuery.error instanceof Error
+                    ? eventsQuery.error.message
+                    : "request failed"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void eventsQuery.refetch()}
+                className="flint-btn-secondary flint-btn-sm"
+              >
+                Retry
+              </button>
+            </div>
           ) : allEvents.length === 0 ? (
             <div className="flint-small px-[var(--component-card-padding)] py-[var(--space-10)] text-[var(--color-text-subtle)]">
               No ledger events match the active filters.
@@ -278,9 +300,24 @@ export function LedgerPage() {
                         height: `${virtualRow.size}px`,
                         transform: `translateY(${virtualRow.start}px)`,
                       }}
-                      className="flex items-center justify-center border-b-2 border-[var(--color-border-subtle)]"
+                      className="flex items-center justify-center gap-[var(--space-3)] border-b-2 border-[var(--color-border-subtle)] px-[var(--component-card-padding)]"
                     >
-                      <FlintLoader label="Loading older events" />
+                      {eventsQuery.isFetchNextPageError ? (
+                        <>
+                          <span className="flint-small text-[var(--color-status-danger)]">
+                            Failed loading older events
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void eventsQuery.fetchNextPage()}
+                            className="flint-btn-secondary flint-btn-sm"
+                          >
+                            Retry
+                          </button>
+                        </>
+                      ) : (
+                        <FlintLoader label="Loading older events" />
+                      )}
                     </div>
                   );
                 }

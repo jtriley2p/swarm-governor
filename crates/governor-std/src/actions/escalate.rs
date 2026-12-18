@@ -7,7 +7,7 @@
 use governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, CanonicalBytes, CanonicalValue, Constitution,
     Effect, ExecutionContext, GovernorError, PluginSpec, Policy, ProposalState, State, TypedParams,
-    to_canonical_cbor,
+    from_canonical_cbor, to_canonical_cbor,
 };
 
 pub const ACTION_ESCALATE: &str = "std.escalate";
@@ -41,8 +41,15 @@ impl ActionModule for EscalateActionModule {
         &self,
         _constitution: &Constitution,
         _action_type: &ActionType,
-        _spec: &ActionSpec,
+        spec: &ActionSpec,
     ) -> Result<(), GovernorError> {
+        let cfg_val: CanonicalValue = from_canonical_cbor(spec.module.config.as_slice())?;
+        if !cfg_val.is_null() {
+            return Err(GovernorError::InvalidPluginConfig {
+                plugin: self.id().to_owned(),
+                message: "std.escalate action module.config must be canonical null".into(),
+            });
+        }
         Ok(())
     }
 

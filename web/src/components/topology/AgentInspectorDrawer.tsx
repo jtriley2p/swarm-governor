@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchAgentDetail } from "../../api/client";
 import { useUnixNow } from "../../hooks/useNow";
 import {
+  computeClockOffsetSecs,
   formatCountdown,
   formatProposalOutcome,
   formatUnixDateTime,
+  formatVoteChoice,
   shortHash,
 } from "../../lib/format";
 import { useGovernorStore } from "../../store/useGovernorStore";
@@ -26,6 +28,7 @@ export function AgentInspectorDrawer({
 }: AgentInspectorDrawerProps) {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
+  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
   const jumpToAgentLedger = useGovernorStore((s) => s.jumpToAgentLedger);
   const jumpToProposalLedger = useGovernorStore((s) => s.jumpToProposalLedger);
   const jumpToSeqInspector = useGovernorStore((s) => s.jumpToSeqInspector);
@@ -34,7 +37,25 @@ export function AgentInspectorDrawer({
   const [showFullPubkey, setShowFullPubkey] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [activityTab, setActivityTab] = useState<"proposals" | "ballots">("proposals");
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nowSecs = useUnixNow();
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedField(null);
+  }, [agentId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -47,17 +68,17 @@ export function AgentInspectorDrawer({
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const detailQ = useQuery({
-    queryKey: ["agentDetail", adminBaseUrl, adminToken, agentId],
+    queryKey: ["agentDetail", adminBaseUrl, connectionEpoch, agentId],
     queryFn: ({ signal }) => fetchAgentDetail(cfg, agentId, signal),
     retry: false,
   });
 
   const detail = detailQ.data;
 
-  const clockOffset = useMemo(() => {
-    if (!detail?.server_time) return 0;
-    return detail.server_time - Math.floor(Date.now() / 1000);
-  }, [detail?.server_time]);
+  const clockOffset = useMemo(
+    () => computeClockOffsetSecs(detail?.server_time, detailQ.dataUpdatedAt),
+    [detail?.server_time, detailQ.dataUpdatedAt],
+  );
 
   const effectiveNow = nowSecs + clockOffset;
 
@@ -65,7 +86,11 @@ export function AgentInspectorDrawer({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedField(label);
-      setTimeout(() => setCopiedField(null), 1500);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedField(null);
+      }, 1500);
     } catch {
       // clipboard unavailable
     }
@@ -566,13 +591,10 @@ export function AgentInspectorDrawer({
                   ) : (
                     <div className="flex flex-col gap-[var(--space-2)]">
                       {detail.recent_ballots.map((b) => {
-                        const val = b.payload.value as Record<string, unknown> | undefined;
-                        const choice =
-                          val && "choice" in val
-                            ? String(val.choice)
-                            : JSON.stringify(val ?? "—");
+                        const payload = b.payload ?? {};
+                        const choice = formatVoteChoice(payload.value, "—");
                         const reason =
-                          typeof b.payload.reason === "string" ? b.payload.reason : null;
+                          typeof payload.reason === "string" ? payload.reason : null;
                         return (
                           <button
                             key={b.seq}

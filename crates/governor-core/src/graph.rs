@@ -253,32 +253,38 @@ impl OrgGraph {
     }
 
     fn check_subgroup_dag(&self) -> Result<(), GovernorError> {
-        // 0 = unvisited, 1 = visiting (on stack), 2 = visited
+        // Iterative 3-color DFS (0 = unvisited, 1 = visiting, 2 = visited) to avoid stack overflow
+        // on deep `sub_group_of` chains.
         let mut color: BTreeMap<&GroupId, u8> = BTreeMap::new();
-        for gid in self.groups.keys() {
-            if color.get(gid).copied().unwrap_or(0) == 0 {
-                self.dfs_cycle(gid, &mut color)?;
-            }
-        }
-        Ok(())
-    }
+        let mut stack: Vec<(&GroupId, Option<std::collections::btree_set::Iter<'_, GroupId>>)> =
+            Vec::new();
 
-    fn dfs_cycle<'a>(
-        &'a self,
-        node: &'a GroupId,
-        color: &mut BTreeMap<&'a GroupId, u8>,
-    ) -> Result<(), GovernorError> {
-        color.insert(node, 1);
-        if let Some(parents) = self.sub_group_of.get(node) {
-            for parent in parents {
-                match color.get(parent).copied().unwrap_or(0) {
-                    1 => return Err(GovernorError::SubGroupCycle(parent.clone())),
-                    0 => self.dfs_cycle(parent, color)?,
-                    _ => {}
+        for gid in self.groups.keys() {
+            if color.get(gid).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            color.insert(gid, 1);
+            stack.push((gid, self.sub_group_of.get(gid).map(|s| s.iter())));
+
+            while let Some((node, iter_opt)) = stack.last_mut() {
+                let next_parent = iter_opt.as_mut().and_then(|it| it.next());
+                match next_parent {
+                    Some(parent) => match color.get(parent).copied().unwrap_or(0) {
+                        1 => return Err(GovernorError::SubGroupCycle(parent.clone())),
+                        0 => {
+                            color.insert(parent, 1);
+                            stack.push((parent, self.sub_group_of.get(parent).map(|s| s.iter())));
+                        }
+                        _ => {}
+                    },
+                    None => {
+                        let finished = *node;
+                        stack.pop();
+                        color.insert(finished, 2);
+                    }
                 }
             }
         }
-        color.insert(node, 2);
         Ok(())
     }
 

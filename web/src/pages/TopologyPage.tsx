@@ -55,6 +55,7 @@ const MINIMAP_COLORS: Record<GroupKind | "virtual", string> = {
 export function TopologyPage() {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
+  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
   const topology = useGovernorStore((s) => s.topology);
   const setTopologyState = useGovernorStore((s) => s.setTopologyState);
   const selectedGroupId = useGovernorStore((s) => s.selectedGroupId);
@@ -66,6 +67,13 @@ export function TopologyPage() {
   const forceSimRef = useRef<LiveForceSimulation | null>(null);
   const hasFitOnceRef = useRef(false);
   const hasDraggedRef = useRef(false);
+  const jumpBlurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (jumpBlurTimerRef.current !== null) clearTimeout(jumpBlurTimerRef.current);
+    };
+  }, []);
 
   const [hasDraggedNodes, setHasDraggedNodes] = useState(false);
   const [layoutNonce, setLayoutNonce] = useState(0);
@@ -76,7 +84,7 @@ export function TopologyPage() {
   const cfg = { baseUrl: adminBaseUrl, token: adminToken };
 
   const orgQ = useQuery({
-    queryKey: ["orgSummary", adminBaseUrl, adminToken],
+    queryKey: ["orgSummary", adminBaseUrl, connectionEpoch],
     queryFn: ({ signal }) => fetchOrgSummary(cfg, signal),
     retry: false,
   });
@@ -676,8 +684,20 @@ export function TopologyPage() {
             <input
               type="text"
               value={groupJumpQuery}
-              onFocus={() => setJumpDropdownOpen(true)}
-              onBlur={() => setTimeout(() => setJumpDropdownOpen(false), 160)}
+              onFocus={() => {
+                if (jumpBlurTimerRef.current !== null) {
+                  clearTimeout(jumpBlurTimerRef.current);
+                  jumpBlurTimerRef.current = null;
+                }
+                setJumpDropdownOpen(true);
+              }}
+              onBlur={() => {
+                if (jumpBlurTimerRef.current !== null) clearTimeout(jumpBlurTimerRef.current);
+                jumpBlurTimerRef.current = setTimeout(() => {
+                  jumpBlurTimerRef.current = null;
+                  setJumpDropdownOpen(false);
+                }, 160);
+              }}
               onChange={(e) => {
                 setGroupJumpQuery(e.target.value);
                 setJumpDropdownOpen(true);

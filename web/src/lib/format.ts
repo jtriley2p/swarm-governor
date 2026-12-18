@@ -2,13 +2,22 @@ import type { AdminEventItem, EventKind } from "../api/types";
 
 export function shortHash(hex: string | null | undefined, head = 8, tail = 6): string {
   if (!hex) return "—";
-  if (hex.length <= head + tail + 3) return hex;
-  return `${hex.slice(0, head)}…${hex.slice(-tail)}`;
+  const safeHead = Math.max(0, Math.floor(head));
+  const safeTail = Math.max(0, Math.floor(tail));
+  if (safeTail === 0) {
+    if (hex.length <= safeHead + 1) return hex;
+    return `${hex.slice(0, safeHead)}…`;
+  }
+  if (hex.length <= safeHead + safeTail + 3) return hex;
+  return `${hex.slice(0, safeHead)}…${hex.slice(-safeTail)}`;
 }
 
 export function formatUnixTs(unixSecs: number | null | undefined): string {
-  if (!unixSecs) return "—";
+  if (unixSecs === null || unixSecs === undefined || !Number.isFinite(unixSecs) || unixSecs <= 0) {
+    return "—";
+  }
   const d = new Date(unixSecs * 1000);
+  if (Number.isNaN(d.getTime())) return "—";
   return d.toLocaleTimeString(undefined, {
     hour12: false,
     hour: "2-digit",
@@ -18,18 +27,62 @@ export function formatUnixTs(unixSecs: number | null | undefined): string {
 }
 
 export function formatUnixDateTime(unixSecs: number | null | undefined): string {
-  if (!unixSecs) return "—";
+  if (unixSecs === null || unixSecs === undefined || !Number.isFinite(unixSecs) || unixSecs <= 0) {
+    return "—";
+  }
   const d = new Date(unixSecs * 1000);
+  if (Number.isNaN(d.getTime())) return "—";
   return d.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "Z");
 }
 
 export function formatCountdown(remainingSecs: number): string {
-  if (remainingSecs <= 0) return "00:00";
-  const hrs = Math.floor(remainingSecs / 3600);
-  const mins = Math.floor((remainingSecs % 3600) / 60);
-  const secs = Math.floor(remainingSecs % 60);
+  if (!Number.isFinite(remainingSecs) || remainingSecs <= 0) return "00:00";
+  const total = Math.floor(remainingSecs);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+/**
+ * Computes `server_time - local_time_at_fetch` in whole seconds using TanStack Query's
+ * `dataUpdatedAt` timestamp so cached query age does not skew countdowns.
+ */
+export function computeClockOffsetSecs(
+  serverTime: number | null | undefined,
+  dataUpdatedAtMs: number,
+): number {
+  if (
+    serverTime === null ||
+    serverTime === undefined ||
+    !Number.isFinite(serverTime) ||
+    !Number.isFinite(dataUpdatedAtMs) ||
+    dataUpdatedAtMs <= 0
+  ) {
+    return 0;
+  }
+  return serverTime - Math.floor(dataUpdatedAtMs / 1000);
+}
+
+/**
+ * Safely extracts a vote choice label from an untyped event `payload.value`.
+ */
+export function formatVoteChoice(val: unknown, fallback = ""): string {
+  if (val !== null && typeof val === "object" && "choice" in val) {
+    return String((val as { choice?: unknown }).choice);
+  }
+  if (typeof val === "string") {
+    return val;
+  }
+  if (val === undefined || val === null) {
+    return fallback;
+  }
+  try {
+    return JSON.stringify(val) ?? fallback;
+  } catch {
+    return String(val);
+  }
 }
 
 export function formatEventKindBadge(kind: EventKind): {
@@ -66,8 +119,7 @@ export function summarizeEventPayload(ev: AdminEventItem): string {
     case "proposal":
       return `action=${String(p.action_type ?? "?")}`;
     case "vote": {
-      const val = p.value as Record<string, unknown> | undefined;
-      const choice = val && "choice" in val ? String(val.choice) : JSON.stringify(val ?? "");
+      const choice = formatVoteChoice(p.value, "");
       return `${String(p.proposal_id ?? "")} → ${choice}${p.reason ? ` ("${String(p.reason).slice(0, 48)}")` : ""}`;
     }
     case "escalate":

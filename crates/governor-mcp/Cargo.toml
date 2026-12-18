@@ -45,6 +45,9 @@ tracing-subscriber.workspace = true
 url.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = { workspace = true, features = ["async_tokio"] }
 governor-core = { path = "../governor-core", features = ["test-utils"] }

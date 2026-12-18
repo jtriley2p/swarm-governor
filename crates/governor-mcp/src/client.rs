@@ -20,7 +20,10 @@ use serde_json::{Value as JsonValue, json};
 use tokio::sync::Mutex;
 
 use crate::error::{McpError, McpResult};
-use crate::keys::{AgentCheckpointHeader, KeyBackend, decode_hash32, session_auth_signing_bytes};
+use crate::keys::{
+    AgentCheckpointHeader, KeyBackend, RevocationReceipt, decode_hash32,
+    session_auth_signing_bytes,
+};
 use crate::mcp::{
     ChallengeRequest, ChallengeResponse, ERR_AUTH_REQUIRED, ERR_FORBIDDEN,
     ERR_REHANDSHAKE_REQUIRED, HEADER_CHECKPOINT, HEADER_CHECKPOINT_ID, JsonRpcRequest,
@@ -29,6 +32,57 @@ use crate::mcp::{
 };
 
 type ExpelledHook = Arc<dyn Fn(&AgentId) + Send + Sync>;
+
+/// Hard upper bound on upstream HTTP response body bytes buffered by `SigningClient`.
+/// Prevents a malicious or MITM upstream server from OOM-killing `governor signer`.
+pub const MAX_UPSTREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_PREVIEW_BYTES: usize = 512;
+
+async fn read_bounded_http_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> McpResult<Vec<u8>> {
+    if let Some(content_len) = resp.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(McpError::Protocol(format!(
+            "{label} response exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| McpError::Protocol(format!("failed reading {label} response body: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(McpError::Protocol(format!(
+                "{label} response exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn truncate_error_preview(bytes: &[u8]) -> String {
+    let slice = if bytes.len() > MAX_ERROR_PREVIEW_BYTES {
+        &bytes[..MAX_ERROR_PREVIEW_BYTES]
+    } else {
+        bytes
+    };
+    let mut out = String::from_utf8_lossy(slice).into_owned();
+    if bytes.len() > MAX_ERROR_PREVIEW_BYTES {
+        out.push_str("...[truncated]");
+    }
+    out
+}
 
 struct ClientInner {
     session_token: Option<String>,
@@ -56,6 +110,7 @@ impl SigningClient {
         key_backend: Arc<dyn KeyBackend>,
     ) -> McpResult<Self> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| McpError::Protocol(format!("failed building HTTP client: {e}")))?;
@@ -103,7 +158,56 @@ impl SigningClient {
         self.authenticate_locked(&mut guard).await
     }
 
+    /// Verify that an HTTP/JSON-RPC expulsion claim carries a cryptographically valid
+    /// server-signed [`RevocationReceipt`] bound to `self.agent_id` (and current pubkey if still
+    /// present in `self.keys`) before allowing destructive key zeroization.
+    fn verify_revocation_receipt_value(&self, val: &JsonValue) -> bool {
+        let receipt_val = val
+            .get("revocation_receipt")
+            .or_else(|| {
+                val.get("error")
+                    .and_then(|e| e.get("data"))
+                    .and_then(|d| d.get("revocation_receipt"))
+            });
+        let Some(receipt_val) = receipt_val else {
+            return false;
+        };
+        let Ok(receipt) = serde_json::from_value::<RevocationReceipt>(receipt_val.clone()) else {
+            return false;
+        };
+        if receipt.agent_id != self.agent_id {
+            return false;
+        }
+        if let Ok(seed) = self.key_backend.get_agent_key(&self.agent_id) {
+            let current_pk = seed.public_key();
+            if receipt.pubkey_alg != current_pk.alg()
+                || receipt.pubkey_hex != hex::encode(current_pk.as_bytes())
+            {
+                return false;
+            }
+        }
+        receipt.verify(&self.pinned_server_pubkey).is_ok()
+    }
+
+    fn verify_expelled_body(&self, body: &str) -> bool {
+        let Ok(val) = serde_json::from_str::<JsonValue>(body) else {
+            return false;
+        };
+        is_structured_expelled_value(&val) && self.verify_revocation_receipt_value(&val)
+    }
+
+    fn verify_expelled_jsonrpc(&self, resp: &JsonRpcResponse) -> bool {
+        if !resp.is_expelled() {
+            return false;
+        }
+        let Some(data) = resp.error.as_ref().and_then(|e| e.data.as_ref()) else {
+            return false;
+        };
+        self.verify_revocation_receipt_value(data)
+    }
+
     async fn decode_http_json<T: DeserializeOwned>(
+        &self,
         resp: reqwest::Response,
         label: &str,
     ) -> McpResult<T> {
@@ -113,16 +217,29 @@ impl SigningClient {
                 "session requires re-handshake".into(),
             ));
         }
+        let body_bytes = read_bounded_http_body(resp, MAX_UPSTREAM_RESPONSE_BYTES, label).await?;
         if status == reqwest::StatusCode::FORBIDDEN {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(McpError::Forbidden(format!("{label} forbidden: {txt}")));
+            let txt = String::from_utf8_lossy(&body_bytes);
+            let preview = truncate_error_preview(&body_bytes);
+            if self.verify_expelled_body(&txt) {
+                return Err(McpError::Expelled(format!("{label} forbidden: {preview}")));
+            }
+            if is_structured_expelled_body(&txt) {
+                tracing::warn!(
+                    agent_id = %self.agent_id,
+                    label,
+                    "ignoring unverified expelled claim without valid server-signed RevocationReceipt"
+                );
+            }
+            return Err(McpError::Forbidden(format!("{label} forbidden: {preview}")));
         }
         if !status.is_success() {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(McpError::Auth(format!("{label} rejected ({status}): {txt}")));
+            let preview = truncate_error_preview(&body_bytes);
+            return Err(McpError::Auth(format!(
+                "{label} rejected ({status}): {preview}"
+            )));
         }
-        resp.json()
-            .await
+        serde_json::from_slice(&body_bytes)
             .map_err(|e| McpError::Protocol(format!("invalid {label} response: {e}")))
     }
 
@@ -144,7 +261,7 @@ impl SigningClient {
             .send()
             .await
             .map_err(|e| McpError::Protocol(format!("{label} request failed: {e}")))?;
-        Self::decode_http_json(resp, label).await
+        self.decode_http_json(resp, label).await
     }
 
     async fn get_json<Resp: DeserializeOwned>(
@@ -160,7 +277,7 @@ impl SigningClient {
             .send()
             .await
             .map_err(|e| McpError::Protocol(format!("{label} request failed: {e}")))?;
-        Self::decode_http_json(resp, label).await
+        self.decode_http_json(resp, label).await
     }
 
     async fn authenticate_locked(&self, inner: &mut ClientInner) -> McpResult<()> {
@@ -199,7 +316,10 @@ impl SigningClient {
 
         // 4. Verify server's compact agent checkpoint header locally against pinned `server_pubkey`
         //    and enforce monotonicity against any previously verified checkpoint.
-        verified.agent_checkpoint.verify(&self.pinned_server_pubkey)?;
+        verified
+            .agent_checkpoint
+            .verify(&self.pinned_server_pubkey)
+            .map_err(|e| McpError::CheckpointInvalid(e.to_string()))?;
         validate_checkpoint_monotonicity(
             inner.verified_checkpoint.as_ref(),
             &verified.agent_checkpoint,
@@ -270,18 +390,30 @@ impl SigningClient {
 
             return match outcome {
                 Ok((resp, _)) => {
-                    if resp.is_expelled() {
+                    if self.verify_expelled_jsonrpc(&resp) {
                         guard.session_token = None;
                         drop(guard);
                         self.trigger_expelled_hook();
+                    } else if resp.is_expelled() {
+                        tracing::warn!(
+                            agent_id = %self.agent_id,
+                            "ignoring unverified JSON-RPC expelled claim without valid server-signed RevocationReceipt"
+                        );
+                        guard.session_token = None;
                     }
                     resp
                 }
-                Err(McpError::Forbidden(msg)) => {
+                Err(McpError::Expelled(msg)) => {
                     guard.session_token = None;
                     drop(guard);
                     self.trigger_expelled_hook();
                     JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, Some(json!({ "expelled": true })))
+                }
+                Err(McpError::Forbidden(msg)) => {
+                    JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, None)
+                }
+                Err(McpError::CheckpointInvalid(msg)) => {
+                    JsonRpcResponse::err(id, -32000, msg, None)
                 }
                 Err(e) => JsonRpcResponse::err(id, -32000, e.to_string(), None),
             };
@@ -292,10 +424,12 @@ impl SigningClient {
 
     fn auth_err_response(&self, id: JsonValue, err: McpError) -> JsonRpcResponse {
         match err {
-            McpError::Forbidden(msg) => {
+            McpError::Expelled(msg) => {
                 self.trigger_expelled_hook();
                 JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, Some(json!({ "expelled": true })))
             }
+            McpError::Forbidden(msg) => JsonRpcResponse::err(id, ERR_FORBIDDEN, msg, None),
+            McpError::CheckpointInvalid(msg) => JsonRpcResponse::err(id, -32000, msg, None),
             other => JsonRpcResponse::err(id, ERR_AUTH_REQUIRED, other.to_string(), None),
         }
     }
@@ -346,10 +480,15 @@ impl SigningClient {
                         _ => unreachable!(),
                     };
 
+                    let next_nonce = inner.last_nonce.checked_add(1).ok_or_else(|| {
+                        McpError::Protocol(
+                            "agent author_nonce overflow (reached u64::MAX)".into(),
+                        )
+                    })?;
                     let seed = self.key_backend.get_agent_key(&self.agent_id)?;
                     let mut cmd = SignedCommand {
                         author: EventAuthor::Agent(self.agent_id.clone()),
-                        author_nonce: inner.last_nonce + 1,
+                        author_nonce: next_nonce,
                         recent_checkpoint: cp_hash,
                         kind,
                         payload: CanonicalBytes(payload_cbor),
@@ -385,23 +524,67 @@ impl SigningClient {
             .map_err(|e| McpError::Protocol(format!("MCP HTTP call failed: {e}")))?;
 
         // Locally verify any updated signed `AgentCheckpointHeader` piggybacked on the response,
-        // enforcing strict checkpoint monotonicity against rollback/replay.
+        // enforcing strict checkpoint monotonicity against rollback/replay. Failures return
+        // `CheckpointInvalid` (never `Auth`) so mutations are never retried/duplicated.
+        let status = http_resp.status();
         let mut checkpoint_updated = false;
         if let Some(raw_hdr) = http_resp.headers().get(HEADER_CHECKPOINT) {
             let encoded = raw_hdr.to_str().map_err(|e| {
-                McpError::Protocol(format!("non-ASCII {HEADER_CHECKPOINT} header: {e}"))
+                McpError::CheckpointInvalid(format!("non-ASCII {HEADER_CHECKPOINT} header: {e}"))
             })?;
-            let cp = AgentCheckpointHeader::decode_header_value(encoded)?;
-            cp.verify(&self.pinned_server_pubkey)?;
+            let cp = AgentCheckpointHeader::decode_header_value(encoded)
+                .map_err(|e| McpError::CheckpointInvalid(e.to_string()))?;
+            cp.verify(&self.pinned_server_pubkey)
+                .map_err(|e| McpError::CheckpointInvalid(e.to_string()))?;
             validate_checkpoint_monotonicity(inner.verified_checkpoint.as_ref(), &cp)?;
             inner.verified_checkpoint = Some(cp);
             checkpoint_updated = true;
         }
 
-        let mut rpc_resp: JsonRpcResponse = http_resp
-            .json()
-            .await
-            .map_err(|e| McpError::Protocol(format!("invalid JSON-RPC response: {e}")))?;
+        let body_bytes =
+            read_bounded_http_body(http_resp, MAX_UPSTREAM_RESPONSE_BYTES, "MCP").await?;
+
+        let mut rpc_resp: JsonRpcResponse = match serde_json::from_slice(&body_bytes) {
+            Ok(parsed) => parsed,
+            Err(parse_err) => {
+                let full_text = String::from_utf8_lossy(&body_bytes);
+                let preview = truncate_error_preview(&body_bytes);
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(McpError::Auth(format!(
+                        "MCP HTTP 401 unauthorized: {preview}"
+                    )));
+                }
+                if status == reqwest::StatusCode::CONFLICT {
+                    return Err(McpError::RehandshakeRequired(format!(
+                        "MCP HTTP 409 re-handshake required: {preview}"
+                    )));
+                }
+                if status == reqwest::StatusCode::FORBIDDEN {
+                    if self.verify_expelled_body(&full_text) {
+                        return Err(McpError::Expelled(format!(
+                            "MCP HTTP 403 expelled: {preview}"
+                        )));
+                    }
+                    if is_structured_expelled_body(&full_text) {
+                        tracing::warn!(
+                            agent_id = %self.agent_id,
+                            "ignoring unverified MCP HTTP 403 expelled claim without valid server-signed RevocationReceipt"
+                        );
+                    }
+                    return Err(McpError::Forbidden(format!(
+                        "MCP HTTP 403 forbidden: {preview}"
+                    )));
+                }
+                if !status.is_success() {
+                    return Err(McpError::Protocol(format!(
+                        "MCP HTTP error ({status}): {preview}"
+                    )));
+                }
+                return Err(McpError::Protocol(format!(
+                    "invalid JSON-RPC response: {parse_err}"
+                )));
+            }
+        };
 
         // Advance sequential nonce ONLY when a mutation succeeded (validation-rejected commands
         // are never logged and do not advance `last_nonce`, §6.1).
@@ -414,7 +597,9 @@ impl SigningClient {
                     .and_then(JsonValue::as_bool)
                     != Some(true);
             if committed {
-                inner.last_nonce += 1;
+                inner.last_nonce = inner.last_nonce.checked_add(1).ok_or_else(|| {
+                    McpError::Protocol("agent author_nonce overflow (reached u64::MAX)".into())
+                })?;
             } else if !(checkpoint_updated && is_stale_checkpoint_error(&rpc_resp))
                 && rpc_resp.error.as_ref().is_none_or(|e| {
                     e.code != ERR_REHANDSHAKE_REQUIRED && e.code != ERR_AUTH_REQUIRED
@@ -512,22 +697,41 @@ impl SigningClient {
     }
 }
 
+fn is_structured_expelled_value(val: &JsonValue) -> bool {
+    val.get("expelled").and_then(JsonValue::as_bool) == Some(true)
+        || val
+            .get("error")
+            .and_then(|e| e.get("data"))
+            .and_then(|d| d.get("expelled"))
+            .and_then(JsonValue::as_bool)
+            == Some(true)
+}
+
+fn is_structured_expelled_body(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<JsonValue>(body) else {
+        return false;
+    };
+    is_structured_expelled_value(&val)
+}
+
 fn validate_checkpoint_monotonicity(
     prev: Option<&AgentCheckpointHeader>,
     next: &AgentCheckpointHeader,
 ) -> McpResult<()> {
     if let Some(prev) = prev {
         if next.checkpoint_id < prev.checkpoint_id || next.timestamp < prev.timestamp {
-            return Err(McpError::Auth(format!(
+            return Err(McpError::CheckpointInvalid(format!(
                 "non-monotonic server checkpoint rollback rejected (prev id={} ts={}, got id={} ts={})",
                 prev.checkpoint_id, prev.timestamp, next.checkpoint_id, next.timestamp
             )));
         }
         if next.checkpoint_id == prev.checkpoint_id
-            && (next.checkpoint_hash_hex != prev.checkpoint_hash_hex
+            && (!next
+                .checkpoint_hash_hex
+                .eq_ignore_ascii_case(&prev.checkpoint_hash_hex)
                 || next.timestamp != prev.timestamp)
         {
-            return Err(McpError::Auth(format!(
+            return Err(McpError::CheckpointInvalid(format!(
                 "conflicting server checkpoint header for checkpoint_id {}",
                 next.checkpoint_id
             )));

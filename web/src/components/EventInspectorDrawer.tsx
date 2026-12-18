@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchEvents } from "../api/client";
 import type { AdminEventItem } from "../api/types";
@@ -16,11 +16,30 @@ type InspectorTab = "json" | "cbor" | "crypto";
 export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDrawerProps) {
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const adminToken = useGovernorStore((s) => s.adminToken);
+  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
   const selectedSeq = useGovernorStore((s) => s.selectedEventSeq);
   const [tab, setTab] = useState<InspectorTab>("json");
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const seq = eventSummary?.seq ?? selectedSeq;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedField(null);
+  }, [seq]);
 
   useEffect(() => {
     if (seq === null) return;
@@ -32,7 +51,7 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
   }, [seq, onClose]);
 
   const fullEventQuery = useQuery({
-    queryKey: ["eventDetail", adminBaseUrl, adminToken, seq],
+    queryKey: ["eventDetail", adminBaseUrl, connectionEpoch, seq],
     queryFn: ({ signal }) =>
       fetchEvents(
         { baseUrl: adminBaseUrl, token: adminToken },
@@ -41,6 +60,7 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
       ),
     enabled: seq !== null,
     staleTime: Infinity,
+    retry: false,
   });
 
   if (seq === null) return null;
@@ -52,7 +72,11 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
     try {
       await navigator.clipboard.writeText(text);
       setCopiedField(label);
-      setTimeout(() => setCopiedField(null), 1500);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedField(null);
+      }, 1500);
     } catch {
       // clipboard unavailable
     }
@@ -123,9 +147,36 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-[var(--component-card-padding)]">
           {!ev ? (
-            <div className="py-[var(--space-6)]">
-              <FlintLoader label={`Loading event #${seq}`} />
-            </div>
+            fullEventQuery.isError ? (
+              <div className="flex flex-wrap items-center justify-between gap-[var(--space-3)] border-2 border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)] p-[var(--space-4)]">
+                <div className="flex items-center gap-[var(--space-2)] text-[var(--color-status-danger)]">
+                  <FlintIcon role="error" size={16} />
+                  <span className="flint-small text-[var(--color-text-default)]">
+                    {fullEventQuery.error instanceof Error
+                      ? fullEventQuery.error.message
+                      : `Failed to load event #${seq}.`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void fullEventQuery.refetch()}
+                  className="flint-btn-secondary flint-btn-sm"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : fullEventQuery.isPending || fullEventQuery.isFetching ? (
+              <div className="py-[var(--space-6)]">
+                <FlintLoader label={`Loading event #${seq}`} />
+              </div>
+            ) : (
+              <div className="flint-sunken border-2 border-[var(--color-border-default)] p-[var(--space-4)]">
+                <div className="flint-small text-[var(--color-text-muted)]">
+                  Event <span className="flint-code text-[var(--color-text-default)]">#{seq}</span>{" "}
+                  was not found in the ledger.
+                </div>
+              </div>
+            )
           ) : (
             <div className="flex flex-col gap-[var(--component-card-gap)]">
               {/* Envelope Metadata Grid */}
@@ -288,7 +339,7 @@ export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDr
                       </div>
                       <pre className="flint-code-block max-h-48 overflow-auto break-all !whitespace-pre-wrap p-[var(--space-3)] text-[var(--color-text-muted)]">
                         {ev.signature.hex ??
-                          `${shortHash(ev.signature.hex_prefix, 24, 0)}... (loading)`}
+                          `${shortHash(ev.signature.hex_prefix, 24, 0)} (loading)`}
                       </pre>
                     </div>
                   </div>

@@ -24,8 +24,8 @@ pub mod types;
 pub mod voting;
 
 pub use canonical::{
-    CanonicalValue, PluginSpec, blake3_hash, canonical_hash, from_canonical_cbor, from_cbor,
-    to_canonical_cbor,
+    CanonicalValue, MAX_CBOR_DEPTH, PluginSpec, blake3_hash, canonical_hash, from_canonical_cbor,
+    from_cbor, to_canonical_cbor,
 };
 pub use constitution::{
     ActionOverrides, ActionSpec, CONSTITUTION_VERSION, Constitution, ConstitutionDefaults,
@@ -61,7 +61,7 @@ pub use types::{
     SignedCommand, SubPolicyId, TypedParams, TypedValue, ZERO_HASH,
 };
 pub use voting::{
-    FAILURE_COMPOUND_NOT_MET, FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS, FailureOutcome, IndexedLeaf,
-    LeafPolicy, MAX_POLICY_COMPOUND_DEPTH, Policy, PolicyOutcome, VoterTarget,
-    evaluate_policy_tree,
+    FAILURE_COMPOUND_NOT_MET, FAILURE_EXECUTION_FAILED, FAILURE_INSUFFICIENT_ELIGIBLE_VOTERS,
+    FailureOutcome, IndexedLeaf, LeafPolicy, MAX_POLICY_COMPOUND_DEPTH, Policy, PolicyOutcome,
+    VoterTarget, evaluate_policy_tree,
 };

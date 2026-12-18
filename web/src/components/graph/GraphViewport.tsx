@@ -364,6 +364,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         const p = targetPositionsRef.current.get(id) ?? positionsRef.current.get(id);
         if (!el || !p) return;
         const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
         const k = Math.max(Math.min(zoomTransformRef.current.k, 1.1), 0.85);
         const cx = p.x + p.width / 2;
         const cy = p.y + p.height / 2;
@@ -475,6 +476,13 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       const el = containerRef.current;
       if (!el) return;
 
+      const cancelZoomAnimation = () => {
+        if (zoomAnimFrameRef.current !== null) {
+          cancelAnimationFrame(zoomAnimFrameRef.current);
+          zoomAnimFrameRef.current = null;
+        }
+      };
+
       const zb = zoom<HTMLDivElement, unknown>()
         .scaleExtent([MIN_ZOOM, MAX_ZOOM])
         .clickDistance(5)
@@ -486,7 +494,11 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
           if ("button" in event && (event as MouseEvent).button !== 0) return false;
           return true;
         })
+        .on("start", (event) => {
+          if (event.sourceEvent) cancelZoomAnimation();
+        })
         .on("zoom", (event) => {
+          if (event.sourceEvent) cancelZoomAnimation();
           applyZoomTransformToDom(event.transform as ZoomTransform);
         });
 
@@ -579,8 +591,8 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       [onDragStart, onDragMove, syncDomPositions],
     );
 
-    const handleNodePointerUp = useCallback(
-      (id: string, e: ReactPointerEvent<HTMLDivElement>) => {
+    const finishNodePointer = useCallback(
+      (id: string, e: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
         const drag = dragStateRef.current;
         if (!drag || drag.id !== id || drag.pointerId !== e.pointerId) return;
         dragStateRef.current = null;
@@ -590,11 +602,11 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         }
         e.currentTarget.style.cursor = "";
 
-        if (!drag.moved) {
-          onNodeClick?.(id);
-        } else {
+        if (drag.moved) {
           const cur = positionsRef.current.get(id);
           onDragEnd?.(id, cur?.x ?? drag.startNodeX, cur?.y ?? drag.startNodeY);
+        } else if (!cancelled) {
+          onNodeClick?.(id);
         }
       },
       [onNodeClick, onDragEnd],
@@ -605,6 +617,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         const el = containerRef.current;
         if (!el) return;
         const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
         const t = zoomTransformRef.current;
         const nextK = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, t.k * factor));
         const cx = rect.width / 2;
@@ -676,8 +689,8 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
               }}
               onPointerDown={(e) => handleNodePointerDown(node.id, e)}
               onPointerMove={(e) => handleNodePointerMove(node.id, e)}
-              onPointerUp={(e) => handleNodePointerUp(node.id, e)}
-              onPointerCancel={(e) => handleNodePointerUp(node.id, e)}
+              onPointerUp={(e) => finishNodePointer(node.id, e, false)}
+              onPointerCancel={(e) => finishNodePointer(node.id, e, true)}
               style={{
                 width: node.width,
                 height: node.height,
@@ -788,8 +801,8 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
               }}
               onPointerDown={(e) => handleNodePointerDown(node.id, e)}
               onPointerMove={(e) => handleNodePointerMove(node.id, e)}
-              onPointerUp={(e) => handleNodePointerUp(node.id, e)}
-              onPointerCancel={(e) => handleNodePointerUp(node.id, e)}
+              onPointerUp={(e) => finishNodePointer(node.id, e, false)}
+              onPointerCancel={(e) => finishNodePointer(node.id, e, true)}
               style={{ width: node.width, height: node.height, touchAction: "none", zIndex: 12 }}
               className="absolute left-0 top-0 cursor-grab will-change-transform"
             >

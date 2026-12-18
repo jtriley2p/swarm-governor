@@ -212,6 +212,7 @@ async fn spawn_test_server() -> (TempDir, Arc<GovernorRuntime>, FileKeyBackend, 
             admin_token: Some(ADMIN_TOKEN.to_owned()),
             cors_origins: Vec::new(),
             ui_dir: None,
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

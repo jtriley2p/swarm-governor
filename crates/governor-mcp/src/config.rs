@@ -3,8 +3,7 @@
 //! workspace bootstrapper (`governor init` / `governor up`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use governor_core::payloads::GenesisPayload;
@@ -19,12 +18,13 @@ use governor_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
+use zeroize::Zeroizing;
 
 use crate::error::{McpError, McpResult};
 use crate::keys::{
     ALG_ECDSA_P384, ALG_ML_DSA_65, ALG_SLH_DSA, EcdsaP384Seed, FileKeyBackend, KeyBackend,
     MlDsa65Seed, SigningKeySeed, SlhDsaSeed, format_server_pubkey_file, normalize_alg_name,
-    parse_public_key, random_bytes,
+    parse_public_key, random_bytes, write_atomic_restricted,
 };
 use crate::store::EventStore;
 
@@ -78,11 +78,28 @@ pub struct InitSummary {
 }
 
 /// Research-mode manifest entry mapping an agent to its socket path & opaque bearer token.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ResearchAgentEntry {
     pub agent_id: AgentId,
     pub socket_path: PathBuf,
     pub bearer_token: String,
+}
+
+impl std::fmt::Debug for ResearchAgentEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResearchAgentEntry")
+            .field("agent_id", &self.agent_id)
+            .field("socket_path", &self.socket_path)
+            .field("bearer_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ResearchAgentEntry {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.bearer_token.zeroize();
+    }
 }
 
 /// Research-mode manifest written by `governor init` for `governor signer`.
@@ -242,21 +259,7 @@ fn validate_safe_id(kind: &str, id: &str) -> McpResult<()> {
 }
 
 fn write_restricted_file(path: &Path, bytes: &[u8]) -> McpResult<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    write_atomic_restricted(path, bytes, false)
 }
 
 #[derive(Default, Deserialize)]
@@ -394,21 +397,25 @@ struct RawWeightedChild {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawParamFieldDetailed {
+    #[serde(rename = "type")]
+    ty: String,
+    #[serde(default = "default_true")]
+    required: bool,
+    max_bytes: Option<usize>,
+    max_items: Option<usize>,
+    max_item_bytes: Option<usize>,
+    min: Option<u64>,
+    max: Option<u64>,
+    variants: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum RawParamField {
     Shorthand(String),
-    Detailed {
-        #[serde(rename = "type")]
-        ty: String,
-        #[serde(default = "default_true")]
-        required: bool,
-        max_bytes: Option<usize>,
-        max_items: Option<usize>,
-        max_item_bytes: Option<usize>,
-        min: Option<u64>,
-        max: Option<u64>,
-        variants: Option<Vec<String>>,
-    },
+    Detailed(RawParamFieldDetailed),
 }
 
 // ---------------------------------------------------------------------------
@@ -509,7 +516,7 @@ fn compile_param_field(raw: RawParamField, field_name: &str) -> McpResult<ParamF
                 (s.to_owned(), true, ParamTypeBounds::default())
             }
         }
-        RawParamField::Detailed {
+        RawParamField::Detailed(RawParamFieldDetailed {
             ty,
             required,
             max_bytes,
@@ -518,7 +525,7 @@ fn compile_param_field(raw: RawParamField, field_name: &str) -> McpResult<ParamF
             min,
             max,
             variants,
-        } => (
+        }) => (
             ty,
             required,
             ParamTypeBounds {
@@ -536,46 +543,212 @@ fn compile_param_field(raw: RawParamField, field_name: &str) -> McpResult<ParamF
     Ok(ParamFieldSpec { ty, required })
 }
 
+fn reject_inapplicable_bounds(
+    field_name: &str,
+    ty: &str,
+    checks: &[(&str, bool)],
+) -> McpResult<()> {
+    for &(bound_name, present) in checks {
+        if present {
+            return Err(McpError::Config(format!(
+                "bound `{bound_name}` is not applicable to `{ty}` param field `{field_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_param_type(s: &str, field_name: &str, b: ParamTypeBounds) -> McpResult<ParamType> {
     if let Some(inner) = s.strip_prefix("enum(").and_then(|x| x.strip_suffix(')')) {
-        let variants: Vec<String> = inner
-            .split(',')
-            .map(|p| p.trim().trim_matches('"').trim_matches('\'').to_owned())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if variants.is_empty() {
+        reject_inapplicable_bounds(
+            field_name,
+            "enum(...)",
+            &[
+                ("max_bytes", b.max_bytes.is_some()),
+                ("max_items", b.max_items.is_some()),
+                ("max_item_bytes", b.max_item_bytes.is_some()),
+                ("min", b.min.is_some()),
+                ("max", b.max.is_some()),
+                ("variants", b.variants.is_some()),
+            ],
+        )?;
+        if inner.trim().is_empty() {
             return Err(McpError::Config(format!(
-                "enum `{field_name}` must declare at least one variant"
+                "enum `{field_name}` must declare at least one non-empty variant"
             )));
+        }
+        let mut variants = Vec::new();
+        for part in inner.split(',') {
+            let v = part.trim().trim_matches('"').trim_matches('\'').trim();
+            if v.is_empty() {
+                return Err(McpError::Config(format!(
+                    "enum `{field_name}` contains an empty variant"
+                )));
+            }
+            variants.push(v.to_owned());
         }
         return Ok(ParamType::Enum { variants });
     }
     match s {
-        "string" => Ok(ParamType::String {
-            max_bytes: b.max_bytes,
-        }),
-        "list<string>" => Ok(ParamType::StringList {
-            max_items: b.max_items,
-            max_item_bytes: b.max_item_bytes,
-        }),
-        "bytes" => Ok(ParamType::Bytes {
-            max_bytes: b.max_bytes,
-        }),
-        "u64" => Ok(ParamType::U64 {
-            min: b.min,
-            max: b.max,
-        }),
-        "bool" => Ok(ParamType::Bool),
-        "AgentId" => Ok(ParamType::AgentId),
-        "list<AgentId>" => Ok(ParamType::AgentIdList {
-            max_items: b.max_items,
-        }),
-        "list<EvidenceRef>" => Ok(ParamType::EvidenceRefList),
-        "enum" => Ok(ParamType::Enum {
-            variants: b.variants.ok_or_else(|| {
+        "string" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "string",
+                &[
+                    ("max_items", b.max_items.is_some()),
+                    ("max_item_bytes", b.max_item_bytes.is_some()),
+                    ("min", b.min.is_some()),
+                    ("max", b.max.is_some()),
+                    ("variants", b.variants.is_some()),
+                ],
+            )?;
+            Ok(ParamType::String {
+                max_bytes: b.max_bytes,
+            })
+        }
+        "list<string>" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "list<string>",
+                &[
+                    ("max_bytes", b.max_bytes.is_some()),
+                    ("min", b.min.is_some()),
+                    ("max", b.max.is_some()),
+                    ("variants", b.variants.is_some()),
+                ],
+            )?;
+            Ok(ParamType::StringList {
+                max_items: b.max_items,
+                max_item_bytes: b.max_item_bytes,
+            })
+        }
+        "bytes" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "bytes",
+                &[
+                    ("max_items", b.max_items.is_some()),
+                    ("max_item_bytes", b.max_item_bytes.is_some()),
+                    ("min", b.min.is_some()),
+                    ("max", b.max.is_some()),
+                    ("variants", b.variants.is_some()),
+                ],
+            )?;
+            Ok(ParamType::Bytes {
+                max_bytes: b.max_bytes,
+            })
+        }
+        "u64" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "u64",
+                &[
+                    ("max_bytes", b.max_bytes.is_some()),
+                    ("max_items", b.max_items.is_some()),
+                    ("max_item_bytes", b.max_item_bytes.is_some()),
+                    ("variants", b.variants.is_some()),
+                ],
+            )?;
+            if let (Some(min), Some(max)) = (b.min, b.max)
+                && min > max
+            {
+                return Err(McpError::Config(format!(
+                    "u64 param field `{field_name}` has min ({min}) > max ({max})"
+                )));
+            }
+            Ok(ParamType::U64 {
+                min: b.min,
+                max: b.max,
+            })
+        }
+        "bool" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "bool",
+                &[
+                    ("max_bytes", b.max_bytes.is_some()),
+                    ("max_items", b.max_items.is_some()),
+                    ("max_item_bytes", b.max_item_bytes.is_some()),
+                    ("min", b.min.is_some()),
+                    ("max", b.max.is_some()),
+                    ("variants", b.variants.is_some()),
+                ],
+            )?;
+            Ok(ParamType::Bool)
+        }
+        "AgentId" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "AgentId",
+                &[
+                    ("max_bytes", b.max_bytes.is_some()),
+                    ("max_items", b.max_items.is_some()),
+                    ("max_item_bytes", b.max_item_bytes.is_some()),
+                    ("min", b.min.is_some()),
+                    ("max", b.max.is_some()),
+                    ("variants", b.variants.is_some()),
+                ],
+            )?;
+            Ok(ParamType::AgentId)
+        }
+        "list<AgentId>" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "list<AgentId>",
+                &[
+                    ("max_bytes", b.max_bytes.is_some()),
+                    ("max_item_bytes", b.max_item_bytes.is_some()),
+                    ("min", b.min.is_some()),
+                    ("max", b.max.is_some()),
+                    ("variants", b.variants.is_some()),
+                ],
+            )?;
+            Ok(ParamType::AgentIdList {
+                max_items: b.max_items,
+            })
+        }
+        "list<EvidenceRef>" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "list<EvidenceRef>",
+                &[
+                    ("max_bytes", b.max_bytes.is_some()),
+                    ("max_items", b.max_items.is_some()),
+                    ("max_item_bytes", b.max_item_bytes.is_some()),
+                    ("min", b.min.is_some()),
+                    ("max", b.max.is_some()),
+                    ("variants", b.variants.is_some()),
+                ],
+            )?;
+            Ok(ParamType::EvidenceRefList)
+        }
+        "enum" => {
+            reject_inapplicable_bounds(
+                field_name,
+                "enum",
+                &[
+                    ("max_bytes", b.max_bytes.is_some()),
+                    ("max_items", b.max_items.is_some()),
+                    ("max_item_bytes", b.max_item_bytes.is_some()),
+                    ("min", b.min.is_some()),
+                    ("max", b.max.is_some()),
+                ],
+            )?;
+            let variants = b.variants.ok_or_else(|| {
                 McpError::Config(format!("enum `{field_name}` missing `variants`"))
-            })?,
-        }),
+            })?;
+            if variants.is_empty() {
+                return Err(McpError::Config(format!(
+                    "enum `{field_name}` must declare at least one variant"
+                )));
+            }
+            if variants.iter().any(|v| v.trim().is_empty()) {
+                return Err(McpError::Config(format!(
+                    "enum `{field_name}` contains an empty variant"
+                )));
+            }
+            Ok(ParamType::Enum { variants })
+        }
         other => Err(McpError::Config(format!(
             "unsupported param type `{other}` on field `{field_name}`"
         ))),
@@ -642,14 +815,36 @@ fn parse_or_mint_key(
 // Top-Level Constitution v2 YAML Compiler
 // ---------------------------------------------------------------------------
 
-/// Compile a v2 `constitution.yaml` document using the plugins registered on `engine`,
-/// auto-minting any missing or `"auto"` PQC keypairs into `keys`, automatically populating
-/// `Constitution.plugin_manifest`, and running full [`GovernorEngine::validate_constitution`].
-pub fn parse_constitution_yaml(
+struct StagedConstitution {
+    constitution: Constitution,
+    staged_roots: Vec<(KeyId, SigningKeySeed)>,
+    staged_server_op: Option<SigningKeySeed>,
+    staged_server_cp: Option<SigningKeySeed>,
+    staged_agents: Vec<(AgentId, SigningKeySeed)>,
+}
+
+impl StagedConstitution {
+    fn commit_keys(self, keys: &dyn KeyBackend) -> McpResult<Constitution> {
+        for (kid, seed) in self.staged_roots {
+            keys.set_human_root_key(&kid, seed)?;
+        }
+        if let Some(seed) = self.staged_server_op {
+            keys.set_server_operational_key(seed)?;
+        }
+        if let Some(seed) = self.staged_server_cp {
+            keys.set_server_checkpoint_key(seed)?;
+        }
+        for (aid, seed) in self.staged_agents {
+            keys.set_agent_key(&aid, seed)?;
+        }
+        Ok(self.constitution)
+    }
+}
+
+fn compile_constitution_staged(
     yaml_str: &str,
-    keys: &dyn KeyBackend,
     engine: &GovernorEngine,
-) -> McpResult<(Constitution, KeyId)> {
+) -> McpResult<StagedConstitution> {
     let root_yaml: YamlValue = serde_yaml::from_str(yaml_str)?;
     // Step 1: Reject all IEEE-754 floats at the YAML boundary before deserializing.
     let root_cv = yaml_to_canonical_value(&root_yaml)?;
@@ -865,19 +1060,25 @@ pub fn parse_constitution_yaml(
     engine.populate_manifest(&mut constitution)?;
     engine.validate_constitution(&constitution)?;
 
-    // Commit staged keys only after full validation succeeds.
-    for (kid, seed) in staged_roots {
-        keys.set_human_root_key(&kid, seed)?;
-    }
-    if let Some(seed) = staged_server_op {
-        keys.set_server_operational_key(seed)?;
-    }
-    if let Some(seed) = staged_server_cp {
-        keys.set_server_checkpoint_key(seed)?;
-    }
-    for (aid, seed) in staged_agents {
-        keys.set_agent_key(&aid, seed)?;
-    }
+    Ok(StagedConstitution {
+        constitution,
+        staged_roots,
+        staged_server_op,
+        staged_server_cp,
+        staged_agents,
+    })
+}
+
+/// Compile a v2 `constitution.yaml` document using the plugins registered on `engine`,
+/// auto-minting any missing or `"auto"` PQC keypairs into `keys`, automatically populating
+/// `Constitution.plugin_manifest`, and running full [`GovernorEngine::validate_constitution`].
+pub fn parse_constitution_yaml(
+    yaml_str: &str,
+    keys: &dyn KeyBackend,
+    engine: &GovernorEngine,
+) -> McpResult<(Constitution, KeyId)> {
+    let staged = compile_constitution_staged(yaml_str, engine)?;
+    let constitution = staged.commit_keys(keys)?;
 
     // Prefer a HumanRoot key whose private key is locally available in `keys` for Genesis #0 signing.
     let primary_root = constitution
@@ -915,11 +1116,9 @@ pub fn init_workspace(
         ))
     })?;
 
-    fs::create_dir_all(data_dir)?;
     let keys_dir = data_dir.join("keys");
     let ledger_path = data_dir.join("ledger.db");
     let sockets_dir = data_dir.join("sockets");
-    fs::create_dir_all(&sockets_dir)?;
 
     if ledger_path.exists() {
         return Err(McpError::Config(format!(
@@ -928,17 +1127,44 @@ pub fn init_workspace(
         )));
     }
 
-    let key_backend = FileKeyBackend::new(&keys_dir)?;
-    let (constitution, primary_root_id) = parse_constitution_yaml(&yaml_str, &key_backend, engine)?;
+    // Compile and validate constitution completely in memory before touching disk.
+    let staged = compile_constitution_staged(&yaml_str, engine)?;
 
-    let root_seed = key_backend.get_human_root_key(&primary_root_id)?;
+    // Validate & locate the primary HumanRoot signing key (either newly staged or pre-provisioned
+    // externally on disk) BEFORE generating/writing any keys or files so missing/corrupt external
+    // root keys never leave orphan key files on disk.
+    let mut selected_root: Option<(KeyId, SigningKeySeed)> = None;
+    for (kid, expected_pk) in &staged.constitution.human_root_pubkeys {
+        if let Some((_, seed)) = staged.staged_roots.iter().find(|(k, _)| k == kid) {
+            selected_root = Some((kid.clone(), seed.clone()));
+            break;
+        }
+        if let Some(seed) = FileKeyBackend::read_human_root_key_if_present(&keys_dir, kid)? {
+            if seed.public_key() != *expected_pk {
+                return Err(McpError::Key(format!(
+                    "external human root key `{kid}` in `{}` does not match pubkey in constitution YAML",
+                    keys_dir.join("roots").display()
+                )));
+            }
+            selected_root = Some((kid.clone(), seed));
+            break;
+        }
+    }
+    let (primary_root_id, root_seed) = selected_root.ok_or_else(|| {
+        McpError::Key(format!(
+            "no human root signing key found in `{}` for configured external human_root_pubkeys",
+            keys_dir.join("roots").display()
+        ))
+    })?;
+
+    // Build and verify Genesis Event #0 in memory before writing any keys or files to disk.
     let mut genesis_cmd = SignedCommand {
-        author: EventAuthor::HumanRoot(primary_root_id.clone()),
+        author: EventAuthor::HumanRoot(primary_root_id),
         author_nonce: 0,
         recent_checkpoint: ZERO_HASH,
         kind: EventKind::Genesis,
         payload: CanonicalBytes(to_canonical_cbor(&GenesisPayload {
-            constitution: constitution.clone(),
+            constitution: staged.constitution.clone(),
         })?),
         author_sig: root_seed.empty_signature(),
     };
@@ -948,12 +1174,22 @@ pub fn init_workspace(
     let ev0 = engine.ingest(&uninit, genesis_cmd, genesis_timestamp, [0u8; 32])?;
     let _ = engine.apply_event(&uninit, &ev0)?;
 
+    engine
+        .validate_pubkey_for_role(
+            &staged.constitution.server_pubkey,
+            KeyRole::ServerOperational,
+        )
+        .map_err(|e| McpError::Config(format!("invalid server_pubkey: {e}")))?;
+
+    // All validation passed; now materialize workspace directories, keys, ledger, and manifests.
+    fs::create_dir_all(data_dir)?;
+    fs::create_dir_all(&sockets_dir)?;
+    let key_backend = FileKeyBackend::new(&keys_dir)?;
+    let constitution = staged.commit_keys(&key_backend)?;
+
     let store = EventStore::open(&ledger_path)?;
     let genesis_hash = store.append_event(&ev0)?;
 
-    engine
-        .validate_pubkey_for_role(&constitution.server_pubkey, KeyRole::ServerOperational)
-        .map_err(|e| McpError::Config(format!("invalid server_pubkey: {e}")))?;
     let server_pubkey_alg = constitution.server_pubkey.alg().to_owned();
     let server_pubkey_hex = hex::encode(constitution.server_pubkey.as_bytes());
     let server_pubkey_path = data_dir.join("server_pubkey.hex");
@@ -998,11 +1234,11 @@ pub fn init_workspace(
     // Emit research-mode manifest (per-agent Unix socket + opaque local bearer token).
     let mut research_agents = Vec::with_capacity(agent_ids.len());
     for aid in &agent_ids {
-        let tok_bytes = random_bytes::<24>()?;
+        let tok_bytes = Zeroizing::new(random_bytes::<24>()?);
         research_agents.push(ResearchAgentEntry {
             agent_id: aid.clone(),
             socket_path: sockets_dir.join(format!("{aid}.sock")),
-            bearer_token: hex::encode(tok_bytes),
+            bearer_token: hex::encode(&*tok_bytes),
         });
     }
     let manifest = ResearchManifest {
@@ -1014,10 +1250,8 @@ pub fn init_workspace(
         agents: research_agents,
     };
     let research_manifest_path = data_dir.join("research_manifest.json");
-    write_restricted_file(
-        &research_manifest_path,
-        &serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    let manifest_bytes = Zeroizing::new(serde_json::to_vec_pretty(&manifest)?);
+    write_restricted_file(&research_manifest_path, &manifest_bytes)?;
 
     Ok(InitSummary {
         data_dir: data_dir.to_path_buf(),

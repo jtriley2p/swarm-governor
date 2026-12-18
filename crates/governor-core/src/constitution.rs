@@ -307,10 +307,10 @@ impl Constitution {
             ));
         }
         if let Some(tr) = self.defaults.overrides.t_replace
-            && tr > i64::MAX as u64
+            && (tr == 0 || tr > i64::MAX as u64)
         {
             return Err(GovernorError::InvalidConstitution(
-                "defaults.t_replace must be <= i64::MAX".into(),
+                "defaults.t_replace must satisfy 0 < t_replace <= i64::MAX".into(),
             ));
         }
         let rate = self.escalation_rate_limit();
@@ -430,10 +430,10 @@ impl Constitution {
             )));
         }
         if let Some(tr) = spec.overrides.t_replace
-            && tr > i64::MAX as u64
+            && (tr == 0 || tr > i64::MAX as u64)
         {
             return Err(GovernorError::InvalidConstitution(format!(
-                "action `{action_type}` t_replace must be <= i64::MAX"
+                "action `{action_type}` t_replace must satisfy 0 < t_replace <= i64::MAX"
             )));
         }
 

@@ -24,7 +24,7 @@ use ml_dsa::{KeyExport, Keypair, MlDsa65, Seed, Signer as MlSigner, SigningKey a
 use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
 use serde::{Deserialize, Serialize};
 use slh_dsa::{Sha2_128s, SigningKey as SlhSigningKey};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{McpError, McpResult};
 
@@ -489,15 +489,80 @@ impl KeyBackend for InMemoryKeyBackend {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct KeyFileRecord {
     alg: String,
     seed_hex: String,
     pubkey_hex: String,
 }
 
+impl std::fmt::Debug for KeyFileRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyFileRecord")
+            .field("alg", &self.alg)
+            .field("seed_hex", &"[REDACTED]")
+            .field("pubkey_hex", &self.pubkey_hex)
+            .finish()
+    }
+}
+
+/// Atomically write secret bytes to `path` via a uniquely named sibling temp file created with
+/// `create_new(true)` (`0o600` on Unix), `sync_all()`, and `rename()`, cleaning up the temp file
+/// on any error. When `restrict_parent_dir` is true, ensures the parent directory is `0o700` on Unix.
+pub fn write_atomic_restricted(
+    path: &Path,
+    bytes: &[u8],
+    restrict_parent_dir: bool,
+) -> McpResult<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent_dir) = parent {
+        fs::create_dir_all(parent_dir)?;
+        #[cfg(unix)]
+        if restrict_parent_dir {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent_dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let nonce = hex::encode(random_bytes::<16>()?);
+    let tmp_name = format!(".{file_name}.{nonce}.tmp");
+    let tmp_path = match parent {
+        Some(parent_dir) => parent_dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 /// On-disk key store (`{dir}/agents/{id}.key.json`, `{dir}/server_op.key.json`,
-/// `{dir}/server_cp.key.json`, `{dir}/roots/{id}.key.json`) written with `0600` permissions on Unix.
+/// `{dir}/server_cp.key.json`, `{dir}/roots/{id}.key.json`) written atomically with `0600` permissions on Unix.
 #[derive(Debug, Clone)]
 pub struct FileKeyBackend {
     root_dir: PathBuf,
@@ -511,22 +576,110 @@ impl FileKeyBackend {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             }
         }
         Ok(Self { root_dir })
+    }
+
+    /// Read and validate an existing human root key from `root_dir` without creating any directories.
+    /// Returns `Ok(None)` if the key file does not exist.
+    pub(crate) fn read_human_root_key_if_present(
+        root_dir: &Path,
+        key_id: &KeyId,
+    ) -> McpResult<Option<SigningKeySeed>> {
+        let path = root_dir
+            .join("roots")
+            .join(Self::safe_filename(key_id.as_str())?);
+        if !path.exists() {
+            return Ok(None);
+        }
+        Self::read_root_or_checkpoint_seed(&path, "human root key").map(Some)
     }
 
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
     }
 
+    /// Overwrite with zeros, fsync, and remove an agent's on-disk key file (e.g. on `Expel`).
+    ///
+    /// Refuses to follow or overwrite symlinks (preventing arbitrary-file zeroization via symlink
+    /// swap or pre-populated symlink attacks).
+    pub fn delete_and_zeroize_agent_key(&self, agent_id: &AgentId) -> McpResult<bool> {
+        Self::delete_and_zeroize_agent_key_in_dir(&self.root_dir, agent_id)
+    }
+
+    /// Overwrite with zeros, fsync, and remove an agent's on-disk key file directly under
+    /// `{root_dir}/agents/` without creating or `chmod`-ing `root_dir` or `roots/`.
+    ///
+    /// Safe for least-privilege signer processes that only hold write permissions on `agents/`.
+    pub fn delete_and_zeroize_agent_key_in_dir(
+        root_dir: &Path,
+        agent_id: &AgentId,
+    ) -> McpResult<bool> {
+        let path = root_dir
+            .join("agents")
+            .join(Self::safe_filename(agent_id.as_str())?);
+        let sym_meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if sym_meta.file_type().is_symlink() {
+            return Err(McpError::Key(format!(
+                "refusing to zeroize symlinked agent key path {}",
+                path.display()
+            )));
+        }
+        let mut overwrite_err: Option<std::io::Error> = None;
+        if sym_meta.file_type().is_file() {
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            }
+            let mut f = opts.open(&path).map_err(|e| {
+                McpError::Key(format!(
+                    "failed opening agent key path {} for zeroization: {e}",
+                    path.display()
+                ))
+            })?;
+            let fd_meta = f.metadata()?;
+            if !fd_meta.file_type().is_file() {
+                return Err(McpError::Key(format!(
+                    "refusing to zeroize non-regular file at {}",
+                    path.display()
+                )));
+            }
+            let len = usize::try_from(fd_meta.len()).unwrap_or(4096).min(1024 * 1024);
+            let zeros = vec![0u8; len.max(64)];
+            if let Err(e) = f.write_all(&zeros).and_then(|()| f.sync_all()) {
+                overwrite_err = Some(e);
+            }
+        }
+        fs::remove_file(&path)?;
+        if let Some(e) = overwrite_err {
+            return Err(McpError::Key(format!(
+                "removed agent key {} but zeroize overwrite/fsync failed: {e}",
+                path.display()
+            )));
+        }
+        Ok(true)
+    }
+
     fn safe_filename(id: &str) -> McpResult<String> {
         if id.is_empty()
+            || id == "."
+            || id == ".."
+            || id.contains("..")
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains('\0')
             || !id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            || id.contains("..")
         {
             return Err(McpError::Key(format!("invalid key identifier `{id}`")));
         }
@@ -548,25 +701,8 @@ impl FileKeyBackend {
     }
 
     fn write_restricted(path: &Path, rec: &KeyFileRecord) -> McpResult<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let body = serde_json::to_vec_pretty(rec)?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(path)?;
-        file.write_all(&body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+        let body = Zeroizing::new(serde_json::to_vec_pretty(rec)?);
+        write_atomic_restricted(path, &body, true)
     }
 
     fn write_seed_file(path: &Path, seed: &SigningKeySeed) -> McpResult<()> {
@@ -578,12 +714,10 @@ impl FileKeyBackend {
                 pubkey_hex: hex::encode(pubkey.as_bytes()),
             },
             SigningKeySeed::SlhDsa(s) => {
-                let mut raw = s.to_bytes();
-                let seed_hex = hex::encode(raw);
-                raw.zeroize();
+                let raw = Zeroizing::new(s.to_bytes());
                 KeyFileRecord {
                     alg: ALG_SLH_DSA.to_owned(),
-                    seed_hex,
+                    seed_hex: hex::encode(&*raw),
                     pubkey_hex: hex::encode(pubkey.as_bytes()),
                 }
             }
@@ -597,38 +731,38 @@ impl FileKeyBackend {
     }
 
     fn read_seed_file(path: &Path) -> McpResult<SigningKeySeed> {
-        let mut data = fs::read(path).map_err(|e| {
+        let data = Zeroizing::new(fs::read(path).map_err(|e| {
             McpError::Key(format!("failed to read key file `{}`: {e}", path.display()))
-        })?;
-        let parsed_rec: Result<KeyFileRecord, _> = serde_json::from_slice(&data);
-        data.zeroize();
-        let mut rec = parsed_rec?;
-        let mut raw = hex::decode(&rec.seed_hex)
-            .map_err(|e| McpError::Key(format!("invalid seed_hex: {e}")))?;
-        rec.seed_hex.zeroize();
+        })?);
+        let rec: KeyFileRecord = serde_json::from_slice(&data)?;
+        drop(data);
+        let raw = Zeroizing::new(
+            hex::decode(&rec.seed_hex)
+                .map_err(|e| McpError::Key(format!("invalid seed_hex: {e}")))?,
+        );
 
-        let parsed = match rec.alg.as_str() {
+        let seed = match rec.alg.as_str() {
             ALG_ML_DSA_65 => {
                 if raw.len() != 32 {
-                    let got = raw.len();
-                    raw.zeroize();
                     return Err(McpError::Key(format!(
-                        "{ALG_ML_DSA_65} seed must be 32 bytes, got {got}"
+                        "{ALG_ML_DSA_65} seed must be 32 bytes, got {}",
+                        raw.len()
                     )));
                 }
-                let mut arr = [0u8; 32];
+                let mut arr = Zeroizing::new([0u8; 32]);
                 arr.copy_from_slice(&raw);
-                Ok(SigningKeySeed::MlDsa65(MlDsa65Seed::from_bytes(arr)))
+                SigningKeySeed::MlDsa65(MlDsa65Seed::from_bytes(*arr))
             }
-            ALG_SLH_DSA => SlhDsaSeed::from_bytes(&raw).map(SigningKeySeed::SlhDsa),
-            ALG_ECDSA_P384 => EcdsaP384Seed::from_bytes(&raw).map(SigningKeySeed::EcdsaP384),
-            other => Err(McpError::Key(format!(
-                "unsupported key algorithm `{other}` in `{}`",
-                path.display()
-            ))),
+            ALG_SLH_DSA => SlhDsaSeed::from_bytes(&raw).map(SigningKeySeed::SlhDsa)?,
+            ALG_ECDSA_P384 => EcdsaP384Seed::from_bytes(&raw).map(SigningKeySeed::EcdsaP384)?,
+            other => {
+                return Err(McpError::Key(format!(
+                    "unsupported key algorithm `{other}` in `{}`",
+                    path.display()
+                )));
+            }
         };
-        raw.zeroize();
-        let seed = parsed?;
+        drop(raw);
         let expected_pk_hex = hex::encode(seed.public_key().as_bytes());
         if !rec.pubkey_hex.eq_ignore_ascii_case(&expected_pk_hex) {
             return Err(McpError::Key(format!(
@@ -690,16 +824,7 @@ impl KeyBackend for FileKeyBackend {
     }
 
     fn remove_and_zeroize_agent_key(&self, agent_id: &AgentId) -> McpResult<bool> {
-        let path = self.agent_path(agent_id)?;
-        if !path.exists() {
-            return Ok(false);
-        }
-        if let Ok(meta) = fs::metadata(&path) {
-            let zeros = vec![0u8; meta.len() as usize];
-            let _ = fs::write(&path, zeros);
-        }
-        fs::remove_file(&path)?;
-        Ok(true)
+        self.delete_and_zeroize_agent_key(agent_id)
     }
 
     fn list_agents(&self) -> McpResult<Vec<AgentId>> {
