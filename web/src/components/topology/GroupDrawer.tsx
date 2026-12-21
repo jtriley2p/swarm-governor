@@ -5,6 +5,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { fetchAgents } from "../../api/client";
 import type { AgentSummaryItem, OrgSummaryResponse } from "../../api/types";
 import { ALL_ACTIVE_GROUP_ID, computeIsolationAnalysis } from "../../lib/orgTopology";
+import type { Investigation } from "../../store/investigation";
 import { useGovernorStore } from "../../store/useGovernorStore";
 import { FlintIcon, FlintLoader } from "../FlintIcon";
 
@@ -32,11 +33,16 @@ export function GroupDrawer({
   const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
 
   const [tab, setTab] = useState<DrawerTab>("roster");
-  const [searchInput, setSearchInput] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<string>("");
-  const [minStrikes, setMinStrikes] = useState<number | undefined>(undefined);
-  const [membershipFilter, setMembershipFilter] = useState<"" | "direct" | "transitive">("");
+  const roster = useGovernorStore((s) => s.roster);
+  const {
+    search: searchInput,
+    status: statusFilter,
+    minStrikes,
+    membership: membershipFilter,
+  } = roster;
+  const updateRoster = (patch: Partial<Investigation["roster"]>) =>
+    useGovernorStore.setState({ roster: { ...roster, ...patch } });
+  const [debouncedQuery, setDebouncedQuery] = useState(searchInput.trim());
 
   const isVirtual = groupId === ALL_ACTIVE_GROUP_ID;
   const effectiveTab: DrawerTab = isVirtual ? "roster" : tab;
@@ -46,7 +52,6 @@ export function GroupDrawer({
   );
 
   useEffect(() => {
-    setMembershipFilter("");
     if (isVirtual) {
       setTab("roster");
     }
@@ -307,7 +312,7 @@ export function GroupDrawer({
               <input
                 type="text"
                 value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
+                onChange={(e) => updateRoster({ search: e.target.value })}
                 placeholder="Search agent ID or metadata"
                 className="flint-input flint-input-mono w-full !pl-9"
               />
@@ -316,7 +321,7 @@ export function GroupDrawer({
             <div className="flex flex-wrap items-center gap-[var(--space-2)]">
               <select
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
+                onChange={(e) => updateRoster({ status: e.target.value })}
                 aria-label="Filter by agent status"
                 className="flint-select"
               >
@@ -328,7 +333,9 @@ export function GroupDrawer({
 
               <select
                 value={minStrikes ?? ""}
-                onChange={(e) => setMinStrikes(e.target.value ? Number(e.target.value) : undefined)}
+                onChange={(e) =>
+                  updateRoster({ minStrikes: e.target.value ? Number(e.target.value) : undefined })
+                }
                 aria-label="Filter by minimum strikes"
                 className="flint-select"
               >
@@ -342,7 +349,7 @@ export function GroupDrawer({
                 <select
                   value={membershipFilter}
                   onChange={(e) =>
-                    setMembershipFilter(e.target.value as "" | "direct" | "transitive")
+                    updateRoster({ membership: e.target.value as typeof membershipFilter })
                   }
                   aria-label="Filter by membership type"
                   className="flint-select"
@@ -356,7 +363,7 @@ export function GroupDrawer({
           </div>
 
           {/* Virtualized Agent List */}
-          <div ref={listParentRef} className="min-h-0 flex-1 overflow-y-auto">
+          <div data-scroll="roster" ref={listParentRef} className="min-h-0 flex-1 overflow-y-auto">
             {agentsQ.isLoading ? (
               <div className="p-[var(--component-card-padding)]">
                 <FlintLoader label="Loading roster" />

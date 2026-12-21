@@ -1,385 +1,347 @@
-import { adminKey } from "../api/queries";
-import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useLayoutEffect, useRef, useState } from "react";
 import { fetchEvents } from "../api/client";
+import { adminKey } from "../api/queries";
 import type { AdminEventItem } from "../api/types";
-import { formatEventKindBadge, formatUnixDateTime, shortHash } from "../lib/format";
+import type { LedgerStatus } from "../api/useLedgerStatus";
+import { summarizeEventPayload } from "../lib/format";
+import { formatLedgerTime } from "../lib/ledger";
+import { inspectorTabs as tabs } from "../store/investigation";
 import { useGovernorStore } from "../store/useGovernorStore";
-import { FlintIcon, FlintLoader } from "./FlintIcon";
+import { EventContext } from "./ledger/EventContext";
 
-interface EventInspectorDrawerProps {
-  eventSummary: AdminEventItem | null;
+interface InspectorProps {
+  seq: number;
+  event?: AdminEventItem;
+  previous?: number;
+  next?: number;
+  unavailable: "loading" | "error" | "excluded" | "missing";
+  retry: () => void;
+  ledger: LedgerStatus;
   onClose: () => void;
+  lookup: (seq: number) => void;
 }
 
-type InspectorTab = "json" | "cbor" | "crypto";
-
-export function EventInspectorDrawer({ eventSummary, onClose }: EventInspectorDrawerProps) {
-  const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
-  const adminToken = useGovernorStore((s) => s.adminToken);
-  const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
-  const selectedSeq = useGovernorStore((s) => s.selectedEventSeq);
-  const [tab, setTab] = useState<InspectorTab>("json");
-  const [copiedField, setCopiedField] = useState<string | null>(null);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const seq = eventSummary?.seq ?? selectedSeq;
-
-  useEffect(() => {
+export function EventInspectorDrawer({
+  seq,
+  event,
+  unavailable,
+  retry,
+  previous,
+  next,
+  ledger,
+  onClose,
+  lookup,
+}: InspectorProps) {
+  const select = useGovernorStore((s) => s.setSelectedEventSeq);
+  const tab = useGovernorStore((s) => s.inspectorTab);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const panel = dialog.current!;
+    const mobile = window.matchMedia("(width < 56rem)");
+    function show() {
+      panel.close();
+      if (mobile.matches) panel.showModal();
+      else panel.show();
+    }
+    show();
+    mobile.addEventListener("change", show);
     return () => {
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
+      mobile.removeEventListener("change", show);
+      panel.close();
     };
   }, []);
-
-  useEffect(() => {
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-    setCopiedField(null);
-  }, [seq]);
-
-  useEffect(() => {
-    if (seq === null) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [seq, onClose]);
-
-  const fullEventQuery = useQuery({
-    queryKey: adminKey("eventDetail", adminBaseUrl, connectionEpoch, seq),
-    queryFn: ({ signal }) =>
-      fetchEvents(
-        { baseUrl: adminBaseUrl, token: adminToken },
-        { from_seq: seq!, to_seq: seq!, limit: 1, include_cbor: true },
-        signal,
-      ),
-    enabled: seq !== null,
-    staleTime: Infinity,
-    retry: false,
-  });
-
-  if (seq === null) return null;
-
-  const ev = fullEventQuery.data?.events[0] ?? eventSummary;
-  const badge = ev ? formatEventKindBadge(ev.kind) : null;
-
-  const copyText = async (label: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedField(label);
-      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopiedField(null);
-      }, 1500);
-    } catch {
-      // clipboard unavailable
-    }
-  };
-
   return (
-    <div
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+    <dialog
+      ref={dialog}
+      className="flint-surface ledger-inspector"
+      aria-label={`Event seq #${seq}`}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
       }}
-      className="flint-scrim flint-scrim-enter fixed inset-0 z-40 flex justify-end"
+      onKeyDown={(e) => {
+        if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onClose();
+        }
+        if (e.key === "ArrowUp" && previous !== undefined) {
+          e.preventDefault();
+          select(previous);
+        }
+        if (e.key === "ArrowDown" && next !== undefined) {
+          e.preventDefault();
+          select(next);
+        }
+      }}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Event seq #${seq}`}
-        className="flint-overlay flint-drawer-enter flex h-full w-full max-w-2xl flex-col border-y-0 border-r-0"
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between gap-[var(--space-3)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)] py-[var(--component-card-header-padding-y)]">
-          <div className="flex flex-wrap items-center gap-[var(--space-2)]">
-            <span className="flint-heading font-mono tabular-nums text-[var(--color-text-default)]">
-              seq #{seq}
-            </span>
-            {badge && <span className={badge.className}>{badge.label}</span>}
-            {ev?.proposal_id && <span className="flint-badge">{ev.proposal_id}</span>}
-          </div>
+      <div className="flex items-center justify-between px-3 pt-3">
+        <button
+          type="button"
+          className="flint-btn-ghost"
+          onClick={onClose}
+          aria-label="Back to event list"
+        >
+          ← Back
+        </button>
+        <div className="flex gap-2">
           <button
             type="button"
-            onClick={onClose}
-            className="flint-icon-btn"
-            aria-label="Close inspector"
+            className="flint-btn-secondary"
+            aria-keyshortcuts="ArrowUp"
+            disabled={previous === undefined}
+            onClick={() => select(previous!)}
           >
-            <FlintIcon role="close" size={20} />
-          </button>
-        </div>
-
-        {/* Tabs */}
-        <div className="flex items-center gap-[var(--space-1)] border-b-2 border-[var(--color-border-default)] px-[var(--component-card-padding)]">
-          <button
-            type="button"
-            data-active={tab === "json"}
-            onClick={() => setTab("json")}
-            className="flint-tab"
-          >
-            Decoded JSON
+            ↑ Previous
           </button>
           <button
             type="button"
-            data-active={tab === "cbor"}
-            onClick={() => setTab("cbor")}
-            className="flint-tab"
+            className="flint-btn-secondary"
+            aria-keyshortcuts="ArrowDown"
+            disabled={next === undefined}
+            onClick={() => select(next!)}
           >
-            Canonical CBOR
+            Next ↓
           </button>
-          <button
-            type="button"
-            data-active={tab === "crypto"}
-            onClick={() => setTab("crypto")}
-            className="flint-tab"
-          >
-            Signature &amp; chain
-          </button>
-        </div>
-
-        {/* Body */}
-        <div className="flex-1 overflow-y-auto p-[var(--component-card-padding)]">
-          {!ev ? (
-            fullEventQuery.isError ? (
-              <div className="flex flex-wrap items-center justify-between gap-[var(--space-3)] border-2 border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)] p-[var(--space-4)]">
-                <div className="flex items-center gap-[var(--space-2)] text-[var(--color-status-danger)]">
-                  <FlintIcon role="error" size={16} />
-                  <span className="flint-small text-[var(--color-text-default)]">
-                    {fullEventQuery.error instanceof Error
-                      ? fullEventQuery.error.message
-                      : `Failed to load event #${seq}.`}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void fullEventQuery.refetch()}
-                  className="flint-btn-secondary flint-btn-sm"
-                >
-                  Retry
-                </button>
-              </div>
-            ) : fullEventQuery.isPending || fullEventQuery.isFetching ? (
-              <div className="py-[var(--space-6)]">
-                <FlintLoader label={`Loading event #${seq}`} />
-              </div>
-            ) : (
-              <div className="flint-sunken border-2 border-[var(--color-border-default)] p-[var(--space-4)]">
-                <div className="flint-small text-[var(--color-text-muted)]">
-                  Event <span className="flint-code text-[var(--color-text-default)]">#{seq}</span>{" "}
-                  was not found in the ledger.
-                </div>
-              </div>
-            )
-          ) : (
-            <div className="flex flex-col gap-[var(--component-card-gap)]">
-              {/* Envelope Metadata Grid */}
-              <div className="flint-sunken grid grid-cols-2 gap-[var(--space-4)] p-[var(--space-4)]">
-                <div>
-                  <div className="flint-eyebrow text-[var(--color-text-subtle)]">Author</div>
-                  <div className="flint-code mt-1 text-[var(--color-text-default)]">
-                    {ev.author}
-                  </div>
-                </div>
-                <div>
-                  <div className="flint-eyebrow text-[var(--color-text-subtle)]">Timestamp UTC</div>
-                  <div className="flint-code mt-1 text-[var(--color-text-default)]">
-                    {formatUnixDateTime(ev.timestamp)}
-                  </div>
-                </div>
-                <div>
-                  <div className="flint-eyebrow text-[var(--color-text-subtle)]">Author nonce</div>
-                  <div className="flint-code mt-1 text-[var(--color-text-default)]">
-                    {ev.author_nonce}
-                  </div>
-                </div>
-                <div>
-                  <div className="flint-eyebrow text-[var(--color-text-subtle)]">
-                    Signature scheme
-                  </div>
-                  <div className="flint-code mt-1 text-[var(--color-text-default)]">
-                    {ev.signature.alg} ({ev.signature.bytes_len} B)
-                  </div>
-                </div>
-              </div>
-
-              <div key={tab} className="flint-view-enter">
-                {tab === "json" && (
-                  <div className="flex flex-col gap-[var(--space-2)]">
-                    <div className="flex items-center justify-between">
-                      <span className="flint-eyebrow text-[var(--color-text-subtle)]">
-                        Decoded payload
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void copyText("payload", JSON.stringify(ev.payload, null, 2))
-                        }
-                        className={`flint-btn-secondary flint-btn-sm ${
-                          copiedField === "payload"
-                            ? "!border-[var(--color-status-success)] !text-[var(--color-status-success)]"
-                            : ""
-                        }`}
-                      >
-                        {copiedField === "payload" ? "Copied" : "Copy JSON"}
-                      </button>
-                    </div>
-                    <pre className="flint-code-block max-h-[55vh] overflow-auto p-[var(--space-4)]">
-                      {JSON.stringify(ev.payload, null, 2)}
-                    </pre>
-                  </div>
-                )}
-
-                {tab === "cbor" && (
-                  <div className="flex flex-col gap-[var(--space-2)]">
-                    <div className="flex items-center justify-between">
-                      <span className="flint-eyebrow text-[var(--color-text-subtle)]">
-                        Canonical CBOR
-                        {ev.cbor_hex ? ` · ${ev.cbor_hex.length / 2} B` : ""}
-                      </span>
-                      {ev.cbor_hex && (
-                        <button
-                          type="button"
-                          onClick={() => void copyText("cbor", ev.cbor_hex!)}
-                          className={`flint-btn-secondary flint-btn-sm ${
-                            copiedField === "cbor"
-                              ? "!border-[var(--color-status-success)] !text-[var(--color-status-success)]"
-                              : ""
-                          }`}
-                        >
-                          {copiedField === "cbor" ? "Copied" : "Copy hex"}
-                        </button>
-                      )}
-                    </div>
-                    {fullEventQuery.isFetching && !ev.cbor_hex ? (
-                      <div className="flint-sunken p-[var(--space-4)]">
-                        <FlintLoader label="Fetching CBOR bytes" />
-                      </div>
-                    ) : (
-                      <pre className="flint-code-block max-h-[55vh] overflow-auto break-all !whitespace-pre-wrap p-[var(--space-4)] text-[var(--color-text-muted)]">
-                        {ev.cbor_hex ?? "Unavailable"}
-                      </pre>
-                    )}
-                  </div>
-                )}
-
-                {tab === "crypto" && (
-                  <div className="flex flex-col gap-[var(--space-3)]">
-                    <HashField
-                      label="Event hash (BLAKE3)"
-                      value={ev.event_hash_hex}
-                      copied={copiedField === "ev_hash"}
-                      onCopy={() => void copyText("ev_hash", ev.event_hash_hex)}
-                    />
-                    <HashField
-                      label="Previous event hash"
-                      value={ev.prev_hash_hex}
-                      copied={copiedField === "prev_hash"}
-                      onCopy={() => void copyText("prev_hash", ev.prev_hash_hex)}
-                    />
-                    <HashField
-                      label="Bound checkpoint hash"
-                      value={ev.recent_checkpoint_hex}
-                      copied={copiedField === "cp_hash"}
-                      onCopy={() => void copyText("cp_hash", ev.recent_checkpoint_hex)}
-                    />
-
-                    {ev.kind === "checkpoint" && (
-                      <div className="flex flex-col gap-[var(--space-2)] border-2 border-[var(--color-status-success)] bg-[var(--color-status-success-tint)] p-[var(--space-4)]">
-                        <div className="flint-eyebrow text-[var(--color-status-success)]">
-                          SLH-DSA checkpoint commitment
-                        </div>
-                        <div className="flint-code grid grid-cols-2 gap-[var(--space-2)]">
-                          <div>
-                            <span className="text-[var(--color-text-subtle)]">checkpoint_id </span>
-                            <span className="text-[var(--color-text-default)]">
-                              #{String(ev.payload.checkpoint_id ?? "?")}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-[var(--color-text-subtle)]">covers_seq </span>
-                            <span className="text-[var(--color-text-default)]">
-                              #{String(ev.payload.covers_seq ?? "?")}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="flint-code break-all text-[var(--color-text-muted)]">
-                          <span className="text-[var(--color-text-subtle)]">state_root </span>
-                          {String(ev.payload.state_root_hash_hex ?? "")}
-                        </div>
-                        <div className="flint-code break-all text-[var(--color-text-muted)]">
-                          <span className="text-[var(--color-text-subtle)]">covers_head </span>
-                          {String(ev.payload.covers_head_hash_hex ?? "")}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="flex flex-col gap-[var(--space-2)] pt-[var(--space-2)]">
-                      <div className="flex items-center justify-between">
-                        <span className="flint-eyebrow text-[var(--color-text-subtle)]">
-                          Author signature · {ev.signature.alg} ({ev.signature.bytes_len} B)
-                        </span>
-                        {ev.signature.hex && (
-                          <button
-                            type="button"
-                            onClick={() => void copyText("sig", ev.signature.hex!)}
-                            className={`flint-btn-secondary flint-btn-sm ${
-                              copiedField === "sig"
-                                ? "!border-[var(--color-status-success)] !text-[var(--color-status-success)]"
-                                : ""
-                            }`}
-                          >
-                            {copiedField === "sig" ? "Copied" : "Copy signature"}
-                          </button>
-                        )}
-                      </div>
-                      <pre className="flint-code-block max-h-48 overflow-auto break-all !whitespace-pre-wrap p-[var(--space-3)] text-[var(--color-text-muted)]">
-                        {ev.signature.hex ??
-                          `${shortHash(ev.signature.hex_prefix, 24, 0)} (loading)`}
-                      </pre>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
         </div>
       </div>
+      <h2 aria-live="polite" className="flint-heading px-4 py-3 wrap-anywhere">
+        #{seq} {event && "· " + event.kind.replaceAll("_", " ")}
+      </h2>
+      <div className="ledger-tabs">
+        {tabs.map((t) => (
+          <button
+            type="button"
+            key={t}
+            aria-pressed={t === tab}
+            data-active={t === tab}
+            className="flint-tab"
+            onClick={() => useGovernorStore.setState({ inspectorTab: t })}
+          >
+            {t}
+          </button>
+        ))}
+      </div>
+      <div
+        data-scroll="inspector"
+        key={seq + tab}
+        className="min-h-0 overflow-auto p-4 wrap-anywhere flint-small"
+      >
+        {!event ? (
+          unavailable === "loading" ? (
+            <p>Loading event #{seq}…</p>
+          ) : (
+            <>
+              <p role="status">
+                {unavailable === "error"
+                  ? "Could not load event"
+                  : unavailable === "excluded"
+                    ? "Event excluded by the current filters or frozen head"
+                    : "Event not found in this ledger"}{" "}
+                · #{seq}
+              </p>
+              {unavailable === "excluded" ? (
+                <button
+                  type="button"
+                  className="flint-btn-secondary mt-3"
+                  onClick={() => lookup(seq)}
+                >
+                  Show #{seq} in context
+                </button>
+              ) : (
+                <div className="flex flex-wrap gap-2 mt-3">
+                  <button type="button" className="flint-btn-secondary" onClick={retry}>
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    className="flint-btn-secondary"
+                    onClick={() => useGovernorStore.getState().setConnectionModalOpen(true)}
+                  >
+                    Connection
+                  </button>
+                  <button
+                    type="button"
+                    className="flint-btn-secondary"
+                    onClick={() => useGovernorStore.getState().jumpToLedger()}
+                  >
+                    Latest events
+                  </button>
+                </div>
+              )}
+            </>
+          )
+        ) : tab === "Summary" ? (
+          <EventSummary event={event} />
+        ) : tab === "Context" ? (
+          <EventContext event={event} lookup={lookup} />
+        ) : (
+          <EventDetail event={event} ledger={ledger} integrity={tab === "Integrity"} />
+        )}
+      </div>
+    </dialog>
+  );
+}
+
+function EventSummary({ event }: { event: AdminEventItem }) {
+  const p = event.payload;
+  const fields = [
+    ["Actor", event.author],
+    ["Recorded", formatLedgerTime(event.timestamp)],
+    ["Author nonce", event.author_nonce],
+    ["Proposal", event.proposal_id],
+    ["Supersedes", p.supersedes],
+    ["Policy", p.sub_policy_id],
+    ["Agent", p.agent_id],
+    ["Groups", p.groups],
+    ["Former juror", p.old_juror],
+    ["New juror", p.new_juror],
+    ["Command", p.command_id],
+    ["Outcome", p.status],
+    ["Detail", p.detail],
+    ["Reason", p.reason],
+  ] as const;
+  return (
+    <div className="ledger-stack">
+      <p className="flint-sunken p-3">{summarizeEventPayload(event)}</p>
+      <dl className="ledger-fields">
+        {fields.map(
+          ([label, value]) =>
+            value != null && (
+              <div key={label}>
+                <dt className="flint-eyebrow">{label}</dt>
+                <dd className="flint-code">
+                  {typeof value === "object" ? JSON.stringify(value) : String(value)}
+                </dd>
+              </div>
+            ),
+        )}
+      </dl>
     </div>
   );
 }
 
-function HashField({
-  label,
-  value,
-  copied,
-  onCopy,
-}: {
-  label: string;
-  value: string;
-  copied: boolean;
-  onCopy: () => void;
-}) {
+function CopyField({ label, value }: { label: string; value: string }) {
+  const [feedback, setFeedback] = useState("Copy");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      setFeedback("Copied");
+    } catch {
+      setFeedback("Copy failed");
+    }
+  }
   return (
-    <div className="flint-sunken p-[var(--space-3)]">
-      <div className="mb-1.5 flex items-center justify-between gap-[var(--space-2)]">
-        <span className="flint-eyebrow text-[var(--color-text-subtle)]">{label}</span>
+    <div>
+      <div className="flex items-center justify-between gap-2 mb-1">
+        <h3 className="flint-eyebrow">{label}</h3>
         <button
           type="button"
-          onClick={onCopy}
-          className={`flint-btn-ghost flint-btn-sm ${
-            copied ? "!text-[var(--color-status-success)]" : ""
-          }`}
+          className="flint-btn-ghost flint-btn-sm"
+          onClick={() => void copy()}
+          aria-label={`Copy ${label}`}
         >
-          {copied ? "Copied" : "Copy"}
+          {feedback}
         </button>
       </div>
-      <div className="flint-code break-all text-[var(--color-text-default)]">{value}</div>
+      <pre className="flint-code-block max-h-60 overflow-auto p-3 !whitespace-pre-wrap break-all">
+        {value}
+      </pre>
+    </div>
+  );
+}
+
+function EventDetail({
+  event,
+  ledger,
+  integrity,
+}: {
+  event: AdminEventItem;
+  ledger: LedgerStatus;
+  integrity: boolean;
+}) {
+  const baseUrl = useGovernorStore((s) => s.adminBaseUrl);
+  const token = useGovernorStore((s) => s.adminToken);
+  const epoch = useGovernorStore((s) => s.connectionEpoch);
+  const { seq, payload, signature } = event;
+  const detail = useQuery({
+    queryKey: adminKey("eventDetail", baseUrl, epoch, seq),
+    queryFn: async ({ signal }) => {
+      const response = await fetchEvents(
+        { baseUrl, token },
+        { from_seq: seq, to_seq: seq, limit: 1, include_cbor: true },
+        signal,
+      );
+      const full = response.events[0];
+      if (!full || full.seq !== seq || full.event_hash_hex !== event.event_hash_hex)
+        throw new Error("Matching event not found.");
+      if (!full.cbor_hex || full.signature.hex == null) throw new Error("Incomplete event detail.");
+      return full;
+    },
+    staleTime: Infinity,
+    retry: false,
+  });
+  const report = ledger.report;
+  return (
+    <div className="ledger-stack">
+      {integrity ? (
+        <>
+          <p className="flint-sunken p-3">
+            Verification · {ledger.status}.{" "}
+            {report && (
+              <>
+                Last successful check through #{report.last_seq} · checkpoint #
+                {report.last_checkpoint_id}.
+                {seq > report.last_seq
+                  ? " This event is newer than that check."
+                  : " This sequence was included in that check."}
+              </>
+            )}
+          </p>
+          <CopyField label="Event hash" value={event.event_hash_hex} />
+          <CopyField label="Previous event hash" value={event.prev_hash_hex} />
+          <CopyField label="Bound checkpoint hash" value={event.recent_checkpoint_hex} />
+          {event.kind === "checkpoint" && (
+            <>
+              <p>
+                Checkpoint #{String(payload.checkpoint_id)} covers #{String(payload.covers_seq)}
+              </p>
+              <CopyField label="Covered head" value={String(payload.covers_head_hash_hex)} />
+              <CopyField label="State root" value={String(payload.state_root_hash_hex)} />
+            </>
+          )}
+          <p>
+            Author signature · {signature.alg} · {signature.bytes_len} B
+          </p>
+          {detail.data?.signature.hex != null && (
+            <CopyField label="Signature" value={detail.data.signature.hex} />
+          )}
+        </>
+      ) : (
+        <>
+          <CopyField label="Decoded JSON" value={JSON.stringify(payload, null, 2)} />
+          {detail.data?.cbor_hex && (
+            <CopyField
+              label={`Canonical CBOR · ${detail.data.cbor_hex.length / 2} B`}
+              value={detail.data.cbor_hex}
+            />
+          )}
+        </>
+      )}
+      {detail.isPending && <p>Loading {integrity ? "signature" : "canonical CBOR"}…</p>}
+      {detail.isError && (
+        <div role="alert">
+          Could not load event detail · {detail.error.message}{" "}
+          <button
+            type="button"
+            className="flint-btn-secondary"
+            onClick={() => void detail.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      )}
     </div>
   );
 }

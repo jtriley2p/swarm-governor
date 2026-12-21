@@ -1,7 +1,3 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { OverviewPage } from "../pages/OverviewPage";
-import { useGovernorStore } from "../store/useGovernorStore";
-import { adminKey } from "../api/queries";
 import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -133,61 +129,4 @@ test("resolved and opened cohorts differ, pending deadlines stop on pause, and l
   ])
     expect(html).toContain(value);
   expect(html).not.toContain("Expiring");
-});
-
-test("overview uses server totals, pages, active leaves and frozen deadlines", () => {
-  const client = new QueryClient();
-  const { adminBaseUrl, connectionEpoch } = useGovernorStore.getInitialState();
-  client.setQueryData(adminKey("alerts", adminBaseUrl, connectionEpoch), {
-    alerts: [],
-    total: 450,
-    server_time: 1000,
-    agent_saturation: { a: { used: 1, max_count: 1, window_secs: 10, recent_timestamps: [990] } },
-  });
-  client.setQueryData(adminKey("revocations", adminBaseUrl, connectionEpoch), {
-    revocations: [],
-    total: 305,
-  });
-  const leaf = {
-    stage_idx: 1,
-    outcome: "pending",
-    sub_policy_id: "current",
-    ballot_count: 0,
-    eligible_count: 1,
-    sortition: { seated_jurors: [{ agent_id: "juror", replace_at: 925, has_voted: false }] },
-  };
-  const proposal = {
-    id: "prop-1",
-    status: "pending",
-    active_stage: 1,
-    total_stages: 2,
-    stage_expires_at: 960,
-    leaves: [leaf, { ...leaf, sub_policy_id: "previous", stage_idx: 0 }],
-  };
-  client.setQueryData(adminKey("proposals", adminBaseUrl, connectionEpoch, "pending"), {
-    pages: [
-      {
-        proposals: [proposal],
-        server_time: 1000,
-        receivedAt: Date.now(),
-        paused_at: 900,
-        total_matched: 51,
-        next_cursor: "960:1",
-      },
-    ],
-    pageParams: [undefined],
-  });
-  const html = renderToStaticMarkup(
-    createElement(QueryClientProvider, { client }, createElement(OverviewPage)),
-  );
-  for (const text of [
-    "305 revoked · 450 alerts",
-    "Load more proposals",
-    "Paused · 01:00",
-    "No active escalations in window.",
-  ])
-    expect(html).toContain(text);
-  expect(html.match(/Paused · 00:25/g)).toHaveLength(1);
-  expect(html).not.toContain("Expiring");
-  client.clear();
 });

@@ -328,7 +328,7 @@ export function useAdminStream() {
           void res.body?.cancel().catch(() => {});
           useGovernorStore.getState().setStreamState({
             status: "auth_error",
-            error: "Admin bearer token required or invalid (HTTP 401)",
+            error: `Admin bearer token required or invalid (HTTP ${res.status})`,
           });
           return;
         }
@@ -351,7 +351,8 @@ export function useAdminStream() {
 
         while (!disposed) {
           const { done, value } = await reader.read();
-          if (disposed || done) break;
+          if (disposed) return;
+          if (done) throw new Error("Stream closed");
           buffer += decoder.decode(value, { stream: true });
 
           buffer = parseSseChunk(buffer, (frame) => {

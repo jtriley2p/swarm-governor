@@ -6,6 +6,8 @@ pub(super) struct EventsQueryParams {
     to_seq: Option<u64>,
     kind: Option<String>,
     author: Option<String>,
+    #[serde(default)]
+    exact_author: bool,
     proposal_id: Option<String>,
     limit: Option<usize>,
     order: Option<String>,
@@ -111,12 +113,17 @@ pub(super) async fn admin_events(
         .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
     let limit = params.limit.unwrap_or(200).clamp(1, 1000);
 
+    let (author, author_exact) = if params.exact_author {
+        (None, params.author)
+    } else {
+        (params.author, None)
+    };
     let query = EventQuery {
         from_seq: params.from_seq,
         to_seq: params.to_seq,
         kind: params.kind,
-        author: params.author,
-        author_exact: None,
+        author,
+        author_exact,
         proposal_id: params.proposal_id,
         limit,
         descending,

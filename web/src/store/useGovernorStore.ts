@@ -1,14 +1,28 @@
 import { create } from "zustand";
-import { getEffectiveTargetOrigin, validateAdminToken, validateBaseUrl } from "../api/client";
-import type { AdminStreamMessage, EventKind, VerificationReport } from "../api/types";
+import {
+  fetchVerify,
+  getEffectiveTargetOrigin,
+  validateAdminToken,
+  validateBaseUrl,
+} from "../api/client";
+import type {
+  AdminStreamMessage,
+  EventKind,
+  StoredHumanAlert,
+  VerificationReport,
+} from "../api/types";
 import type {
   AuthorityScopeFilter,
   LayoutFocusEdge,
   LayoutMode,
   TopologyFrameMode,
 } from "../lib/orgTopology";
+import { defaults, type ActiveTab, type Investigation, type LedgerFilters } from "./investigation";
+
+export type { ActiveTab, LedgerFilters } from "./investigation";
 
 const BASE_URL_KEY = "governor.adminBaseUrl";
+const HIDE_ADDRESS_KEY = "governor.hideServerAddress";
 const SESSION_TOKEN_KEY = "governor.adminToken";
 const SESSION_TOKEN_ORIGIN_KEY = "governor.adminTokenOrigin";
 const PERSIST_TOKEN_KEY = "governor.persistTokenInSession";
@@ -88,7 +102,6 @@ function safeReadSession(key: string): string {
   }
 }
 
-export type ActiveTab = "analytics" | "overview" | "topology" | "ledger";
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "auth_error" | "error";
 
 export interface TopologyState {
@@ -103,27 +116,20 @@ export interface TopologyState {
   showIsolationLayer: boolean;
 }
 
-export interface LedgerFilters {
-  kind: EventKind | "";
-  author: string;
-  proposalId: string;
-  fromSeq: string;
-  toSeq: string;
-  order: "desc" | "asc";
-}
-
 export interface StreamFeedEntry {
   id: string;
   receivedAt: number;
   message: AdminStreamMessage;
 }
 
-interface GovernorStore {
+interface GovernorStore extends Investigation {
   adminBaseUrl: string;
+  serverAddressHidden: boolean;
+  toggleServerAddress: () => void;
   adminToken: string;
   persistTokenInSession: boolean;
   connectionEpoch: number;
-  activeTab: ActiveTab;
+  ledgerVisit: number;
   pendingOverviewScrollTarget: string | null;
   connectionModalOpen: boolean;
 
@@ -134,18 +140,16 @@ interface GovernorStore {
   streamReconnectNonce: number;
 
   unreadAlertCount: number;
+  unreadAlerts: StoredHumanAlert[];
   seenAlertIds: Record<number, true>;
   recentStreamFeed: StreamFeedEntry[];
 
   lastVerification: VerificationReport | null;
   lastVerificationAt: number | null;
-
-  ledgerFilters: LedgerFilters;
-  selectedEventSeq: number | null;
+  verifying: boolean;
+  verificationError: string | null;
 
   topology: TopologyState;
-  selectedGroupId: string | null;
-  selectedAgentId: string | null;
 
   setConnection: (baseUrl: string, token: string, persistInSession: boolean) => void;
   setActiveTab: (tab: ActiveTab) => void;
@@ -164,13 +168,14 @@ interface GovernorStore {
   recordStreamMessage: (msg: AdminStreamMessage) => void;
   markAllAlertsRead: (alertIds?: number[]) => void;
 
-  setVerificationResult: (report: VerificationReport | null) => void;
+  verifyLedger: () => Promise<void>;
 
   setLedgerFilters: (patch: Partial<LedgerFilters>) => void;
   resetLedgerFilters: () => void;
+  jumpToLedger: (kind?: EventKind) => void;
   jumpToProposalLedger: (proposalId: string) => void;
   jumpToAgentLedger: (agentId: string) => void;
-  jumpToSeqInspector: (seq: number) => void;
+  jumpToSeqInspector: (seq: number, tab?: Investigation["inspectorTab"]) => void;
   setSelectedEventSeq: (seq: number | null) => void;
 
   setTopologyState: (patch: Partial<TopologyState>) => void;
@@ -191,14 +196,23 @@ const DEFAULT_TOPOLOGY: TopologyState = {
   showIsolationLayer: true,
 };
 
-const DEFAULT_LEDGER_FILTERS: LedgerFilters = {
-  kind: "",
-  author: "",
-  proposalId: "",
-  fromSeq: "",
-  toSeq: "",
-  order: "desc",
-};
+function ledgerVisit(
+  state: GovernorStore,
+  filters: Partial<LedgerFilters>,
+  seq: number | null = null,
+  tab: Investigation["inspectorTab"] = "Summary",
+) {
+  return {
+    activeTab: "ledger" as const,
+    ledgerVisit: state.ledgerVisit + 1,
+    frozenHead: null,
+    inspectorTab: tab,
+    ledgerFilters: { ...defaults.ledgerFilters, ...filters },
+    selectedEventSeq: seq,
+    selectedAgentId: null,
+    selectedGroupId: null,
+  };
+}
 
 const hydratedConnection = hydrateSessionConnection(
   safeReadLocal(BASE_URL_KEY),
@@ -219,12 +233,23 @@ const initialPersist = hydratedConnection.persistTokenInSession;
 const initialBaseUrl = hydratedConnection.baseUrl;
 const initialAdminToken = hydratedConnection.adminToken;
 
-export const useGovernorStore = create<GovernorStore>((set) => ({
+export const useGovernorStore = create<GovernorStore>((set, get) => ({
   adminBaseUrl: initialBaseUrl,
+  serverAddressHidden: safeReadLocal(HIDE_ADDRESS_KEY) !== "0",
+  toggleServerAddress: () => {
+    const hidden = !get().serverAddressHidden;
+    try {
+      window.localStorage.setItem(HIDE_ADDRESS_KEY, hidden ? "1" : "0");
+    } catch {
+      // Keep the toggle usable when browser storage is blocked.
+    }
+    set({ serverAddressHidden: hidden });
+  },
   adminToken: initialAdminToken,
   persistTokenInSession: initialPersist,
   connectionEpoch: 0,
-  activeTab: "overview",
+  ...defaults,
+  ledgerVisit: 0,
   pendingOverviewScrollTarget: null,
   connectionModalOpen: false,
 
@@ -235,18 +260,16 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
   streamReconnectNonce: 0,
 
   unreadAlertCount: 0,
+  unreadAlerts: [],
   seenAlertIds: {},
   recentStreamFeed: [],
 
   lastVerification: null,
   lastVerificationAt: null,
-
-  ledgerFilters: DEFAULT_LEDGER_FILTERS,
-  selectedEventSeq: null,
+  verifying: false,
+  verificationError: null,
 
   topology: DEFAULT_TOPOLOGY,
-  selectedGroupId: null,
-  selectedAgentId: null,
 
   setConnection: (baseUrl, token, persistInSession) => {
     const validated = validateBaseUrl(baseUrl);
@@ -299,18 +322,20 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
       streamLastSeq: null,
       streamLastEventAt: null,
       unreadAlertCount: 0,
+      unreadAlerts: [],
       seenAlertIds: {},
       recentStreamFeed: [],
       lastVerification: null,
       lastVerificationAt: null,
-      selectedEventSeq: null,
-      selectedGroupId: null,
-      selectedAgentId: null,
+      verifying: false,
+      verificationError: null,
+      // Re-authentication on the same server should resume a shared link.
+      ...(s.adminBaseUrl === cleanUrl ? {} : { ...defaults, activeTab: s.activeTab }),
       streamReconnectNonce: s.streamReconnectNonce + 1,
     }));
   },
 
-  setActiveTab: (activeTab) => set({ activeTab }),
+  setActiveTab: (activeTab) => set({ activeTab, pendingOverviewScrollTarget: null }),
   requestOverviewScroll: (elementId) =>
     set({ activeTab: "overview", pendingOverviewScrollTarget: elementId }),
   clearPendingOverviewScroll: () => set({ pendingOverviewScrollTarget: null }),
@@ -342,14 +367,21 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
       // A restored ledger can reuse sequence numbers and alert IDs from the old history.
       if (msg.type === "resync_required" && msg.reason === "cursor_ahead") {
         return {
+          // Retire cached pages, event details and outstanding verification requests.
+          connectionEpoch: s.connectionEpoch + 1,
+          streamStatus: "connecting",
           streamLastSeq: msg.last_seq,
           streamLastEventAt: now,
           unreadAlertCount: 0,
+          unreadAlerts: [],
           seenAlertIds: {},
           recentStreamFeed: [entry],
           lastVerification: null,
           lastVerificationAt: null,
-          selectedEventSeq: null,
+          verifying: false,
+          verificationError: null,
+          ...defaults,
+          activeTab: s.activeTab,
         };
       }
       let nextLastSeq = s.streamLastSeq;
@@ -372,6 +404,7 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
       }
 
       let unreadAlertCount = s.unreadAlertCount;
+      let unreadAlerts = s.unreadAlerts;
       let seenAlertIds = s.seenAlertIds;
       if (
         msg.type === "human_alert" &&
@@ -381,6 +414,8 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
         !Object.hasOwn(s.seenAlertIds, msg.alert.id)
       ) {
         unreadAlertCount += 1;
+        // Match the inbox history limit, independent of stream feed eviction or HTTP errors.
+        unreadAlerts = [msg.alert, ...unreadAlerts].slice(0, 100);
         seenAlertIds = pruneSeenAlertIds({ ...s.seenAlertIds, [msg.alert.id]: true });
       }
 
@@ -391,6 +426,7 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
         streamLastSeq: nextLastSeq,
         streamLastEventAt: now,
         unreadAlertCount,
+        unreadAlerts,
         seenAlertIds,
         recentStreamFeed,
       };
@@ -406,69 +442,72 @@ export const useGovernorStore = create<GovernorStore>((set) => ({
       }
       return {
         unreadAlertCount: 0,
+        unreadAlerts: [],
         seenAlertIds: pruneSeenAlertIds(nextSeen),
       };
     }),
 
-  setVerificationResult: (report) =>
-    set({
-      lastVerification: report,
-      lastVerificationAt: report ? Date.now() : null,
-    }),
+  verifyLedger: async () => {
+    const { adminBaseUrl, adminToken, connectionEpoch, verifying } = get();
+    if (verifying) return;
+    set({ verifying: true, verificationError: null });
+    try {
+      const report = await fetchVerify({ baseUrl: adminBaseUrl, token: adminToken });
+      if (get().connectionEpoch !== connectionEpoch) return;
+      if (!report.verified) throw new Error("The server could not verify the ledger.");
+      set({ lastVerification: report, lastVerificationAt: Date.now(), verifying: false });
+    } catch (error) {
+      if (get().connectionEpoch !== connectionEpoch) return;
+      set({
+        verifying: false,
+        verificationError: error instanceof Error ? error.message : "Verification failed",
+      });
+    }
+  },
 
   setLedgerFilters: (patch) =>
     set((s) => ({
-      ledgerFilters: { ...s.ledgerFilters, ...patch },
+      ledgerFilters: {
+        ...s.ledgerFilters,
+        ...patch,
+        ...(patch.author !== undefined ? { exactAuthor: false } : {}),
+      },
+      selectedEventSeq: null,
     })),
 
-  resetLedgerFilters: () => set({ ledgerFilters: DEFAULT_LEDGER_FILTERS }),
+  resetLedgerFilters: () => set({ ledgerFilters: defaults.ledgerFilters, selectedEventSeq: null }),
 
-  jumpToProposalLedger: (proposalId) =>
-    set({
-      activeTab: "ledger",
-      ledgerFilters: {
-        ...DEFAULT_LEDGER_FILTERS,
-        proposalId,
-        order: "asc",
-      },
-      selectedEventSeq: null,
-      selectedAgentId: null,
-      selectedGroupId: null,
-    }),
-
+  jumpToLedger: (kind) => set((s) => ledgerVisit(s, { kind: kind ?? "" })),
+  jumpToProposalLedger: (proposalId) => set((s) => ledgerVisit(s, { proposalId, order: "asc" })),
   jumpToAgentLedger: (agentId) =>
-    set({
-      activeTab: "ledger",
-      ledgerFilters: {
-        ...DEFAULT_LEDGER_FILTERS,
-        author: `agent:${agentId}`,
-        order: "desc",
-      },
-      selectedEventSeq: null,
-      selectedAgentId: null,
-      selectedGroupId: null,
+    set((s) => ledgerVisit(s, { author: `agent:${agentId}`, exactAuthor: true })),
+  jumpToSeqInspector: (seq, tab) =>
+    set((s) => {
+      // Include the requested row and its immediate successors on the first page.
+      const nearHead =
+        s.streamLastSeq !== null && s.streamLastSeq >= seq && s.streamLastSeq - seq <= 4;
+      const toSeq = nearHead ? "" : String(Math.min(Number.MAX_SAFE_INTEGER, seq + 4));
+      return ledgerVisit(s, { toSeq }, seq, tab);
     }),
 
-  jumpToSeqInspector: (seq) =>
-    set({
-      activeTab: "ledger",
-      selectedEventSeq: seq,
-      selectedAgentId: null,
-    }),
-
-  setSelectedEventSeq: (selectedEventSeq) => set({ selectedEventSeq }),
+  setSelectedEventSeq: (selectedEventSeq) =>
+    set((s) => ({
+      selectedEventSeq,
+      inspectorTab: s.selectedEventSeq === null ? "Summary" : s.inspectorTab,
+    })),
 
   setTopologyState: (patch) =>
     set((s) => ({
       topology: { ...s.topology, ...patch },
     })),
 
-  setSelectedGroupId: (selectedGroupId) => set({ selectedGroupId }),
-  setSelectedAgentId: (selectedAgentId) => set({ selectedAgentId }),
+  setSelectedGroupId: (selectedGroupId) => set({ selectedGroupId, roster: defaults.roster }),
+  setSelectedAgentId: (selectedAgentId) => set({ selectedAgentId, agentActivity: "proposals" }),
   openGroupInTopology: (groupId) =>
     set({
       activeTab: "topology",
       selectedGroupId: groupId,
+      roster: defaults.roster,
       selectedAgentId: null,
     }),
 }));

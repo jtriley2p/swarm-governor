@@ -18,6 +18,7 @@ export function App() {
   useAdminStream();
 
   const adminBaseUrl = useGovernorStore((s) => s.adminBaseUrl);
+  const addressHidden = useGovernorStore((s) => s.serverAddressHidden);
   const activeTab = useGovernorStore((s) => s.activeTab);
   const setActiveTab = useGovernorStore((s) => s.setActiveTab);
   const connectionEpoch = useGovernorStore((s) => s.connectionEpoch);
@@ -38,9 +39,11 @@ export function App() {
             <div className="flex items-center gap-[var(--space-2)] text-[var(--color-status-warning)]">
               <FlintIcon role="warning" size={16} />
               <span className="flint-small text-[var(--color-text-default)]">
-                Connected to external admin origin{" "}
-                <span className="flint-code">{baseUrlInfo.origin}</span>. Verify this target before
-                entering credentials.
+                External admin origin{" "}
+                <span className="flint-code wrap-anywhere">
+                  {addressHidden ? "hidden" : baseUrlInfo.origin}
+                </span>
+                . Verify this target before entering credentials.
               </span>
             </div>
             <button
@@ -55,7 +58,10 @@ export function App() {
       )}
 
       {streamStatus === "auth_error" && (
-        <div className="flint-dropdown-enter border-b-2 border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)]">
+        <div
+          role="alert"
+          className="flint-dropdown-enter border-b-2 border-[var(--color-status-danger)] bg-[var(--color-status-danger-tint)]"
+        >
           <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-[var(--space-4)] px-[var(--space-page)] py-[var(--space-3)]">
             <div className="flex items-center gap-[var(--space-2)] text-[var(--color-status-danger)]">
               <FlintIcon role="error" size={16} />
@@ -81,7 +87,7 @@ export function App() {
         <main className="mx-auto max-w-[1600px] p-[var(--space-page)]">
           <div key={activeTab} className="flint-view-enter">
             {activeTab === "overview" ? (
-              <OverviewPage />
+              <OverviewPage key={connectionEpoch} />
             ) : activeTab === "analytics" ? (
               <AnalyticsPage key={connectionEpoch} />
             ) : activeTab === "topology" ? (
@@ -95,7 +101,7 @@ export function App() {
                 <TopologyPage />
               </Suspense>
             ) : (
-              <LedgerPage />
+              <LedgerPage key={connectionEpoch} />
             )}
           </div>
         </main>

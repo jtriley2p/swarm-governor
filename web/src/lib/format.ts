@@ -114,44 +114,75 @@ export function formatEventKindBadge(kind: EventKind): {
   }
 }
 
+export function actionLabel(action: string) {
+  const words = action.replaceAll("_", " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function graphChange(mutation: unknown) {
+  if (!mutation || typeof mutation !== "object") return "Graph updated";
+  const [name, edge] = Object.entries(mutation)[0] ?? [];
+  if (!name || !edge || typeof edge !== "object") return "Graph updated";
+  switch (name) {
+    case "add_group":
+      return `Added group ${edge.id}`;
+    case "add_member_of":
+      return `Added ${edge.agent_id} to ${edge.group_id}`;
+    case "remove_member_of":
+      return `Removed ${edge.agent_id} from ${edge.group_id}`;
+    case "add_sub_group_of":
+    case "remove_sub_group_of":
+      return `${name.startsWith("add") ? "Added" : "Removed"} subgroup link · ${edge.child} → ${edge.parent}`;
+    case "add_isolated_from":
+    case "remove_isolated_from":
+      return `${name.startsWith("add") ? "Added" : "Removed"} isolation · ${edge.group_a} and ${edge.group_b}`;
+    case "add_authority_over":
+    case "remove_authority_over":
+      return `${name.startsWith("add") ? "Granted" : "Removed"} authority · ${edge.source?.agent ?? edge.source?.group} → ${edge.target}`;
+    default:
+      return actionLabel(name);
+  }
+}
+
 export function summarizeEventPayload(ev: AdminEventItem): string {
   const p = ev.payload ?? {};
+  if (p.decode_error) return "Payload could not be decoded";
+  const proposal = ev.proposal_id ?? p.proposal_id;
+  const reason = p.reason ? ` · ${p.reason}` : "";
   switch (ev.kind) {
     case "genesis":
-      return `v${String(p.constitution_version ?? 2)} · ${String(p.group_count ?? 0)} groups · ${String(p.agent_count ?? 0)} agents`;
+      return `Constitution v${p.constitution_version ?? "?"} · ${p.group_count ?? "?"} groups · ${p.agent_count ?? "?"} agents`;
     case "proposal":
-      return `action=${String(p.action_type ?? "?")}`;
-    case "vote": {
-      const choice = formatVoteChoice(p.value, "");
-      return `${String(p.proposal_id ?? "")} → ${choice}${p.reason ? ` ("${String(p.reason).slice(0, 48)}")` : ""}`;
-    }
+      return `${actionLabel(String(p.action_type ?? "Proposal"))} · ${proposal}`;
+    case "vote":
+      return `${proposal} → ${formatVoteChoice(p.value, "Choice unavailable")}${reason}`;
     case "escalate":
-      return `[${String(p.severity ?? "high")}] ${String(p.summary ?? "")}`;
+      return `${p.severity ?? "Escalation"} · ${p.summary ?? ""}`;
     case "checkpoint":
-      return `CP #${String(p.checkpoint_id ?? "?")} covers seq #${String(p.covers_seq ?? "?")}`;
+      return `Checkpoint #${p.checkpoint_id} covers through #${p.covers_seq}`;
     case "action_outcome":
-      return `${String(p.status ?? "?")} cmd=${shortHash(String(p.command_id ?? ""), 8, 4)}${p.detail ? ` (${String(p.detail).slice(0, 48)})` : ""}`;
+      return `${actionLabel(String(p.status ?? "Outcome"))} · ${p.detail || shortHash(String(p.command_id ?? ""))}`;
     case "juror_replaced":
-      return `${String(p.old_juror ?? "?")} → ${String(p.new_juror ?? "?")} (${String(p.reason ?? "?")})`;
+      return `${p.old_juror} → ${p.new_juror}${proposal ? " · " + proposal : ""}${reason}`;
     case "proposal_expired":
-      return `expired ${String(p.proposal_id ?? "")}`;
+      return `${proposal} expired`;
     case "expel":
     case "lift_sanction":
     case "reset_strikes":
-      return `agent=${String(p.agent_id ?? "?")}${p.reason ? ` · ${String(p.reason)}` : ""}`;
+      return `${p.agent_id}${reason}`;
     case "register_agent":
-      return `agent=${String(p.agent_id ?? "?")} (${String(p.pubkey_alg ?? "?")})`;
+      return `Registered ${p.agent_id} · ${p.pubkey_alg}`;
     case "rotate_agent_key":
-      return `agent=${String(p.agent_id ?? "?")} → ${String(p.new_pubkey_alg ?? "?")}`;
+      return `${p.agent_id} → ${p.new_pubkey_alg}`;
     case "suspension_lifted":
-      return `agent=${String(p.agent_id ?? "?")}`;
+      return `Reinstated ${p.agent_id}`;
     case "emergency_pause":
     case "emergency_resume":
-      return String(p.reason ?? "human_root command");
+      return String(p.reason ?? "Human root command");
     case "human_graph_mutation":
-      return JSON.stringify(p.mutation ?? p).slice(0, 80);
+      return graphChange(p.mutation);
     default:
-      return JSON.stringify(p).slice(0, 80);
+      return "See decoded payload";
   }
 }
 
@@ -159,6 +190,7 @@ export function formatProposalOutcome(outcome: unknown): {
   label: string;
   isPassed: boolean;
 } {
+  if (outcome === "pending") return { label: "Pending", isPassed: false };
   if (outcome === "passed") {
     return { label: "Passed", isPassed: true };
   }
