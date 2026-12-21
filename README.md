@@ -1,5 +1,10 @@
 # Swarm Governor MCP Server
 
+<p align="center">
+  <a href="figures/topology.png"><img src="figures/topology.png" width="49%" alt="Swarm topology showing group membership, authority, and isolation links"></a>
+  <a href="figures/audit-vote.png"><img src="figures/audit-vote.png" width="49%" alt="Audit ledger with vote #1291 selected, showing the reviewer, proposal, and reason for approval"></a>
+</p>
+
 `governor` (`crates/swarm-governor-mcp`) is an authenticated MCP governance server, local signing proxy/daemon, persistent SQLite ledger, and offline auditor supporting post-quantum signatures (`ML-DSA-65` / `SLH-DSA`) and lightweight `ECDSA P-384` (`secp384r1` + SHA-384).
 
 **Security model:** Agents never see private keys, nonces, or raw ledger sequence/checkpoint metadata (`seq`, `covers_seq`, `resolved_seq`; note `proposal_id` is derived as `prop-<seq>`). Every agent connects through a host-side signer (`governor proxy` or `governor signer`) that binds the agent's identity at the transport boundary, authenticates via cryptographic challenge-response, signs mutations (`gov_propose`, `gov_vote`, `gov_escalate`), and verifies server checkpoints locally.
