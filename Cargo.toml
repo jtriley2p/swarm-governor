@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 authors = ["jtriley <jtriley15@gmail.com>"]
 repository = "https://github.com/jtriley2p/swarm-governor"
@@ -29,11 +29,11 @@ criterion = { version = "0.8", features = ["html_reports"] }
 futures-core = "0.3"
 getrandom = "0.4"
 hex = "0.4"
-ml-dsa = "0.1"
-p384 = "0.14"
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
 proptest = "1.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1.0"

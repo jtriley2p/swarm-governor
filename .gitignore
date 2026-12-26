@@ -3,3 +3,19 @@ target/
 web/node_modules/
 web/dist/
 
+# Governor state, credentials and temporary files from atomic writes
+.governor/
+*.key.json
+.*.key.json.*.tmp
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+admin_token
+.admin_token.*.tmp
+research_manifest.json
+.research_manifest.json.*.tmp
+governor.env
+.env
+.env.*
+!.env.example

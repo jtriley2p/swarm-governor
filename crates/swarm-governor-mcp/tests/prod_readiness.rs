@@ -120,6 +120,26 @@ fn strict_yaml_rejects_floats_duplicates_anchors_and_tags() {
     );
 }
 
+#[test]
+fn read_only_backup_includes_live_wal_and_rejects_source_writes() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = tmp.path().join("ledger.db");
+    let snapshot = tmp.path().join("snapshot.db");
+    let writer = EventStore::open(&ledger).unwrap();
+    let reader = EventStore::open_read_only(&ledger).unwrap();
+    writer.record_alert("test", "live", None, 1, 1).unwrap();
+
+    reader.backup_to(&snapshot).unwrap();
+    assert!(
+        reader
+            .record_alert("test", "forbidden", None, 2, 2)
+            .is_err()
+    );
+    let copy = EventStore::open_read_only(&snapshot).unwrap();
+    assert_eq!(copy.list_alerts(1).unwrap()[0].message, "live");
+    assert_eq!(writer.list_alerts(2).unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn probes_prometheus_metrics_and_online_backup() {
     let tmp = TempDir::new().unwrap();

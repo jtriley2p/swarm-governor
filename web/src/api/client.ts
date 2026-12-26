@@ -319,6 +319,7 @@ export interface FetchEventsParams {
   to_seq?: number;
   kind?: string;
   author?: string;
+  exact_author?: boolean;
   proposal_id?: string;
   limit?: number;
   order?: "asc" | "desc";
@@ -338,6 +339,7 @@ export function fetchEvents(
       to_seq: params.to_seq,
       kind: params.kind,
       author: params.author,
+      exact_author: params.exact_author ? "true" : undefined,
       proposal_id: params.proposal_id,
       limit: params.limit,
       order: params.order,
