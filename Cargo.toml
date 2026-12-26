@@ -21,7 +21,7 @@ swarm-governor-core = { version = "0.0.1", path = "crates/swarm-governor-core" }
 swarm-governor-std = { version = "0.0.1", path = "crates/swarm-governor-std" }
 async-trait = "0.1"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1.8"
 ciborium = "0.2"
 clap = { version = "4.5", features = ["derive", "env"] }
