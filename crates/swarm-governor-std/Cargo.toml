@@ -18,8 +18,8 @@ pqc = ["dep:ml-dsa", "dep:slh-dsa"]
 ecdsa-p384 = ["dep:p384"]
 
 [dependencies]
-ml-dsa = { workspace = true, default-features = false, features = ["alloc"], optional = true }
-p384 = { workspace = true, default-features = false, features = ["ecdsa", "alloc"], optional = true }
+ml-dsa = { workspace = true, optional = true }
+p384 = { workspace = true, optional = true }
 serde.workspace = true
 slh-dsa = { workspace = true, optional = true }
 swarm-governor-core.workspace = true
