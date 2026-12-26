@@ -521,6 +521,23 @@ async fn phase1_admin_endpoints_and_sse_streaming() {
     );
     assert_eq!(evs[0]["payload"]["action_type"], "update_jobs");
 
+    for (filter, count) in [
+        ("author=agent:worker", 2),
+        ("author=agent:worker&exact_author=true", 0),
+        ("author=agent:worker_1&exact_author=true", 2),
+    ] {
+        let page: JsonValue = client
+            .get(format!("{admin_url}/admin/events?{filter}"))
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), count, "{filter}");
+    }
+
     let ev_with_cbor: JsonValue = client
         .get(format!(
             "{admin_url}/admin/events?from_seq=1&to_seq=1&include_cbor=true"

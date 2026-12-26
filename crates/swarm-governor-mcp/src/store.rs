@@ -221,16 +221,13 @@ impl EventStore {
                 path.display()
             )));
         }
+        // Restrict the ledger itself. Connection-wide query_only would also prevent
+        // VACUUM INTO from writing a separate snapshot for governor backup.
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.execute_batch(
-            "
-            PRAGMA busy_timeout = 5000;
-            PRAGMA query_only = ON;
-            ",
-        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -911,7 +908,10 @@ impl EventStore {
     pub(crate) fn alert_page(&self, limit: usize) -> McpResult<(Vec<StoredHumanAlert>, usize)> {
         let limit_i64 = usize_to_sql_i64(limit, "limit")?;
         let conn = self.conn.lock().unwrap();
-        let total = conn.query_row("SELECT COUNT(*) FROM human_alerts", [], |row| row.get(0))?;
+        let total: i64 =
+            conn.query_row("SELECT COUNT(*) FROM human_alerts", [], |row| row.get(0))?;
+        let total =
+            usize::try_from(total).map_err(|_| McpError::Storage("invalid alert count".into()))?;
         let mut stmt = conn.prepare(
             "SELECT id, code, message, proposal_id, seq, created_at
              FROM human_alerts

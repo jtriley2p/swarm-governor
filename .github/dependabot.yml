@@ -5,13 +5,29 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-  - package-ecosystem: "npm"
+    groups:
+      cargo-routine:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: "bun"
     directory: "/web"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      bun-routine:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      docker-routine:
+        update-types: ["minor", "patch"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      actions-routine:
+        update-types: ["minor", "patch"]

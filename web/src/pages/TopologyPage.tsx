@@ -819,6 +819,63 @@ export function TopologyPage() {
         </div>
       </div>
 
+      {org && (
+        <details className="flint-surface">
+          <summary className="flint-label cursor-pointer px-4 py-2">
+            Group counts and strikes · {org.groups.length} groups
+            <span className="flint-code ml-4 text-[var(--color-text-subtle)]">
+              {org.sub_group_of.length} membership · {org.authority_over.length} authority ·{" "}
+              {org.isolated_from.length} isolation links
+            </span>
+          </summary>
+          {org.groups.length === 0 ? (
+            <p className="flint-small px-4 pb-3">No groups defined.</p>
+          ) : (
+            <div className="max-h-80 overflow-auto">
+              <table className="flint-code w-full text-right">
+                <thead className="flint-eyebrow sticky top-0 bg-[var(--color-bg-sunken)] text-[var(--color-text-muted)]">
+                  <tr>
+                    {["Group", "Kind", "Active", "Suspended", "Expelled", "Strikes"].map(
+                      (label, i) => (
+                        <th
+                          key={label}
+                          className={`px-4 py-2 font-medium ${i < 2 ? "text-left" : ""}`}
+                        >
+                          {label}
+                        </th>
+                      ),
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {org.groups.map(({ id, kind, counts }) => (
+                    <tr
+                      key={id}
+                      className="flint-row-interactive border-t-2 border-[var(--color-border-subtle)]"
+                    >
+                      <th className="px-4 text-left font-normal">
+                        <button
+                          type="button"
+                          className="py-2 underline underline-offset-4"
+                          onClick={() => handleFocusGroupOnCanvas(id)}
+                        >
+                          {id}
+                        </button>
+                      </th>
+                      <td className="px-4 text-left">{kind}</td>
+                      <td className="px-4">{counts.active}</td>
+                      <td className="px-4">{counts.suspended}</td>
+                      <td className="px-4">{counts.expelled}</td>
+                      <td className="px-4">{counts.total_strikes}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </details>
+      )}
+
       {/* Main Graph Canvas */}
       <div className="flint-surface relative h-[calc(100vh-232px)] min-h-[540px] w-full overflow-hidden">
         {orgQ.isLoading ? (

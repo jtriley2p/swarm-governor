@@ -1,8 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { fetchAnalytics } from "../api/client";
 import { adminKey } from "../api/queries";
-import type { AnalyticsResponse, AnalyticsWindow } from "../api/types";
+import type { AnalyticsResponse } from "../api/types";
 import { FlintLoader, FlintIcon } from "../components/FlintIcon";
 import { useUnixNow } from "../hooks/useNow";
 import { decisionTotals, durationLabel, percent } from "../lib/analytics";
@@ -14,8 +14,7 @@ export function AnalyticsPage() {
   const baseUrl = useGovernorStore((s) => s.adminBaseUrl);
   const token = useGovernorStore((s) => s.adminToken);
   const epoch = useGovernorStore((s) => s.connectionEpoch);
-  const [range, setRange] = useState<AnalyticsWindow>("24h");
-  const [action, setAction] = useState("");
+  const { range, action } = useGovernorStore((s) => s.analytics);
   const query = useQuery({
     queryKey: adminKey("analytics", baseUrl, epoch, range, action),
     queryFn: ({ signal }) => fetchAnalytics({ baseUrl, token }, range, action, signal),
@@ -40,10 +39,20 @@ export function AnalyticsPage() {
             aria-label="Action type"
             className="flint-select"
             value={action}
-            onChange={(e) => setAction(e.target.value)}
+            onChange={(e) =>
+              useGovernorStore.setState({
+                analytics: { range, action: e.target.value, bucket: null },
+              })
+            }
           >
             <option value="">All actions</option>
-            {(data?.actions ?? (action ? [action] : [])).map((a) => (
+            {action && !data?.actions.includes(action) && (
+              <option value={action}>
+                {action}
+                {data && " (unavailable)"}
+              </option>
+            )}
+            {data?.actions.map((a) => (
               <option key={a} value={a}>
                 {a}
               </option>
@@ -57,7 +66,9 @@ export function AnalyticsPage() {
                 className="flint-tab"
                 aria-pressed={range === w}
                 data-active={range === w}
-                onClick={() => setRange(w)}
+                onClick={() =>
+                  useGovernorStore.setState({ analytics: { range: w, action, bucket: null } })
+                }
               >
                 {w}
               </button>
@@ -285,13 +296,14 @@ function Measure({ label, part, total }: { label: string; part: number; total: n
   );
 }
 
-function ProposalLink({ id }: { id: string }) {
+function ProposalLink({ id, source }: { id: string; source: string }) {
   const jump = useGovernorStore((s) => s.jumpToProposalLedger);
   return (
     <button
       type="button"
       onClick={() => jump(id)}
       className="flint-btn-ghost flint-btn-sm"
+      data-return={`${source}-${id}`}
       aria-label={`Inspect ${id} in audit ledger`}
     >
       <span className="flint-code">{id}</span>
@@ -320,7 +332,7 @@ function PendingList({ data, receivedAt }: { data: AnalyticsResponse; receivedAt
           {data.attention.map((p) => (
             <tr key={p.id}>
               <td>
-                <ProposalLink id={p.id} />
+                <ProposalLink id={p.id} source="pending" />
                 {p.no_reserve && (
                   <span className="flint-badge flint-badge-warning">No reserve</span>
                 )}
@@ -342,11 +354,15 @@ function PendingList({ data, receivedAt }: { data: AnalyticsResponse; receivedAt
 }
 
 function DecisionFlow({ data }: { data: AnalyticsResponse }) {
-  const [selected, setSelected] = useState<number | null>(null);
+  const selected = useGovernorStore((s) => s.analytics.bucket);
   const { buckets, bucket_secs: step } = data;
   const high = Math.max(1, ...buckets.flatMap((b) => [b.opened, b.resolved]));
   const max = Math.ceil(high / 2) * 2;
-  const active = buckets[selected ?? buckets.length - 1];
+  // The server rolls bucket boundaries every second. Keep the selected interval's midpoint.
+  const match = buckets.find(
+    (b) => selected !== null && b.start <= selected && selected < b.start + step,
+  );
+  const active = match ?? buckets[buckets.length - 1];
   const stamp = (ts: number) => formatUnixDateTime(ts).slice(5, 19);
   const interval = (ts: number) => `${stamp(ts)} – ${stamp(ts + step - 1)}`;
   return (
@@ -371,7 +387,11 @@ function DecisionFlow({ data }: { data: AnalyticsResponse }) {
                 aria-pressed={b === active}
                 title={label}
                 type="button"
-                onClick={() => setSelected(i)}
+                onClick={() =>
+                  useGovernorStore.setState((s) => ({
+                    analytics: { ...s.analytics, bucket: b.start + Math.floor(step / 2) },
+                  }))
+                }
               >
                 <span className="opened" style={{ height: `${(100 * b.opened) / max}%` }} />
                 <span className="resolved" style={{ height: `${(100 * b.resolved) / max}%` }} />
@@ -385,6 +405,9 @@ function DecisionFlow({ data }: { data: AnalyticsResponse }) {
         <span>{stamp(data.server_time)}</span>
       </div>
       <div aria-live="polite" className="flow-details flint-code">
+        {selected !== null && !match && (
+          <p>The selected interval is outside this window. Showing the latest interval.</p>
+        )}
         <div className="analytics-row">
           <span>{interval(active.start)}</span>
           <span>
@@ -398,7 +421,7 @@ function DecisionFlow({ data }: { data: AnalyticsResponse }) {
             </span>
             {active[kind] > 5 && <span className="subtle">Latest 5</span>}
             {active[`${kind}_ids`].map((id) => (
-              <ProposalLink id={id} key={id} />
+              <ProposalLink id={id} source={kind} key={id} />
             ))}
           </div>
         ))}

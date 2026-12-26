@@ -37,7 +37,7 @@ export function AgentInspectorDrawer({
 
   const [showFullPubkey, setShowFullPubkey] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
-  const [activityTab, setActivityTab] = useState<"proposals" | "ballots">("proposals");
+  const activityTab = useGovernorStore((s) => s.agentActivity);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nowSecs = useUnixNow();
 
@@ -175,10 +175,11 @@ export function AgentInspectorDrawer({
               </h2>
               <button
                 type="button"
+                data-return="agent-events"
                 onClick={() => jumpToAgentLedger(agentId)}
                 className="group flint-btn-secondary flint-btn-sm shrink-0"
               >
-                Open ledger
+                Authored events
                 <FlintIcon role="right" size={16} className="flint-chevron-shift" />
               </button>
             </div>
@@ -195,7 +196,7 @@ export function AgentInspectorDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto">
+        <div data-scroll="agent" className="flex-1 overflow-y-auto">
           {detailQ.isLoading ? (
             <div className="p-[var(--component-card-padding)]">
               <FlintLoader label="Loading agent" />
@@ -208,6 +209,13 @@ export function AgentInspectorDrawer({
                   ? detailQ.error.message
                   : "Unable to load agent details."}
               </span>
+              <button
+                type="button"
+                className="flint-btn-secondary flint-btn-sm"
+                onClick={() => useGovernorStore.getState().setConnectionModalOpen(true)}
+              >
+                Connection
+              </button>
             </div>
           ) : (
             <div className="divide-y-2 divide-[var(--color-border-default)]">
@@ -505,7 +513,7 @@ export function AgentInspectorDrawer({
                   <button
                     type="button"
                     data-active={activityTab === "proposals"}
-                    onClick={() => setActivityTab("proposals")}
+                    onClick={() => useGovernorStore.setState({ agentActivity: "proposals" })}
                     className="flint-tab"
                   >
                     <span>Proposals</span>
@@ -516,7 +524,7 @@ export function AgentInspectorDrawer({
                   <button
                     type="button"
                     data-active={activityTab === "ballots"}
-                    onClick={() => setActivityTab("ballots")}
+                    onClick={() => useGovernorStore.setState({ agentActivity: "ballots" })}
                     className="flint-tab"
                   >
                     <span>Ballots</span>
