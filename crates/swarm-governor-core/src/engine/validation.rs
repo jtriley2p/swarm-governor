@@ -168,21 +168,50 @@ impl GovernorEngine {
     /// per-plugin validation of all module genesis configs, leaf voting rule configs,
     /// action specs, and proposal guards.
     pub fn validate_constitution(&self, constitution: &Constitution) -> Result<(), GovernorError> {
-        constitution.validate_structure()?;
+        self.validate_with_keys(constitution, false)
+    }
+
+    /// Validate an authoring draft, treating empty public key bytes as requests
+    /// for key generation. Callers must reject explicitly supplied empty keys.
+    /// Genesis and replay always require full `validate_constitution`.
+    pub fn validate_constitution_draft(
+        &self,
+        constitution: &Constitution,
+    ) -> Result<(), GovernorError> {
+        self.validate_with_keys(constitution, true)
+    }
+
+    fn validate_with_keys(
+        &self,
+        constitution: &Constitution,
+        allow_deferred: bool,
+    ) -> Result<(), GovernorError> {
+        constitution.validate_structure_with_keys(allow_deferred)?;
         self.validate_manifest(constitution)?;
 
+        let validate_key = |pk: &PublicKey, role| {
+            if allow_deferred && pk.as_bytes().is_empty() {
+                if !self.require_signature_scheme(pk.alg())?.supports_role(role) {
+                    return Err(GovernorError::SignatureAlgorithmMismatch);
+                }
+                return Ok(());
+            }
+            self.validate_pubkey_for_role(pk, role)
+        };
         // Validate all Genesis #0 public keys against registered SignatureSchemes and key roles.
         for (kid, pk) in &constitution.human_root_pubkeys {
-            self.validate_pubkey_for_role(pk, KeyRole::HumanRoot)
-                .map_err(|e| match e {
-                    GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
-                        format!("human root key `{kid}` algorithm `{}` is not permitted for human roots", pk.alg),
-                    ),
-                    other => other,
-                })?;
+            validate_key(pk, KeyRole::HumanRoot).map_err(|e| match e {
+                GovernorError::SignatureAlgorithmMismatch => {
+                    GovernorError::InvalidConstitution(format!(
+                        "human root key `{kid}` algorithm `{}` is not permitted for human roots",
+                        pk.alg
+                    ))
+                }
+                other => other,
+            })?;
         }
-        self.validate_pubkey_for_role(&constitution.server_pubkey, KeyRole::ServerOperational)
-            .map_err(|e| match e {
+        validate_key(&constitution.server_pubkey, KeyRole::ServerOperational).map_err(
+            |e| match e {
                 GovernorError::SignatureAlgorithmMismatch => {
                     GovernorError::InvalidConstitution(format!(
                         "server_pubkey algorithm `{}` is not permitted for server operational role",
@@ -190,8 +219,9 @@ impl GovernorEngine {
                     ))
                 }
                 other => other,
-            })?;
-        self.validate_pubkey_for_role(
+            },
+        )?;
+        validate_key(
             &constitution.server_checkpoint_pubkey,
             KeyRole::ServerCheckpoint,
         )
@@ -205,7 +235,7 @@ impl GovernorEngine {
             other => other,
         })?;
         for node in constitution.swarm_graph_genesis.agents.values() {
-            self.validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
+            validate_key(&node.pubkey, KeyRole::Agent)?;
         }
 
         // Validate module genesis configs for all modules referenced by `module_genesis` or

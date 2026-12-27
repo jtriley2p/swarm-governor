@@ -21,12 +21,17 @@ export PATH="$PWD/target/release:$PATH"
 
 mkdir -m 700 ~/governor-demo && cd ~/governor-demo &&
   governor init --write-template constitution.yaml &&
+  governor check constitution.yaml &&
   governor up --constitution constitution.yaml
 ```
 
 The first run creates `.governor/` with the ledger, signing keys, and client
 configuration. **Keep this directory private.** Later runs load the constitution
 from the ledger, so editing the YAML only affects new workspaces.
+
+Run [`governor check constitution.yaml`](doc/reference.md#checking-a-constitution)
+after editing the file to catch configuration errors before generating keys
+or creating a workspace.
 
 ### Try a proposal
 

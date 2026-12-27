@@ -89,6 +89,36 @@ the ledger and client files. Quote ratios and decimals such as `"2/3"` and
 See the [standard plugin registry](../crates/swarm-governor-std/src/lib.rs)
 for implementations.
 
+### Checking a constitution
+
+Run `governor check constitution.yaml` to validate a single YAML document
+offline. The command reads only the source file. It checks the graph,
+actions, policies, plugin settings and supplied public keys. For missing
+or `auto` keys, it checks that the algorithm supports the requested role
+and reports how many keys still need to be generated. Private key
+availability and dispatch bindings remain unchecked.
+
+A successful check prints a summary to stdout. Diagnostics on stderr
+include the file, line, column and field path where available. Warnings
+allow success. Invalid input or an I/O failure exits with status 1, and a
+usage error exits with 2.
+
+For `std.typed_kv`, the action's `key` or `param` field must be able to
+select at least one entry in `module_config.allowed_keys`. At least one
+selectable key must accept a value or list operation the action can
+supply. For example, if the only allowed key is `max_jobs`, a field of
+type `enum(max_job)` fails. With `enum(max_jobs, max_job)` the checker
+warns about the extra variant.
+
+Use mappings for graph records, actions and policies. The compiler rejects
+duplicate keys, anchors, aliases, explicit tags and parameter bounds that
+do not apply to the field type. The source limits are 64 levels of nesting
+and 1,000,000 YAML nodes, including mapping keys.
+
+Both `init --constitution` and first-run `up --constitution` use the same
+checks before generating keys. Existing ledgers keep their recorded
+constitution.
+
 ### Signing keys
 
 The default `signature_suite: pqc` uses ML-DSA-65 and SLH-DSA. Set

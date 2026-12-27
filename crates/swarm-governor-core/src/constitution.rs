@@ -286,6 +286,13 @@ impl Constitution {
     /// Validate all kernel-level Genesis #0 constitutional invariants (plugin-specific validation
     /// is performed by [`crate::engine::GovernorEngine::validate_constitution`]).
     pub fn validate_structure(&self) -> Result<(), GovernorError> {
+        self.validate_structure_with_keys(false)
+    }
+
+    pub(crate) fn validate_structure_with_keys(
+        &self,
+        allow_deferred: bool,
+    ) -> Result<(), GovernorError> {
         if self.constitution_version != CONSTITUTION_VERSION {
             return Err(GovernorError::InvalidConstitution(format!(
                 "unsupported constitution_version {} (expected {CONSTITUTION_VERSION})",
@@ -307,6 +314,9 @@ impl Constitution {
         }
         let mut seen_root_pks = BTreeSet::new();
         for (kid, pk) in &self.human_root_pubkeys {
+            if allow_deferred && pk.bytes.is_empty() {
+                continue;
+            }
             if pk.alg.trim().is_empty() || pk.bytes.is_empty() {
                 return Err(GovernorError::InvalidConstitution(format!(
                     "human root key `{kid}` must have non-empty alg and bytes"
@@ -318,13 +328,15 @@ impl Constitution {
                 )));
             }
         }
-        if self.server_pubkey.alg.trim().is_empty() || self.server_pubkey.bytes.is_empty() {
+        if self.server_pubkey.alg.trim().is_empty()
+            || (!allow_deferred && self.server_pubkey.bytes.is_empty())
+        {
             return Err(GovernorError::InvalidConstitution(
                 "server_pubkey must have non-empty alg and bytes".into(),
             ));
         }
         if self.server_checkpoint_pubkey.alg.trim().is_empty()
-            || self.server_checkpoint_pubkey.bytes.is_empty()
+            || (!allow_deferred && self.server_checkpoint_pubkey.bytes.is_empty())
         {
             return Err(GovernorError::InvalidConstitution(
                 "server_checkpoint_pubkey must have non-empty alg and bytes".into(),
@@ -380,19 +392,24 @@ impl Constitution {
         }
 
         // Validate Genesis OrgGraph invariants.
-        self.swarm_graph_genesis.validate(max_weight)?;
+        self.swarm_graph_genesis
+            .validate_graph(max_weight, allow_deferred)?;
 
         // Enforce pairwise public key uniqueness across ALL roles (HumanRoot, ServerOperational,
         // ServerCheckpoint, and Genesis Agents) to prevent cross-role key reuse (e.g. under ecdsa-p384).
         let mut all_pks: BTreeSet<&PublicKey> = seen_root_pks;
-        if !all_pks.insert(&self.server_pubkey) {
+        if (!allow_deferred || !self.server_pubkey.bytes.is_empty())
+            && !all_pks.insert(&self.server_pubkey)
+        {
             return Err(GovernorError::DuplicateOrRevokedPublicKey);
         }
-        if !all_pks.insert(&self.server_checkpoint_pubkey) {
+        if (!allow_deferred || !self.server_checkpoint_pubkey.bytes.is_empty())
+            && !all_pks.insert(&self.server_checkpoint_pubkey)
+        {
             return Err(GovernorError::DuplicateOrRevokedPublicKey);
         }
         for node in self.swarm_graph_genesis.agents.values() {
-            if !all_pks.insert(&node.pubkey) {
+            if (!allow_deferred || !node.pubkey.bytes.is_empty()) && !all_pks.insert(&node.pubkey) {
                 return Err(GovernorError::DuplicateOrRevokedPublicKey);
             }
         }

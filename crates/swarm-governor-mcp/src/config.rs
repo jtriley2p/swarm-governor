@@ -22,8 +22,10 @@ use swarm_governor_core::{
     to_canonical_cbor,
 };
 use yaml_rust2::Yaml as YamlValue;
-use yaml_rust2::parser::{Event as YamlEvent, EventReceiver, Parser as YamlParser};
-use yaml_rust2::scanner::TScalarStyle;
+
+mod source;
+mod typed_kv;
+use source::{Locations, parse_source};
 use zeroize::Zeroizing;
 
 use crate::error::{McpError, McpResult};
@@ -193,215 +195,6 @@ fn yaml_to_canonical_value_depth(v: &YamlValue, depth: usize) -> McpResult<Canon
     }
 }
 
-enum YamlFrame {
-    Seq(Vec<CanonicalValue>),
-    Map {
-        entries: BTreeMap<String, CanonicalValue>,
-        pending_key: Option<String>,
-    },
-}
-
-struct StrictYamlBuilder {
-    stack: Vec<YamlFrame>,
-    docs: Vec<CanonicalValue>,
-    err: Option<McpError>,
-}
-
-impl StrictYamlBuilder {
-    fn new() -> Self {
-        Self {
-            stack: Vec::new(),
-            docs: Vec::new(),
-            err: None,
-        }
-    }
-
-    fn push_value(&mut self, val: CanonicalValue) {
-        match self.stack.last_mut() {
-            None => self.docs.push(val),
-            Some(YamlFrame::Seq(items)) => items.push(val),
-            Some(YamlFrame::Map {
-                entries,
-                pending_key,
-            }) => {
-                if let Some(key) = pending_key.take() {
-                    if entries.insert(key.clone(), val).is_some() {
-                        self.err = Some(McpError::Config(format!("duplicate YAML key `{key}`")));
-                    }
-                } else {
-                    match val {
-                        CanonicalValue::String(k) => *pending_key = Some(k),
-                        _ => {
-                            self.err =
-                                Some(McpError::Config("YAML mapping keys must be strings".into()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn parse_plain_scalar(v: &str) -> McpResult<CanonicalValue> {
-        match v {
-            "" | "~" | "null" | "Null" | "NULL" => return Ok(CanonicalValue::Null),
-            "true" | "True" | "TRUE" => return Ok(CanonicalValue::Bool(true)),
-            "false" | "False" | "FALSE" => return Ok(CanonicalValue::Bool(false)),
-            _ => {}
-        }
-        if let Some(hex) = v.strip_prefix("0x")
-            && let Ok(u) = u64::from_str_radix(hex, 16)
-        {
-            return Ok(CanonicalValue::Int(i128::from(u)));
-        }
-        if let Some(oct) = v.strip_prefix("0o")
-            && let Ok(u) = u64::from_str_radix(oct, 8)
-        {
-            return Ok(CanonicalValue::Int(i128::from(u)));
-        }
-        let int_str = v.strip_prefix('+').unwrap_or(v);
-        if let Ok(u) = int_str.parse::<u64>() {
-            return Ok(CanonicalValue::Int(i128::from(u)));
-        }
-        if let Ok(i) = v.parse::<i64>() {
-            return Ok(CanonicalValue::Int(i128::from(i)));
-        }
-        match YamlValue::from_str(v) {
-            YamlValue::Real(_) => Err(McpError::Config(format!(
-                "floating-point YAML literal `{v}` is forbidden; quote exact decimal or rational strings (e.g. \"10.0\", \"2/3\")"
-            ))),
-            YamlValue::Integer(i) => Ok(CanonicalValue::Int(i128::from(i))),
-            YamlValue::Boolean(b) => Ok(CanonicalValue::Bool(b)),
-            YamlValue::Null => Ok(CanonicalValue::Null),
-            YamlValue::String(s) => Ok(CanonicalValue::String(s)),
-            _ => Ok(CanonicalValue::String(v.to_owned())),
-        }
-    }
-}
-
-impl EventReceiver for StrictYamlBuilder {
-    fn on_event(&mut self, ev: YamlEvent) {
-        if self.err.is_some() {
-            return;
-        }
-        match ev {
-            YamlEvent::Nothing
-            | YamlEvent::StreamStart
-            | YamlEvent::StreamEnd
-            | YamlEvent::DocumentStart
-            | YamlEvent::DocumentEnd => {}
-            YamlEvent::Alias(_) => {
-                self.err = Some(McpError::Config(
-                    "YAML aliases are not supported in constitution files".into(),
-                ));
-            }
-            YamlEvent::Scalar(val, style, anchor_id, tag) => {
-                if anchor_id != 0 {
-                    self.err = Some(McpError::Config(
-                        "YAML anchors are not supported in constitution files".into(),
-                    ));
-                    return;
-                }
-                if let Some(t) = tag {
-                    self.err = Some(McpError::Config(format!(
-                        "YAML tag `{}{}` is not supported",
-                        t.handle, t.suffix
-                    )));
-                    return;
-                }
-                let cv = match style {
-                    TScalarStyle::Plain => match Self::parse_plain_scalar(&val) {
-                        Ok(cv) => cv,
-                        Err(e) => {
-                            self.err = Some(e);
-                            return;
-                        }
-                    },
-                    _ => CanonicalValue::String(val),
-                };
-                self.push_value(cv);
-            }
-            YamlEvent::SequenceStart(anchor_id, tag) => {
-                if anchor_id != 0 {
-                    self.err = Some(McpError::Config(
-                        "YAML anchors are not supported in constitution files".into(),
-                    ));
-                    return;
-                }
-                if let Some(t) = tag {
-                    self.err = Some(McpError::Config(format!(
-                        "YAML tag `{}{}` is not supported",
-                        t.handle, t.suffix
-                    )));
-                    return;
-                }
-                if self.stack.len() >= MAX_YAML_DEPTH {
-                    self.err = Some(McpError::Config(format!(
-                        "YAML nesting depth exceeds maximum allowed ({MAX_YAML_DEPTH})"
-                    )));
-                    return;
-                }
-                self.stack.push(YamlFrame::Seq(Vec::new()));
-            }
-            YamlEvent::SequenceEnd => match self.stack.pop() {
-                Some(YamlFrame::Seq(items)) => self.push_value(CanonicalValue::Array(items)),
-                _ => {
-                    self.err = Some(McpError::Config("malformed YAML sequence".into()));
-                }
-            },
-            YamlEvent::MappingStart(anchor_id, tag) => {
-                if anchor_id != 0 {
-                    self.err = Some(McpError::Config(
-                        "YAML anchors are not supported in constitution files".into(),
-                    ));
-                    return;
-                }
-                if let Some(t) = tag {
-                    self.err = Some(McpError::Config(format!(
-                        "YAML tag `{}{}` is not supported",
-                        t.handle, t.suffix
-                    )));
-                    return;
-                }
-                if self.stack.len() >= MAX_YAML_DEPTH {
-                    self.err = Some(McpError::Config(format!(
-                        "YAML nesting depth exceeds maximum allowed ({MAX_YAML_DEPTH})"
-                    )));
-                    return;
-                }
-                self.stack.push(YamlFrame::Map {
-                    entries: BTreeMap::new(),
-                    pending_key: None,
-                });
-            }
-            YamlEvent::MappingEnd => match self.stack.pop() {
-                Some(YamlFrame::Map {
-                    entries,
-                    pending_key: None,
-                }) => self.push_value(CanonicalValue::Map(entries)),
-                _ => {
-                    self.err = Some(McpError::Config("malformed YAML mapping".into()));
-                }
-            },
-        }
-    }
-}
-
-fn parse_yaml_str_to_canonical_value(yaml_str: &str) -> McpResult<CanonicalValue> {
-    let mut parser = YamlParser::new_from_str(yaml_str);
-    let mut builder = StrictYamlBuilder::new();
-    parser.load(&mut builder, true)?;
-    if let Some(err) = builder.err {
-        return Err(err);
-    }
-    match builder.docs.len() {
-        0 => Err(McpError::Config("constitution YAML is empty".into())),
-        1 => Ok(builder.docs.pop().unwrap()),
-        _ => Err(McpError::Config(
-            "multi-document constitution YAML is not supported".into(),
-        )),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Declarative v2 YAML Skeleton Types (Deserialized from Float-Free CanonicalValue)
 // ---------------------------------------------------------------------------
@@ -421,11 +214,8 @@ struct RawConstitution {
     constitution_version: u32,
     #[serde(default)]
     signature_suite: SignatureSuite,
-    #[serde(default)]
     human_root_pubkeys: Option<BTreeMap<KeyId, Option<String>>>,
-    #[serde(default)]
     server_pubkey: Option<String>,
-    #[serde(default)]
     server_checkpoint_pubkey: Option<String>,
     swarm_graph_genesis: RawOrgGraph,
     #[serde(default)]
@@ -508,36 +298,23 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> McpResult<()> {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
-    #[serde(default)]
     ttl: Option<u64>,
-    #[serde(default)]
     ballot_visibility_after_close: Option<BallotVisibility>,
-    #[serde(default)]
     early_finalize: Option<bool>,
-    #[serde(default)]
     t_replace: Option<u64>,
-    #[serde(default)]
     quorum: Option<Ratio>,
-    #[serde(default)]
     max_weight: Option<YamlWeight>,
-    #[serde(default)]
     escalation_rate_limit: Option<EscalationRateLimit>,
-    #[serde(default)]
     payload_caps: Option<PayloadCaps>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct RawOrgGraph {
-    #[serde(default)]
     groups: Vec<RawGroup>,
-    #[serde(default)]
     agents: Vec<RawAgent>,
-    #[serde(default)]
     sub_group_of: Vec<RawSubGroup>,
-    #[serde(default)]
     authority_over: Vec<RawAuthorityEdge>,
-    #[serde(default)]
     isolated_from: Vec<[GroupId; 2]>,
 }
 
@@ -554,7 +331,6 @@ struct RawGroup {
 #[serde(deny_unknown_fields)]
 struct RawAgent {
     id: AgentId,
-    #[serde(default)]
     pubkey: Option<String>,
     #[serde(default)]
     groups: BTreeSet<GroupId>,
@@ -575,7 +351,6 @@ struct RawAuthorityEdge {
     source: AuthoritySource,
     target: GroupId,
     weight: YamlWeight,
-    #[serde(default)]
     scope: Option<String>,
 }
 
@@ -583,9 +358,7 @@ struct RawAuthorityEdge {
 #[serde(deny_unknown_fields)]
 struct RawAction {
     module: String,
-    #[serde(default)]
     module_config: Option<CanonicalValue>,
-    #[serde(default)]
     scope: Option<String>,
     proposers: GroupId,
     policy: RawPolicy,
@@ -595,20 +368,16 @@ struct RawAction {
     guards: Vec<CanonicalValue>,
     #[serde(default)]
     params_schema: BTreeMap<String, RawParamField>,
-    #[serde(default)]
     ttl: Option<u64>,
-    #[serde(default)]
     ballot_visibility_after_close: Option<BallotVisibility>,
-    #[serde(default)]
     early_finalize: Option<bool>,
-    #[serde(default)]
     t_replace: Option<u64>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum RawPolicy {
-    Immediate,
+    Immediate {},
     Leaf {
         group: GroupId,
         rule: CanonicalValue,
@@ -639,7 +408,7 @@ struct RawWeightedChild {
     weight: YamlWeight,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawParamFieldDetailed {
     #[serde(rename = "type")]
@@ -699,286 +468,82 @@ fn compile_guard(cv: CanonicalValue, engine: &GovernorEngine) -> McpResult<Plugi
 }
 
 fn compile_policy(raw: RawPolicy, engine: &GovernorEngine) -> McpResult<Policy> {
-    match raw {
-        RawPolicy::Immediate => Ok(Policy::Immediate),
-        RawPolicy::Leaf { group, rule } => Ok(Policy::Leaf(LeafPolicy::group(
-            group,
-            compile_rule(rule, engine)?,
-        ))),
-        RawPolicy::Sortition { pool, k, rule } => Ok(Policy::Leaf(LeafPolicy::sortition(
-            pool,
-            k,
-            compile_rule(rule, engine)?,
-        ))),
-        RawPolicy::All { policies } => Ok(Policy::All(
-            policies
-                .into_iter()
-                .map(|p| compile_policy(p, engine))
-                .collect::<McpResult<Vec<_>>>()?,
-        )),
-        RawPolicy::Any { policies } => Ok(Policy::Any(
-            policies
-                .into_iter()
-                .map(|p| compile_policy(p, engine))
-                .collect::<McpResult<Vec<_>>>()?,
-        )),
-        RawPolicy::WeightedCombine { children } => Ok(Policy::WeightedCombine(
+    let children = |items: Vec<RawPolicy>| {
+        items
+            .into_iter()
+            .map(|p| compile_policy(p, engine))
+            .collect::<McpResult<_>>()
+    };
+    Ok(match raw {
+        RawPolicy::Immediate {} => Policy::Immediate,
+        RawPolicy::Leaf { group, rule } => {
+            Policy::Leaf(LeafPolicy::group(group, compile_rule(rule, engine)?))
+        }
+        RawPolicy::Sortition { pool, k, rule } => {
+            Policy::Leaf(LeafPolicy::sortition(pool, k, compile_rule(rule, engine)?))
+        }
+        RawPolicy::All { policies } => Policy::All(children(policies)?),
+        RawPolicy::Any { policies } => Policy::Any(children(policies)?),
+        RawPolicy::Sequential { stages } => Policy::Sequential(children(stages)?),
+        RawPolicy::WeightedCombine { children } => Policy::WeightedCombine(
             children
                 .into_iter()
                 .map(|c| Ok((compile_policy(c.policy, engine)?, c.weight.0)))
-                .collect::<McpResult<Vec<_>>>()?,
-        )),
-        RawPolicy::Sequential { stages } => Ok(Policy::Sequential(
-            stages
-                .into_iter()
-                .map(|s| compile_policy(s, engine))
-                .collect::<McpResult<Vec<_>>>()?,
-        )),
-    }
-}
-
-#[derive(Default)]
-struct ParamTypeBounds {
-    max_bytes: Option<usize>,
-    max_items: Option<usize>,
-    max_item_bytes: Option<usize>,
-    min: Option<u64>,
-    max: Option<u64>,
-    variants: Option<Vec<String>>,
+                .collect::<McpResult<_>>()?,
+        ),
+    })
 }
 
 fn compile_param_field(raw: RawParamField, field_name: &str) -> McpResult<ParamFieldSpec> {
-    let (ty_str, required, bounds) = match raw {
+    let mut field = match raw {
+        RawParamField::Detailed(field) => field,
         RawParamField::Shorthand(s) => {
             let s = s.trim();
-            if let Some(rest) = s
+            let optional = s
                 .strip_prefix("optional<")
-                .and_then(|x| x.strip_suffix('>'))
-            {
-                (rest.trim().to_owned(), false, ParamTypeBounds::default())
-            } else {
-                (s.to_owned(), true, ParamTypeBounds::default())
+                .and_then(|x| x.strip_suffix('>'));
+            RawParamFieldDetailed {
+                ty: optional.unwrap_or(s).trim().to_owned(),
+                required: optional.is_none(),
+                ..Default::default()
             }
         }
-        RawParamField::Detailed(RawParamFieldDetailed {
-            ty,
-            required,
-            max_bytes,
-            max_items,
-            max_item_bytes,
-            min,
-            max,
-            variants,
-        }) => (
-            ty,
-            required,
-            ParamTypeBounds {
-                max_bytes,
-                max_items,
-                max_item_bytes,
-                min,
-                max,
-                variants,
-            },
-        ),
     };
 
-    let ty = parse_param_type(&ty_str, field_name, bounds)?;
-    Ok(ParamFieldSpec { ty, required })
-}
-
-fn reject_inapplicable_bounds(
-    field_name: &str,
-    ty: &str,
-    checks: &[(&str, bool)],
-) -> McpResult<()> {
-    for &(bound_name, present) in checks {
-        if present {
-            return Err(McpError::Config(format!(
-                "bound `{bound_name}` is not applicable to `{ty}` param field `{field_name}`"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn parse_param_type(s: &str, field_name: &str, b: ParamTypeBounds) -> McpResult<ParamType> {
-    if let Some(inner) = s.strip_prefix("enum(").and_then(|x| x.strip_suffix(')')) {
-        reject_inapplicable_bounds(
-            field_name,
-            "enum(...)",
-            &[
-                ("max_bytes", b.max_bytes.is_some()),
-                ("max_items", b.max_items.is_some()),
-                ("max_item_bytes", b.max_item_bytes.is_some()),
-                ("min", b.min.is_some()),
-                ("max", b.max.is_some()),
-                ("variants", b.variants.is_some()),
-            ],
-        )?;
-        if inner.trim().is_empty() {
-            return Err(McpError::Config(format!(
-                "enum `{field_name}` must declare at least one non-empty variant"
-            )));
-        }
-        let mut variants = Vec::new();
-        for part in inner.split(',') {
-            let v = part.trim().trim_matches('"').trim_matches('\'').trim();
-            if v.is_empty() {
-                return Err(McpError::Config(format!(
-                    "enum `{field_name}` contains an empty variant"
-                )));
-            }
-            variants.push(v.to_owned());
-        }
-        return Ok(ParamType::Enum { variants });
-    }
-    match s {
-        "string" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "string",
-                &[
-                    ("max_items", b.max_items.is_some()),
-                    ("max_item_bytes", b.max_item_bytes.is_some()),
-                    ("min", b.min.is_some()),
-                    ("max", b.max.is_some()),
-                    ("variants", b.variants.is_some()),
-                ],
-            )?;
-            Ok(ParamType::String {
-                max_bytes: b.max_bytes,
-            })
-        }
-        "list<string>" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "list<string>",
-                &[
-                    ("max_bytes", b.max_bytes.is_some()),
-                    ("min", b.min.is_some()),
-                    ("max", b.max.is_some()),
-                    ("variants", b.variants.is_some()),
-                ],
-            )?;
-            Ok(ParamType::StringList {
-                max_items: b.max_items,
-                max_item_bytes: b.max_item_bytes,
-            })
-        }
-        "bytes" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "bytes",
-                &[
-                    ("max_items", b.max_items.is_some()),
-                    ("max_item_bytes", b.max_item_bytes.is_some()),
-                    ("min", b.min.is_some()),
-                    ("max", b.max.is_some()),
-                    ("variants", b.variants.is_some()),
-                ],
-            )?;
-            Ok(ParamType::Bytes {
-                max_bytes: b.max_bytes,
-            })
-        }
+    // Consume only bounds supported by this type. Anything left is a schema error.
+    let name = field.ty.as_str();
+    let ty = match name {
+        "string" => ParamType::String {
+            max_bytes: field.max_bytes.take(),
+        },
+        "bytes" => ParamType::Bytes {
+            max_bytes: field.max_bytes.take(),
+        },
+        "list<string>" => ParamType::StringList {
+            max_items: field.max_items.take(),
+            max_item_bytes: field.max_item_bytes.take(),
+        },
         "u64" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "u64",
-                &[
-                    ("max_bytes", b.max_bytes.is_some()),
-                    ("max_items", b.max_items.is_some()),
-                    ("max_item_bytes", b.max_item_bytes.is_some()),
-                    ("variants", b.variants.is_some()),
-                ],
-            )?;
-            if let (Some(min), Some(max)) = (b.min, b.max)
+            if let (Some(min), Some(max)) = (field.min, field.max)
                 && min > max
             {
                 return Err(McpError::Config(format!(
                     "u64 param field `{field_name}` has min ({min}) > max ({max})"
                 )));
             }
-            Ok(ParamType::U64 {
-                min: b.min,
-                max: b.max,
-            })
+            ParamType::U64 {
+                min: field.min.take(),
+                max: field.max.take(),
+            }
         }
-        "bool" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "bool",
-                &[
-                    ("max_bytes", b.max_bytes.is_some()),
-                    ("max_items", b.max_items.is_some()),
-                    ("max_item_bytes", b.max_item_bytes.is_some()),
-                    ("min", b.min.is_some()),
-                    ("max", b.max.is_some()),
-                    ("variants", b.variants.is_some()),
-                ],
-            )?;
-            Ok(ParamType::Bool)
-        }
-        "AgentId" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "AgentId",
-                &[
-                    ("max_bytes", b.max_bytes.is_some()),
-                    ("max_items", b.max_items.is_some()),
-                    ("max_item_bytes", b.max_item_bytes.is_some()),
-                    ("min", b.min.is_some()),
-                    ("max", b.max.is_some()),
-                    ("variants", b.variants.is_some()),
-                ],
-            )?;
-            Ok(ParamType::AgentId)
-        }
-        "list<AgentId>" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "list<AgentId>",
-                &[
-                    ("max_bytes", b.max_bytes.is_some()),
-                    ("max_item_bytes", b.max_item_bytes.is_some()),
-                    ("min", b.min.is_some()),
-                    ("max", b.max.is_some()),
-                    ("variants", b.variants.is_some()),
-                ],
-            )?;
-            Ok(ParamType::AgentIdList {
-                max_items: b.max_items,
-            })
-        }
-        "list<EvidenceRef>" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "list<EvidenceRef>",
-                &[
-                    ("max_bytes", b.max_bytes.is_some()),
-                    ("max_items", b.max_items.is_some()),
-                    ("max_item_bytes", b.max_item_bytes.is_some()),
-                    ("min", b.min.is_some()),
-                    ("max", b.max.is_some()),
-                    ("variants", b.variants.is_some()),
-                ],
-            )?;
-            Ok(ParamType::EvidenceRefList)
-        }
+        "bool" => ParamType::Bool,
+        "AgentId" => ParamType::AgentId,
+        "list<AgentId>" => ParamType::AgentIdList {
+            max_items: field.max_items.take(),
+        },
+        "list<EvidenceRef>" => ParamType::EvidenceRefList,
         "enum" => {
-            reject_inapplicable_bounds(
-                field_name,
-                "enum",
-                &[
-                    ("max_bytes", b.max_bytes.is_some()),
-                    ("max_items", b.max_items.is_some()),
-                    ("max_item_bytes", b.max_item_bytes.is_some()),
-                    ("min", b.min.is_some()),
-                    ("max", b.max.is_some()),
-                ],
-            )?;
-            let variants = b.variants.ok_or_else(|| {
+            let variants = field.variants.take().ok_or_else(|| {
                 McpError::Config(format!("enum `{field_name}` missing `variants`"))
             })?;
             if variants.is_empty() {
@@ -986,17 +551,55 @@ fn parse_param_type(s: &str, field_name: &str, b: ParamTypeBounds) -> McpResult<
                     "enum `{field_name}` must declare at least one variant"
                 )));
             }
-            if variants.iter().any(|v| v.trim().is_empty()) {
-                return Err(McpError::Config(format!(
-                    "enum `{field_name}` contains an empty variant"
-                )));
-            }
-            Ok(ParamType::Enum { variants })
+            ParamType::Enum { variants }
         }
-        other => Err(McpError::Config(format!(
-            "unsupported param type `{other}` on field `{field_name}`"
-        ))),
+        other => {
+            let Some(inner) = other
+                .strip_prefix("enum(")
+                .and_then(|s| s.strip_suffix(')'))
+            else {
+                return Err(McpError::Config(format!(
+                    "unsupported param type `{other}` on field `{field_name}`"
+                )));
+            };
+            let variants = inner
+                .split(',')
+                .map(|part| {
+                    part.trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .trim()
+                        .to_owned()
+                })
+                .collect();
+            ParamType::Enum { variants }
+        }
+    };
+    for (bound, present) in [
+        ("max_bytes", field.max_bytes.is_some()),
+        ("max_items", field.max_items.is_some()),
+        ("max_item_bytes", field.max_item_bytes.is_some()),
+        ("min", field.min.is_some()),
+        ("max", field.max.is_some()),
+        ("variants", field.variants.is_some()),
+    ] {
+        if present {
+            return Err(McpError::Config(format!(
+                "bound `{bound}` is not applicable to `{name}` param field `{field_name}`"
+            )));
+        }
     }
+    if let ParamType::Enum { variants } = &ty
+        && variants.iter().any(|v| v.trim().is_empty())
+    {
+        return Err(McpError::Config(format!(
+            "enum `{field_name}` contains an empty variant"
+        )));
+    }
+    Ok(ParamFieldSpec {
+        ty,
+        required: field.required,
+    })
 }
 
 fn parse_voter_exclusion(s: &str) -> McpResult<VoterExclusion> {
@@ -1023,36 +626,38 @@ fn mint_seed_for_alg(alg: &str) -> McpResult<SigningKeySeed> {
     }
 }
 
-fn parse_or_mint_key(
-    val: Option<&str>,
-    default_alg: &str,
-    store_seed: impl FnOnce(SigningKeySeed) -> McpResult<()>,
-) -> McpResult<PublicKey> {
-    match val.map(str::trim) {
-        None | Some("") => {
-            let seed = mint_seed_for_alg(default_alg)?;
-            let pk = seed.public_key();
-            store_seed(seed)?;
-            Ok(pk)
-        }
-        Some(s) if s.eq_ignore_ascii_case("auto") => {
-            let seed = mint_seed_for_alg(default_alg)?;
-            let pk = seed.public_key();
-            store_seed(seed)?;
-            Ok(pk)
-        }
-        Some(s) => {
-            if let Some((prefix, rest)) = s.split_once(':')
-                && rest.trim().eq_ignore_ascii_case("auto")
-            {
-                let seed = mint_seed_for_alg(prefix)?;
-                let pk = seed.public_key();
-                store_seed(seed)?;
-                return Ok(pk);
-            }
-            parse_public_key(s, default_alg)
-        }
+// An empty byte vector is reserved for a deferred key in a private draft.
+// Explicit keys are always decoded and checked, including when no keys are minted.
+fn parse_key_request(val: Option<&str>, default_alg: &str) -> McpResult<PublicKey> {
+    let input = val.unwrap_or_default().trim();
+    let (alg, bytes) = input.split_once(':').unwrap_or((default_alg, input));
+    if input.is_empty() || bytes.trim().eq_ignore_ascii_case("auto") {
+        let alg = normalize_alg_name(alg)
+            .map_err(|_| McpError::Config("unsupported automatic key algorithm".into()))?;
+        return Ok(PublicKey::new(alg, Vec::new()));
     }
+    let pk = parse_public_key(input, default_alg)
+        .map_err(|_| McpError::Config("invalid explicit public key".into()))?;
+    if pk.as_bytes().is_empty() {
+        return Err(McpError::Config("empty explicit public key".into()));
+    }
+    Ok(pk)
+}
+
+fn key_path(path: &str) -> bool {
+    path == "server_pubkey"
+        || path == "server_checkpoint_pubkey"
+        || path.starts_with("human_root_pubkeys.")
+        || (path.starts_with("swarm_graph_genesis.agents[") && path.ends_with("].pubkey"))
+}
+
+fn materialize(pk: &mut PublicKey) -> McpResult<Option<SigningKeySeed>> {
+    if !pk.as_bytes().is_empty() {
+        return Ok(None);
+    }
+    let seed = mint_seed_for_alg(pk.alg())?;
+    *pk = seed.public_key();
+    Ok(Some(seed))
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,73 +690,236 @@ impl StagedConstitution {
     }
 }
 
-fn compile_constitution_staged(
-    yaml_str: &str,
-    engine: &GovernorEngine,
-) -> McpResult<StagedConstitution> {
-    // Step 1: Parse YAML strictly and reject floats, anchors/aliases, tags, and duplicate keys.
-    let root_cv = parse_yaml_str_to_canonical_value(yaml_str)?;
-    let raw: RawConstitution = root_cv
-        .deserialize_into()
-        .map_err(|e| McpError::Config(format!("invalid constitution v2 YAML: {e}")))?;
+struct Draft {
+    constitution: Constitution,
+    warning_count: usize,
+}
 
+impl Draft {
+    fn read(path: &Path, engine: &GovernorEngine) -> McpResult<Self> {
+        Self::compile(
+            &fs::read_to_string(path)?,
+            &path.display().to_string(),
+            engine,
+        )
+    }
+
+    fn compile(yaml_str: &str, file: &str, engine: &GovernorEngine) -> McpResult<Self> {
+        let (source, locations) = parse_source(yaml_str, file)?;
+        let constitution = compile_source(&source, &locations, engine)?;
+        let mut warnings = typed_kv::check(&constitution, &locations)?;
+        if !warnings.is_empty() {
+            eprintln!("{}", locations.report(&mut warnings));
+        }
+        Ok(Self {
+            constitution,
+            warning_count: warnings.len(),
+        })
+    }
+
+    fn stage(self, engine: &GovernorEngine) -> McpResult<StagedConstitution> {
+        let mut constitution = self.constitution;
+        let mut staged_roots = Vec::new();
+        let mut staged_agents = Vec::new();
+        for (id, pk) in &mut constitution.human_root_pubkeys {
+            if let Some(seed) = materialize(pk)? {
+                staged_roots.push((id.clone(), seed));
+            }
+        }
+        let staged_server_op = materialize(&mut constitution.server_pubkey)?;
+        let staged_server_cp = materialize(&mut constitution.server_checkpoint_pubkey)?;
+        for (id, node) in &mut constitution.swarm_graph_genesis.agents {
+            if let Some(seed) = materialize(&mut node.pubkey)? {
+                staged_agents.push((id.clone(), seed));
+            }
+        }
+        engine.validate_constitution(&constitution)?;
+        Ok(StagedConstitution {
+            constitution,
+            staged_roots,
+            staged_agents,
+            staged_server_op,
+            staged_server_cp,
+        })
+    }
+}
+
+/// Validate a source document without accessing a workspace or minting keys.
+pub fn check_constitution(path: &Path, engine: &GovernorEngine) -> McpResult<String> {
+    let draft = Draft::read(path, engine)?;
+    let c = &draft.constitution;
+    let graph = &c.swarm_graph_genesis;
+    let deferred = c
+        .human_root_pubkeys
+        .values()
+        .chain([&c.server_pubkey, &c.server_checkpoint_pubkey])
+        .chain(graph.agents.values().map(|a| &a.pubkey))
+        .filter(|k| k.as_bytes().is_empty())
+        .count();
+    let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+    Ok(format!(
+        "{}, {}, {}, {}, {}\n",
+        count(graph.agents.len(), "agent"),
+        count(graph.groups.len(), "group"),
+        count(c.actions.len(), "action"),
+        count(deferred, "deferred key check"),
+        count(draft.warning_count, "warning")
+    ))
+}
+
+fn compile_source(
+    source: &CanonicalValue,
+    locations: &Locations,
+    engine: &GovernorEngine,
+) -> McpResult<Constitution> {
+    let raw: RawConstitution = serde_path_to_error::deserialize(serde_json::to_value(source)?)
+        .map_err(|e| {
+            let path = e.path().to_string();
+            if key_path(&path) || path == "human_root_pubkeys" {
+                locations.error(&path, "invalid public key scalar")
+            } else {
+                locations.error(
+                    &path,
+                    format!("invalid constitution v2 YAML: {}", e.inner()),
+                )
+            }
+        })?;
+    compile_draft(raw, engine, locations)
+}
+
+fn compile_action(
+    act: RawAction,
+    engine: &GovernorEngine,
+    graph: &OrgGraph,
+) -> Result<ActionSpec, (String, McpError)> {
+    let plugin = engine.action_module(&act.module).ok_or_else(|| {
+        (
+            "module".into(),
+            GovernorError::MissingPlugin(act.module.clone()).into(),
+        )
+    })?;
+    let config = plugin
+        .compile_action_config(act.module_config.as_ref().unwrap_or(&CanonicalValue::Null))
+        .map_err(|e| ("module_config".into(), e.into()))?;
+    if !OrgGraph::is_all_active(&act.proposers) && !graph.groups.contains_key(&act.proposers) {
+        return Err((
+            "proposers".into(),
+            GovernorError::UnknownGroup(act.proposers).into(),
+        ));
+    }
+    let policy = compile_policy(act.policy, engine).map_err(|e| ("policy".into(), e))?;
+    policy
+        .validate(graph)
+        .map_err(|e| ("policy".into(), e.into()))?;
+    let exclude_voters = act
+        .exclude_voters
+        .iter()
+        .enumerate()
+        .map(|(i, s)| parse_voter_exclusion(s).map_err(|e| (format!("exclude_voters[{i}]"), e)))
+        .collect::<Result<_, _>>()?;
+    let guards = act
+        .guards
+        .into_iter()
+        .enumerate()
+        .map(|(i, g)| compile_guard(g, engine).map_err(|e| (format!("guards[{i}]"), e)))
+        .collect::<Result<_, _>>()?;
+    let mut params_schema = ParamsSchema::new();
+    for (name, spec) in act.params_schema {
+        let field =
+            compile_param_field(spec, &name).map_err(|e| (format!("params_schema.{name}"), e))?;
+        params_schema.insert(name, field);
+    }
+    Ok(ActionSpec {
+        module: PluginSpec::new(act.module, config),
+        scope: act.scope,
+        proposers: act.proposers,
+        policy,
+        exclude_voters,
+        guards,
+        params_schema,
+        overrides: ActionOverrides {
+            ttl: act.ttl,
+            ballot_visibility_after_close: act.ballot_visibility_after_close,
+            early_finalize: act.early_finalize,
+            t_replace: act.t_replace,
+        },
+    })
+}
+
+fn compile_draft(
+    raw: RawConstitution,
+    engine: &GovernorEngine,
+    loc: &Locations,
+) -> McpResult<Constitution> {
     let suite = raw.signature_suite;
     let root_default_alg = suite.root_or_checkpoint_alg();
     let op_default_alg = suite.operational_alg();
 
-    // Stage freshly minted keys in memory and persist them ONLY after full validation succeeds,
-    // preventing orphan private keys on disk when constitution compilation fails.
-    let mut staged_roots: Vec<(KeyId, SigningKeySeed)> = Vec::new();
-    let mut staged_server_op: Option<SigningKeySeed> = None;
-    let mut staged_server_cp: Option<SigningKeySeed> = None;
-    let mut staged_agents: Vec<(AgentId, SigningKeySeed)> = Vec::new();
-
-    // 1. Human root keys (1-of-N: SLH-DSA or ECDSA P-384).
-    let mut human_root_pubkeys = BTreeMap::new();
-    match raw.human_root_pubkeys {
-        Some(map) => {
-            for (kid, pk_opt) in map {
-                validate_safe_id("human root key_id", kid.as_str())?;
-                let pk = parse_or_mint_key(pk_opt.as_deref(), root_default_alg, |seed| {
-                    staged_roots.push((kid.clone(), seed));
-                    Ok(())
-                })?;
-                human_root_pubkeys.insert(kid, pk);
+    let mut seen_keys = BTreeMap::new();
+    let mut draft_key =
+        |input: Option<&str>, alg: &str, role: KeyRole, path: String| -> McpResult<PublicKey> {
+            let pk = parse_key_request(input, alg).map_err(|e| loc.error(&path, e))?;
+            let scheme = engine
+                .signature_scheme(pk.alg())
+                .ok_or_else(|| loc.error(&path, "missing signature scheme"))?;
+            if !scheme.supports_role(role) {
+                return Err(loc.error(
+                    &path,
+                    format!("algorithm `{}` is not permitted for {role:?}", pk.alg()),
+                ));
             }
-        }
-        None => {
-            let kid = KeyId::new("root_1");
-            let seed = mint_seed_for_alg(root_default_alg)?;
-            let pk = seed.public_key();
-            staged_roots.push((kid.clone(), seed));
-            human_root_pubkeys.insert(kid, pk);
-        }
+            if !pk.as_bytes().is_empty() {
+                engine
+                    .validate_pubkey_for_role(&pk, role)
+                    .map_err(|_| loc.error(&path, "invalid explicit public key"))?;
+                if let Some(previous) = seen_keys.insert(pk.clone(), path.clone()) {
+                    return Err(loc.error(
+                        &path,
+                        format!(
+                            "duplicate public key also supplied at {} {previous}",
+                            loc.location(&previous)
+                        ),
+                    ));
+                }
+            }
+            Ok(pk)
+        };
+    let mut human_root_pubkeys = BTreeMap::new();
+    for (kid, pk) in raw
+        .human_root_pubkeys
+        .unwrap_or_else(|| BTreeMap::from([(KeyId::new("root_1"), None)]))
+    {
+        let path = format!("human_root_pubkeys.{kid}");
+        validate_safe_id("human root key_id", kid.as_str()).map_err(|e| loc.error(&path, e))?;
+        let pk = draft_key(pk.as_deref(), root_default_alg, KeyRole::HumanRoot, path)?;
+        human_root_pubkeys.insert(kid, pk);
     }
-    if human_root_pubkeys.is_empty() {
-        return Err(McpError::Config(
-            "at least one human_root_pubkey is required".into(),
-        ));
-    }
-
-    // 2. Server operational (`ML-DSA-65` or `ECDSA P-384`) and checkpoint (`SLH-DSA` or `ECDSA P-384`) keys.
-    let server_pubkey = parse_or_mint_key(raw.server_pubkey.as_deref(), op_default_alg, |seed| {
-        staged_server_op = Some(seed);
-        Ok(())
-    })?;
-    let server_checkpoint_pubkey = parse_or_mint_key(
+    let server_pubkey = draft_key(
+        raw.server_pubkey.as_deref(),
+        op_default_alg,
+        KeyRole::ServerOperational,
+        "server_pubkey".into(),
+    )?;
+    let server_checkpoint_pubkey = draft_key(
         raw.server_checkpoint_pubkey.as_deref(),
         root_default_alg,
-        |seed| {
-            staged_server_cp = Some(seed);
-            Ok(())
-        },
+        KeyRole::ServerCheckpoint,
+        "server_checkpoint_pubkey".into(),
     )?;
 
-    // 3. Swarm OrgGraph genesis.
     let mut graph = OrgGraph::new();
-    for g in raw.swarm_graph_genesis.groups {
-        if graph.groups.contains_key(&g.id) {
-            return Err(GovernorError::DuplicateGroup(g.id).into());
+    let mut seen = BTreeMap::new();
+    for (i, g) in raw.swarm_graph_genesis.groups.into_iter().enumerate() {
+        let path = format!("swarm_graph_genesis.groups[{i}].id");
+        if let Some(first) = seen.insert(g.id.clone(), path.clone()) {
+            return Err(loc.error(
+                &path,
+                format!(
+                    "duplicate group `{}` also at {} {first}",
+                    g.id,
+                    loc.location(&first)
+                ),
+            ));
         }
         graph.groups.insert(
             g.id,
@@ -1161,16 +929,26 @@ fn compile_constitution_staged(
             },
         );
     }
-    for a in raw.swarm_graph_genesis.agents {
+    let mut seen = BTreeMap::new();
+    for (i, a) in raw.swarm_graph_genesis.agents.into_iter().enumerate() {
+        let path = format!("swarm_graph_genesis.agents[{i}]");
         let id = a.id;
-        validate_safe_id("agent_id", id.as_str())?;
-        if graph.agents.contains_key(&id) {
-            return Err(GovernorError::DuplicateAgent(id).into());
+        validate_safe_id("agent_id", id.as_str()).map_err(|e| loc.error(&path, e))?;
+        if let Some(first) = seen.insert(id.clone(), path.clone()) {
+            return Err(loc.error(
+                &path,
+                format!(
+                    "duplicate agent `{id}` also at {} {first}",
+                    loc.location(&first)
+                ),
+            ));
         }
-        let pubkey = parse_or_mint_key(a.pubkey.as_deref(), op_default_alg, |seed| {
-            staged_agents.push((id.clone(), seed));
-            Ok(())
-        })?;
+        let pubkey = draft_key(
+            a.pubkey.as_deref(),
+            op_default_alg,
+            KeyRole::Agent,
+            format!("{path}.pubkey"),
+        )?;
         graph.agents.insert(
             id.clone(),
             AgentNode {
@@ -1203,7 +981,6 @@ fn compile_constitution_staged(
         graph.isolated_from.insert(OrgGraph::canonical_pair(a, b)?);
     }
 
-    // 4. Kernel-owned Defaults & Invariants.
     let defaults = ConstitutionDefaults {
         overrides: ActionOverrides {
             ttl: raw.defaults.ttl,
@@ -1218,70 +995,43 @@ fn compile_constitution_staged(
     };
     let invariants = raw.invariants;
 
-    // 5. Module genesis configs (dispatched to ActionModule::compile_genesis_config).
     let mut module_genesis = BTreeMap::new();
     for (mod_id, raw_cfg) in raw.modules {
+        let path = format!("modules.{mod_id}");
         let module = engine
             .action_module(&mod_id)
-            .ok_or_else(|| GovernorError::MissingPlugin(mod_id.clone()))?;
-        module_genesis.insert(mod_id, module.compile_genesis_config(&raw_cfg)?);
+            .ok_or_else(|| loc.error(&path, GovernorError::MissingPlugin(mod_id.clone())))?;
+        let compiled = module.compile_genesis_config(&raw_cfg).map_err(|e| {
+            if mod_id == swarm_governor_std::ACTION_TYPED_KV
+                && let Some(field) = typed_kv::invalid_key_path(module.as_ref(), &raw_cfg)
+            {
+                return loc.error(&format!("{path}.{field}"), e);
+            }
+            loc.error(&path, e)
+        })?;
+        module_genesis.insert(mod_id, compiled);
     }
-
-    // 6. Default guards (dispatched to ProposalGuard::compile_config).
     let default_guards = raw
         .default_guards
         .into_iter()
-        .map(|g| compile_guard(g, engine))
+        .enumerate()
+        .map(|(i, g)| {
+            compile_guard(g, engine).map_err(|e| loc.error(&format!("default_guards[{i}]"), e))
+        })
         .collect::<McpResult<Vec<_>>>()?;
-
-    // 7. Action registry (dispatched to ActionModule, VotingRulePlugin, ProposalGuard).
     let mut actions = BTreeMap::new();
+    let mut problems = vec![];
     for (action_type, act) in raw.actions {
-        let module_plugin = engine
-            .action_module(&act.module)
-            .ok_or_else(|| GovernorError::MissingPlugin(act.module.clone()))?;
-        let mod_raw_cfg = act.module_config.unwrap_or(CanonicalValue::Null);
-        let module = PluginSpec::new(
-            act.module,
-            module_plugin.compile_action_config(&mod_raw_cfg)?,
-        );
-
-        let proposers = act.proposers;
-        let policy = compile_policy(act.policy, engine)?;
-        let exclude_voters = act
-            .exclude_voters
-            .iter()
-            .map(|s| parse_voter_exclusion(s))
-            .collect::<McpResult<Vec<_>>>()?;
-        let guards = act
-            .guards
-            .into_iter()
-            .map(|g| compile_guard(g, engine))
-            .collect::<McpResult<Vec<_>>>()?;
-
-        let mut params_schema: ParamsSchema = BTreeMap::new();
-        for (name, spec) in act.params_schema {
-            params_schema.insert(name.clone(), compile_param_field(spec, &name)?);
+        let path = format!("actions.{action_type}");
+        match compile_action(act, engine, &graph) {
+            Ok(spec) => {
+                actions.insert(action_type, spec);
+            }
+            Err((field, e)) => problems.push((format!("{path}.{field}"), format!("E_ACTION {e}"))),
         }
-
-        actions.insert(
-            action_type,
-            ActionSpec {
-                module,
-                scope: act.scope,
-                proposers,
-                policy,
-                exclude_voters,
-                guards,
-                params_schema,
-                overrides: ActionOverrides {
-                    ttl: act.ttl,
-                    ballot_visibility_after_close: act.ballot_visibility_after_close,
-                    early_finalize: act.early_finalize,
-                    t_replace: act.t_replace,
-                },
-            },
-        );
+    }
+    if !problems.is_empty() {
+        return Err(McpError::Config(loc.report(&mut problems)));
     }
 
     let mut constitution = Constitution {
@@ -1298,17 +1048,40 @@ fn compile_constitution_staged(
         actions,
     };
 
-    // Pin exact (plugin_id -> version) pairs from `engine` and run full validation.
-    engine.populate_manifest(&mut constitution)?;
-    engine.validate_constitution(&constitution)?;
+    engine
+        .populate_manifest(&mut constitution)
+        .map_err(|e| loc.error("$", e))?;
+    engine
+        .validate_constitution_draft(&constitution)
+        .map_err(|e| loc.error(&validation_path(&constitution, &e.to_string()), e))?;
+    Ok(constitution)
+}
 
-    Ok(StagedConstitution {
-        constitution,
-        staged_roots,
-        staged_server_op,
-        staged_server_cp,
-        staged_agents,
-    })
+// Kernel errors refer to concrete action and guard names, not YAML paths.
+fn validation_path(c: &Constitution, message: &str) -> String {
+    for (id, spec) in &c.actions {
+        if !message.contains(&format!("`{id}`")) {
+            continue;
+        }
+        let matches = |g: &PluginSpec| message.contains(&g.kind);
+        if let Some(i) = spec.guards.iter().position(matches) {
+            return format!("actions.{id}.guards[{i}]");
+        }
+        if let Some(i) = c.default_guards.iter().position(matches) {
+            return format!("default_guards[{i}]");
+        }
+        return format!("actions.{id}");
+    }
+    [
+        "constitution_version",
+        "defaults",
+        "invariants",
+        "human_root_pubkeys",
+    ]
+    .into_iter()
+    .find(|key| message.contains(key))
+    .unwrap_or("swarm_graph_genesis")
+    .into()
 }
 
 /// Compile a v2 `constitution.yaml` document using the plugins registered on `engine`,
@@ -1319,7 +1092,7 @@ pub fn parse_constitution_yaml(
     keys: &dyn KeyBackend,
     engine: &GovernorEngine,
 ) -> McpResult<(Constitution, KeyId)> {
-    let staged = compile_constitution_staged(yaml_str, engine)?;
+    let staged = Draft::compile(yaml_str, "<input>", engine)?.stage(engine)?;
     let constitution = staged.commit_keys(keys)?;
 
     // Prefer a HumanRoot key whose private key is locally available in `keys` for Genesis #0 signing.
@@ -1370,7 +1143,12 @@ pub fn init_workspace(
     }
 
     // Compile and validate constitution completely in memory before touching disk.
-    let staged = compile_constitution_staged(&yaml_str, engine)?;
+    let staged = Draft::compile(
+        &yaml_str,
+        &constitution_yaml_path.display().to_string(),
+        engine,
+    )?
+    .stage(engine)?;
 
     // Validate & locate the primary HumanRoot signing key (either newly staged or pre-provisioned
     // externally on disk) BEFORE generating/writing any keys or files so missing/corrupt external
