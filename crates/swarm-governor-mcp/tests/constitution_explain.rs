@@ -1,12 +1,15 @@
 //! Public check reports reflect genesis membership, plugin defaults and scoped weights.
 use std::fs;
-use swarm_governor_mcp::{config::check_constitution, standard_engine};
+use swarm_governor_mcp::{
+    config::{check_constitution, check_with_explanation},
+    standard_engine,
+};
 
 fn report(source: &str, name: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input.yaml");
     fs::write(&path, source).unwrap();
-    check_constitution(&path, &standard_engine(), Some(name)).unwrap()
+    check_with_explanation(&path, &standard_engine(), Some(name)).unwrap()
 }
 
 #[test]
@@ -53,6 +56,7 @@ actions:
         "dispatch bindings unchecked",
         "Proposers in leads  ann",
         "\"max_active\":2",
+        "Every leaf needs enough voters",
         "Stage 1  200s  early finalization disabled",
         "All children must pass",
         "ann (1.5), bob (1)",
@@ -190,4 +194,60 @@ actions:
         assert!(text.contains("No electorate possible at genesis"), "{text}");
         assert!(!text.contains("Example"), "{text}");
     }
+}
+
+#[test]
+fn shared_electorates_resolve_once_per_group_and_scope() {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::{Arc, Mutex},
+    };
+    use swarm_governor_core::{
+        AgentId, OrgGraph, UniformWeightResolver, Weight, WeightContext, WeightResolver,
+    };
+
+    #[derive(Default)]
+    struct Counter(Mutex<Vec<(String, String)>>);
+    impl WeightResolver for Counter {
+        fn id(&self) -> &'static str {
+            "test.counter"
+        }
+
+        fn resolve_weights(
+            &self,
+            graph: &OrgGraph,
+            ctx: &WeightContext<'_>,
+            eligible: &BTreeSet<AgentId>,
+        ) -> BTreeMap<AgentId, Weight> {
+            self.0.lock().unwrap().push((
+                ctx.target_group.to_string(),
+                ctx.action_scope.unwrap().into(),
+            ));
+            UniformWeightResolver.resolve_weights(graph, ctx, eligible)
+        }
+    }
+    let counter = Arc::new(Counter::default());
+    let engine = swarm_governor_mcp::standard_builder()
+        .with_weight_resolver(counter.clone())
+        .build();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.yaml");
+    fs::write(&path, r#"
+swarm_graph_genesis:
+  groups: [{id: leads, kind: role}]
+  agents: [{id: a, groups: [leads]}]
+policies:
+  everyone: {type: leaf, group: all_active, rule: {kind: std.consensus}}
+  leaders: {type: leaf, group: leads, rule: {kind: std.consensus}}
+actions:
+  one: {module: std.escalate, scope: build, proposers: all_active, policy: everyone}
+  two: {module: std.escalate, scope: build, proposers: all_active, policy: everyone, exclude_voters: [proposer]}
+  three: {module: std.escalate, scope: build, proposers: all_active, policy: leaders}
+  four: {module: std.escalate, scope: release, proposers: all_active, policy: everyone}
+"#).unwrap();
+    let summary = check_constitution(&path, &engine).unwrap();
+    assert!(summary.contains("1 warning"), "{summary}");
+    let calls = counter.0.lock().unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.iter().collect::<BTreeSet<_>>().len(), 3);
 }

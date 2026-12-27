@@ -8,7 +8,13 @@ fn check(declarations: &str) -> Result<String, String> {
     let source =
         format!("swarm_graph_genesis: {{agents: [{{id: bob}}]}}\nactions: {{}}\n{declarations}");
     fs::write(&path, source).unwrap();
-    check_constitution(&path, &standard_engine(), None).map_err(|e| e.to_string())
+    check_constitution(&path, &standard_engine()).map_err(|e| e.to_string())
+}
+
+#[track_caller]
+fn rejects(source: &str, code: &str) {
+    let err = check(source).unwrap_err();
+    assert!(err.contains(code), "missing {code} in {err}");
 }
 
 #[test]
@@ -35,9 +41,7 @@ action_templates:
     .unwrap();
 }
 
-#[test]
-fn unbound_key_still_needs_a_possible_mutation() {
-    let source = r#"
+const EDIT: &str = r#"
 action_templates:
   edit:
     parameters: {target: kv_key}
@@ -48,11 +52,15 @@ action_templates:
       policy: {type: immediate}
       params_schema: {key: string}
 "#;
-    assert!(check(source).unwrap_err().contains("E_KV_VALUE"));
+
+#[test]
+fn unbound_key_still_needs_a_possible_mutation() {
+    let source = EDIT;
+    rejects(source, "E_KV_VALUE");
     let clear = source.replace("key: string", "key: string, op: enum(clear)");
     check(&clear).unwrap();
     let no_key = clear.replace("key: string", "key: {type: string, max_bytes: 0}");
-    assert!(check(&no_key).unwrap_err().contains("E_KV_KEY_SET"));
+    rejects(&no_key, "E_KV_KEY_SET");
 }
 
 #[test]
@@ -105,16 +113,8 @@ templates:
         params_schema: {key: enum(api.flag), value: bool}
 "#;
     check(source).unwrap();
-    assert!(
-        check(&source.replace("api.flag", "api.typo"))
-            .unwrap_err()
-            .contains("E_KV_KEY_SET")
-    );
-    assert!(
-        check(&source.replace("value: bool", "value: u64"))
-            .unwrap_err()
-            .contains("E_KV_VALUE")
-    );
+    rejects(&source.replace("api.flag", "api.typo"), "E_KV_KEY_SET");
+    rejects(&source.replace("value: bool", "value: u64"), "E_KV_VALUE");
 }
 
 #[test]
@@ -133,12 +133,8 @@ action_templates:
       policy: {type: immediate}
       params_schema: {key: enum(count), value: {type: u64, max: 4}}
 "#;
-    assert!(check(source).unwrap_err().contains("E_KV_VALUE"));
-    assert!(
-        check(&source.replace("enum(count)", "enum(typo)"))
-            .unwrap_err()
-            .contains("E_KV_KEY_SET")
-    );
+    rejects(source, "E_KV_VALUE");
+    rejects(&source.replace("enum(count)", "enum(typo)"), "E_KV_KEY_SET");
     check(&source.replace("max: 4", "max: 5")).unwrap();
 }
 
@@ -150,6 +146,7 @@ modules:
     keys:
       "$.flag": {type: {u64: {}}, initial: 1}
       "$0.flag": {type: {u64: {}}, initial: 1}
+      "\u00240.unit0.flag": {type: {u64: {}}, initial: 1}
 templates:
   team:
     roles: [lead]
@@ -163,7 +160,9 @@ templates:
         params_schema: {key: string, value: u64}
 "#;
     check(source).unwrap();
-    check(&source.replace("[\"$.flag\"]", "[\"$0.flag\"]")).unwrap();
+    for key in ["$0.flag", "$0.unit0.flag"] {
+        check(&source.replace("[\"$.flag\"]", &format!("[\"{key}\"]"))).unwrap();
+    }
     check(&format!(
         "{source}units: {{api: {{template: team, members: {{lead: bob}}}}}}"
     ))
@@ -178,17 +177,10 @@ modules:
     keys:
       flag: {type: bool, initial: true}
       count: {type: {u64: {}}, initial: 1}
-action_templates:
-  edit:
-    parameters: {target: kv_key}
-    body:
-      module: std.typed_kv
-      module_config: {allowed_keys: [{arg: target}]}
-      proposers: all_active
-      policy: {type: immediate}
-      params_schema: {key: "enum(flag)", value: u64}
 "#;
-    assert!(check(source).unwrap_err().contains("E_KV_VALUE"));
+    let edit = EDIT.replace("key: string", "key: \"enum(flag)\", value: u64");
+    let source = format!("{source}{edit}");
+    rejects(&source, "E_KV_VALUE");
     check(&source.replace("enum(flag)", "enum(flag,count)")).unwrap();
 }
 

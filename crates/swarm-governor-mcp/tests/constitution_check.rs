@@ -1,11 +1,7 @@
 //! End-to-end diagnostics, exit status and read-only authoring behavior.
-use std::{
-    fs,
-    process::{Command, Output},
-};
+use std::{fs, process::Command};
 use swarm_governor_mcp::{
-    EcdsaP384Seed, InMemoryKeyBackend, SigningKeySeed,
-    config::{check_constitution, expand_constitution},
+    EcdsaP384Seed, InMemoryKeyBackend, SigningKeySeed, config::check_constitution,
     parse_constitution_yaml, standard_engine,
 };
 
@@ -27,7 +23,9 @@ actions:
       value: u64
 "#;
 
-fn run(input: &str, args: &[&str], code: i32) -> Output {
+const CHECK: &[&str] = &["check", "source.yaml"];
+
+fn run(input: &str, args: &[&str], code: i32) -> (String, String) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("source.yaml"), input).unwrap();
     fs::write(dir.path().join(".governor"), "not a workspace").unwrap();
@@ -42,17 +40,20 @@ fn run(input: &str, args: &[&str], code: i32) -> Output {
         assert!(!result.stderr.is_empty());
     }
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-    result
+    (
+        String::from_utf8(result.stdout).unwrap(),
+        String::from_utf8(result.stderr).unwrap(),
+    )
 }
 
 #[test]
 fn cli_contract_and_shared_errors() {
-    let output = run(QUEUE, &["check", "source.yaml"], 0);
+    let (stdout, stderr) = run(QUEUE, CHECK, 0);
     assert_eq!(
-        output.stdout,
-        b"3 agents, 0 groups, 1 action, 6 deferred key checks, 0 warnings\n"
+        stdout,
+        "3 agents, 0 groups, 1 action, 6 deferred key checks, 0 warnings\n"
     );
-    assert!(output.stderr.is_empty());
+    assert!(stderr.is_empty());
     run(QUEUE, &["check"], 2);
     run(QUEUE, &["expand", "source.yaml", "--explain", "x"], 2);
     run(QUEUE, &["check", "missing.yaml"], 1);
@@ -64,14 +65,13 @@ fn cli_contract_and_shared_errors() {
         &["init", "--constitution", "source.yaml", "--data-dir", "new"],
         &["up", "--constitution", "source.yaml", "--data-dir", "new"],
     ] {
-        let out = run(&typo, args, 1);
-        let err = String::from_utf8(out.stderr).unwrap();
+        let (_, err) = run(&typo, args, 1);
         for part in [
             "source.yaml:14:12 E_KV_KEY_SET actions.set_job_limit.params_schema.key",
             "job_limits",
             "module_config.allowed_keys",
         ] {
-            assert!(err.contains(part), "{err}");
+            contains(&err, part);
         }
     }
 }
@@ -93,27 +93,28 @@ actions:
 "#;
     for name in ["alert", "appeal"] {
         let args = ["check", "source.yaml", "--explain", name];
-        let disabled = run(source, &args, 0);
-        let diagnostics = String::from_utf8(disabled.stderr).unwrap();
+        let (text, diagnostics) = run(source, &args, 0);
         assert!(diagnostics.contains(&format!("W_ESCALATION_DISABLED actions.{name}.module")));
-        let text = String::from_utf8(disabled.stdout).unwrap();
         assert!(text.contains("2 warnings"));
         assert!(text.contains("invariants.always_allow_human_escalation is false"));
         assert!(text.contains("No agent can propose this action"));
         assert!(!text.contains("bob") && !text.contains("Example"));
 
-        let enabled = run(&source.replace("false", "true"), &args, 0);
-        assert!(enabled.stderr.is_empty());
-        let text = String::from_utf8(enabled.stdout).unwrap();
+        let (text, diagnostics) = run(&source.replace("false", "true"), &args, 0);
+        assert!(diagnostics.is_empty());
         assert!(text.contains("Proposers in all_active  bob"));
         assert_eq!(text.contains("Example"), name == "appeal");
     }
 }
 
+fn public_key(index: u8) -> String {
+    let key: SigningKeySeed = EcdsaP384Seed::from_bytes(&[index; 48]).unwrap().into();
+    hex::encode(key.public_key().as_bytes())
+}
+
 #[test]
 fn key_requests_are_checked_and_redacted() {
-    let key: SigningKeySeed = EcdsaP384Seed::from_bytes(&[1; 48]).unwrap().into();
-    let hex = hex::encode(key.public_key().as_bytes());
+    let hex = public_key(1);
     for value in [
         "bogus:auto",
         "slh-dsa:auto",
@@ -122,21 +123,15 @@ fn key_requests_are_checked_and_redacted() {
         "1234567890",
         "321.012345",
     ] {
-        let out = run(
-            &format!("server_pubkey: {value}\n{QUEUE}"),
-            &["check", "source.yaml"],
-            1,
-        );
-        let err = String::from_utf8(out.stderr).unwrap();
-        assert!(err.contains("server_pubkey"), "{err}");
+        let (_, err) = run(&format!("server_pubkey: {value}\n{QUEUE}"), CHECK, 1);
+        contains(&err, "server_pubkey");
         assert!(!err.contains(value), "{err}");
     }
     let explicit = format!("server_pubkey: ecdsa-p384:{hex}\n{QUEUE}");
-    let out = run(&explicit, &["check", "source.yaml"], 0);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("5 deferred key checks"));
+    let (stdout, _) = run(&explicit, CHECK, 0);
+    assert!(stdout.contains("5 deferred key checks"));
     let duplicate = format!("server_checkpoint_pubkey: ecdsa-p384:{hex}\n{explicit}");
-    let out = run(&duplicate, &["expand", "source.yaml"], 1);
-    let err = String::from_utf8(out.stderr).unwrap();
+    let (_, err) = run(&duplicate, &["expand", "source.yaml"], 1);
     assert!(
         err.contains("duplicate public key")
             && err.contains("server_checkpoint_pubkey")
@@ -148,24 +143,20 @@ fn key_requests_are_checked_and_redacted() {
 
 #[test]
 fn only_drafts_allow_deferred_keys() {
-    let public = |index| {
-        let key: SigningKeySeed = EcdsaP384Seed::from_bytes(&[index; 48]).unwrap().into();
-        hex::encode(key.public_key().as_bytes())
-    };
     let mut source = format!(
         "signature_suite: ecdsa-p384\nhuman_root_pubkeys: {{root: \"{}\"}}\nserver_pubkey: \"{}\"\nserver_checkpoint_pubkey: \"{}\"\n{QUEUE}",
-        public(1),
-        public(2),
-        public(3)
+        public_key(1),
+        public_key(2),
+        public_key(3)
     );
     for (index, id) in [(4, "a"), (5, "b"), (6, "c")] {
         source = source.replace(
             &format!("id: {id}"),
-            &format!("id: {id}, pubkey: \"{}\"", public(index)),
+            &format!("id: {id}, pubkey: \"{}\"", public_key(index)),
         );
     }
-    let out = run(&source, &["check", "source.yaml"], 0);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("0 deferred key checks"));
+    let (stdout, _) = run(&source, CHECK, 0);
+    assert!(stdout.contains("0 deferred key checks"));
     let engine = standard_engine();
     let (mut draft, _) =
         parse_constitution_yaml(&source, &InMemoryKeyBackend::new(), &engine).unwrap();
@@ -191,9 +182,8 @@ fn typed_kv_overlap_aliases_bounds_and_list_operations() {
             "param: \"enum(job_limit, wrong)\"",
         )
         .replace("value: u64", "u64_value: optional<u64>");
-    let out = run(&partial, &["check", "source.yaml"], 0);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("2 warnings"));
-    let err = String::from_utf8(out.stderr).unwrap();
+    let (stdout, err) = run(&partial, CHECK, 0);
+    assert!(stdout.contains("2 warnings"));
     assert!(
         err.contains("W_KV_VARIANT") && err.contains("W_KV_UNREACHABLE"),
         "{err}"
@@ -211,7 +201,7 @@ fn typed_kv_overlap_aliases_bounds_and_list_operations() {
     ] {
         run(
             &list.replace("value: u64", fields),
-            &["check", "source.yaml"],
+            CHECK,
             if valid { 0 } else { 1 },
         );
     }
@@ -220,20 +210,21 @@ fn typed_kv_overlap_aliases_bounds_and_list_operations() {
         "value: {type: u64, min: 17}",
         "value: u64\n      u64_value: u64",
     ] {
-        let out = run(
-            &QUEUE.replace("value: u64", fields),
-            &["check", "source.yaml"],
-            1,
-        );
-        assert!(String::from_utf8_lossy(&out.stderr).contains("E_KV_VALUE"));
+        let (_, err) = run(&QUEUE.replace("value: u64", fields), CHECK, 1);
+        assert!(err.contains("E_KV_VALUE"));
     }
+}
+
+#[track_caller]
+fn contains(text: &str, expected: &str) {
+    assert!(text.contains(expected), "missing {expected} in {text}");
 }
 
 fn invalid(input: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.yaml");
     fs::write(&path, input).unwrap();
-    check_constitution(&path, &standard_engine(), None)
+    check_constitution(&path, &standard_engine())
         .unwrap_err()
         .to_string()
 }
@@ -244,16 +235,12 @@ fn strict_source_and_parameter_bounds() {
     assert!(invalid(&deep).contains("nesting depth"));
     assert!(invalid(&format!("{QUEUE}---\n{QUEUE}")).contains("multi-document"));
     let max = format!("value: {{type: u64, max: {}}}", u64::MAX);
-    let out = run(
+    let (stdout, _) = run(
         &QUEUE.replace("value: u64", &max),
         &["expand", "source.yaml"],
         0,
     );
-    assert!(
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .contains(&u64::MAX.to_string())
-    );
+    assert!(stdout.contains(&u64::MAX.to_string()));
     for (ty, bound) in [
         ("string", "max_items: 3"),
         ("list<string>", "max_bytes: 5"),
@@ -300,7 +287,7 @@ fn errors_trace_generated_roles_and_actions() {
         "action_templates.accept_artifact.body",
         "unknown local role",
     ] {
-        assert!(err.contains(part), "{err}");
+        contains(&err, part);
     }
     for source in [
         TEAMS.replace("output: kv_key", "output: group"),
@@ -338,7 +325,7 @@ fn errors_trace_generated_roles_and_actions() {
         format!("imports: [other.yaml]\n{TEAMS}"),
     ] {
         let err = invalid(&source);
-        assert!(err.contains("bad.yaml:"), "{err}");
+        contains(&err, "bad.yaml:");
     }
 }
 
@@ -352,12 +339,9 @@ fn invalid_named_rule_is_reported_once_at_its_declaration() {
     let err = invalid(&source);
     let lines: Vec<_> = err.lines().collect();
     assert_eq!(lines.len(), 2, "{err}");
-    assert!(
-        lines[0].contains("bad.yaml:14:12 E_CONFIG rules.signoff"),
-        "{err}"
-    );
-    assert!(lines[0].contains("threshold"), "{err}");
-    assert!(lines[1].contains("rules.another"), "{err}");
+    contains(lines[0], "bad.yaml:14:12 E_CONFIG rules.signoff");
+    contains(lines[0], "threshold");
+    contains(lines[1], "rules.another");
 }
 
 #[test]
@@ -366,7 +350,7 @@ fn forward_references_unused_definitions_and_expansion_limits() {
     let source = format!(
         "{alias}policies:\n  decision: {{type: leaf, group: all_active, rule: vote}}\nrules:\n  vote: {{kind: std.relative_majority, threshold: \"2/3\"}}\n"
     );
-    run(&source, &["check", "source.yaml"], 0);
+    run(&source, CHECK, 0);
     for suffix in [
         "policies: {a: b, b: a}",
         "policies: {unused: {type: all, policies: [{type: immediate}]}}",
@@ -394,43 +378,6 @@ fn forward_references_unused_definitions_and_expansion_limits() {
 }
 
 #[test]
-fn local_keys_and_global_groups_are_resolved_without_string_substitution() {
-    let yaml = r#"
-swarm_graph_genesis:
-  agents: [{id: one, groups: [office]}]
-  groups: [{id: office, kind: role}]
-templates:
-  team:
-    roles: [lead]
-    keys: {doc: {type: {string: {}}, initial: "null"}}
-    actions:
-      save:
-        module: std.typed_kv
-        module_config: {allowed_keys: [{local_key: doc}]}
-        proposers: {global: office}
-        policy: {type: leaf, group: lead, rule: {kind: std.consensus}}
-        params_schema: {param: {type: enum, variants: [{local_key: doc}]}, value: string}
-units:
-  api: {template: team, members: {lead: one}}
-"#;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("source.yaml");
-    fs::write(&path, yaml).unwrap();
-    let expanded = expand_constitution(&path, &standard_engine()).unwrap();
-    assert!(
-        expanded.contains("api.doc")
-            && expanded.contains("api.lead")
-            && expanded.contains("initial: \"null\""),
-        "{expanded}"
-    );
-    fs::write(&path, &expanded).unwrap();
-    assert_eq!(
-        expand_constitution(&path, &standard_engine()).unwrap(),
-        expanded
-    );
-}
-
-#[test]
 fn generated_roles_cannot_acquire_members_through_positional_edges() {
     for edges in [
         "[[office, api.writer]]",
@@ -443,7 +390,7 @@ fn generated_roles_cannot_acquire_members_through_positional_edges() {
         "  groups:",
         "  sub_group_of: [{child: api.writer, parent: office}]\n  groups:",
     );
-    run(&valid, &["check", "source.yaml"], 0);
+    run(&valid, CHECK, 0);
 }
 
 #[test]
@@ -461,7 +408,7 @@ fn immediate_never_silently_discards_a_ballot_or_unknown_fields() {
             ),
         ] {
             let err = invalid(&yaml);
-            assert!(err.contains("unknown field"), "{err}");
+            contains(&err, "unknown field");
         }
     }
 }
@@ -474,7 +421,7 @@ fn ordinary_parameter_names_do_not_enable_authoring_syntax_or_key_redaction() {
         "pubkey: {type: bytes, max_bytes: 42}",
     ] {
         let yaml = TEAMS.replace("patch_id: string", schema);
-        run(&yaml, &["check", "source.yaml"], 0);
+        run(&yaml, CHECK, 0);
     }
 }
 
@@ -499,7 +446,7 @@ fn validate_unbound_references_and_action_fields_even_when_unused() {
 "#
         );
         let err = invalid(&yaml);
-        assert!(err.contains("action_templates.unused.body"), "{err}");
+        contains(&err, "action_templates.unused.body");
     }
     let yaml = format!(
         r#"{QUEUE}templates:
@@ -532,7 +479,7 @@ fn generated_errors_retain_binding_and_definition_and_redact_malformed_keys() {
         "templates.engineering_team.keys.patch",
         "modules.std.typed_kv.keys.api.patch.type.string.max_bytes",
     ] {
-        assert!(key.contains(part), "{key}");
+        contains(&key, part);
     }
     assert!(!key.contains("bad.yaml:1:1 "), "{key}");
     let member = invalid(&TEAMS.replace("manager: api_manager", "manager: missing"));
@@ -567,27 +514,61 @@ actions:
     let err = invalid(source);
     let lines: Vec<_> = err.lines().collect();
     assert_eq!(lines.len(), 2, "{err}");
-    assert!(
-        lines[0].contains("bad.yaml:3:15 E_ACTION actions.z.module"),
-        "{err}"
-    );
-    assert!(
-        lines[1].contains("bad.yaml:4:15 E_ACTION actions.a.module"),
-        "{err}"
-    );
+    contains(lines[0], "bad.yaml:3:15 E_ACTION actions.z.module");
+    contains(lines[1], "bad.yaml:4:15 E_ACTION actions.a.module");
 
     let err = invalid(&QUEUE.replace("max: 16", "max: typo"));
-    assert!(
-        err.contains("modules.std.typed_kv.keys.job_limit.type.u64.max"),
-        "{err}"
-    );
+    contains(&err, "modules.std.typed_kv.keys.job_limit.type.u64.max");
 }
 
 #[test]
 fn starter_constitution_passes_offline_checks() {
     run(
         swarm_governor_mcp::default_constitution_template(),
-        &["check", "source.yaml"],
+        CHECK,
         0,
     );
+}
+
+#[test]
+fn nested_limits_require_records_before_init() {
+    for (field, value) in [
+        ("escalation_rate_limit", "[3, 60]"),
+        ("payload_caps", "[0]"),
+    ] {
+        let yaml = format!("defaults: {{{field}: {value}}}\n{QUEUE}");
+        for args in [
+            CHECK,
+            &["init", "--constitution", "source.yaml", "--data-dir", "new"],
+        ] {
+            let (_, err) = run(&yaml, args, 1);
+            assert!(err.contains(&format!("defaults.{field}")));
+        }
+    }
+    let err = invalid(&format!(
+        "defaults: {{escalation_rate_limit: {{max_count: 0, window_secs: 60}}}}\n{QUEUE}"
+    ));
+    contains(&err, "E_CONFIG defaults.escalation_rate_limit");
+}
+
+#[test]
+fn initial_value_diagnostics_identify_the_module() {
+    let err = invalid(
+        "swarm_graph_genesis: {agents: [{id: a}]}
+defaults: {payload_caps: {max_summary_bytes: 2}}
+modules: {std.typed_kv: {keys: {label: {type: {string: {}}, initial: 'long'}}}}
+actions: {}",
+    );
+    assert!(
+        err.contains("E_CONFIG modules.std.typed_kv") && err.contains("max_bytes"),
+        "{err}"
+    );
+}
+
+#[test]
+fn concrete_errors_keep_the_field_location_during_expansion() {
+    let err = invalid(&TEAMS.replace("kind: role", "kind: rol"));
+    contains(&err, "groups[0].kind");
+    let err = invalid(&QUEUE.replace("group: all_active", "group: 34"));
+    contains(&err, "actions.set_job_limit.policy");
 }

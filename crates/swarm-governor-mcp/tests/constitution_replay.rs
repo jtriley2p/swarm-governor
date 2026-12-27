@@ -8,7 +8,7 @@ use swarm_governor_core::{
 };
 use swarm_governor_mcp::{
     EcdsaP384Seed, InMemoryKeyBackend, SigningKeySeed,
-    config::{check_constitution, expand_constitution},
+    config::{check_constitution, check_with_explanation, expand_constitution},
     parse_constitution_yaml, standard_engine,
 };
 
@@ -120,7 +120,7 @@ fn unit_source_expansion_and_explicit_constitution_replay_identically() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("constitution.yaml");
     fs::write(&path, SOURCE).unwrap();
-    let report = check_constitution(&path, &engine, Some("api.submit_patch")).unwrap();
+    let report = check_with_explanation(&path, &engine, Some("api.submit_patch")).unwrap();
     for expected in [
         "7 agents, 7 groups, 5 actions",
         "api.writer  api_coder",
@@ -129,7 +129,7 @@ fn unit_source_expansion_and_explicit_constitution_replay_identically() {
     ] {
         assert!(report.contains(expected), "{report}");
     }
-    let cross = check_constitution(&path, &engine, Some("request_cross_review")).unwrap();
+    let cross = check_with_explanation(&path, &engine, Some("request_cross_review")).unwrap();
     assert!(cross.contains("web.manager  web_manager (1)"));
     assert!(cross.contains("reviews.request"));
     let source = with_explicit_keys(SOURCE);
@@ -138,7 +138,7 @@ fn unit_source_expansion_and_explicit_constitution_replay_identically() {
     fs::write(&path, &expanded).unwrap();
     assert_eq!(expanded, expand_constitution(&path, &engine).unwrap());
     assert!(
-        check_constitution(&path, &engine, None)
+        check_constitution(&path, &engine)
             .unwrap()
             .contains("0 deferred key checks")
     );

@@ -1,278 +1,282 @@
 //! Static analysis of a validated action. No state, key material, or sortition seed is needed.
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::fmt::Write;
 
+use super::*;
 use swarm_governor_core::{
-    ActionSpec, ActionType, AgentId, BallotInput, BallotValue, BallotVisibility, CanonicalValue,
-    Constitution, EvalContext, GovernorEngine, LeafPolicy, ParamType, PayloadCaps, PluginSpec,
-    Policy, PolicyOutcome, Ratio, VoterExclusion, VoterTarget, Weight, WeightContext,
-    format_scaled_u128, from_canonical_cbor,
+    BallotInput, BallotValue, EvalContext, PolicyOutcome, VoterTarget, WeightContext,
+    format_scaled_u128 as scaled, from_canonical_cbor,
 };
-use swarm_governor_std::actions::{
+use swarm_governor_std::{
     ACTION_ESCALATE, ACTION_EXTERNAL_HANDLER, ACTION_REGISTER_AGENT, ACTION_SANCTION,
-    ACTION_TYPED_KV, SanctionGenesisConfig, TypedKvActionConfig, TypedKvGenesisConfig,
-    TypedKvKeyType,
-};
-use swarm_governor_std::voting::{
-    AbsoluteThresholdConfig, ConsensusConfig, RULE_ABSOLUTE_THRESHOLD, RULE_CONSENSUS,
-    RULE_RELATIVE_MAJORITY, RULE_SOCIOCRACY, RelativeMajorityConfig, SociocracyConfig,
-    WeightedTally,
+    ACTION_TYPED_KV, AbsoluteThresholdConfig, ConsensusConfig, RULE_ABSOLUTE_THRESHOLD,
+    RULE_CONSENSUS, RULE_RELATIVE_MAJORITY, RULE_SOCIOCRACY, RelativeMajorityConfig,
+    SanctionGenesisConfig, SociocracyConfig, TypedKvActionConfig, TypedKvGenesisConfig,
+    TypedKvKeyType, WeightedTally,
 };
 
-use crate::error::{McpError, McpResult};
-
-struct Decision<'a> {
-    engine: &'a GovernorEngine,
-    constitution: &'a Constitution,
-    spec: &'a ActionSpec,
-    proposers: BTreeSet<AgentId>,
-    exclude_proposer: bool,
-    exclusions: Vec<String>,
-    max_param_exclusions: usize,
+// Writing to a String is infallible.
+macro_rules! line {
+    ($out:expr, $($arg:tt)*) => { writeln!($out, $($arg)*).unwrap() };
 }
 
-struct Electorate {
-    candidates: BTreeMap<AgentId, Weight>,
-    // A best-case proposal at genesis. Other parameter choices may remove more voters.
-    excluded: Option<AgentId>,
+type Weights = BTreeMap<AgentId, Weight>;
+
+// A jury ignores scope and weights. Exclusions are always action-specific.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Pool<'a> {
+    Jury(&'a GroupId),
+    Group(&'a GroupId, Option<&'a str>),
+}
+
+#[derive(Default)]
+struct Cache<'a> {
+    members: BTreeMap<&'a GroupId, BTreeSet<AgentId>>,
+    pools: BTreeMap<Pool<'a>, Weights>,
+}
+
+struct Electorate<'a> {
+    candidates: &'a Weights,
+    excluded: Option<&'a AgentId>,
+    available: usize,
     possible_removals: usize,
     needed: usize,
 }
 
-impl Electorate {
-    fn available(&self) -> usize {
-        self.candidates.len() - usize::from(self.excluded.is_some())
+// Keep memory proportional to the graph, even with thousands of distinct scopes.
+// Repeated policies normally share a small working set of groups and scopes.
+fn cache_entry<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K) -> Entry<'_, K, V> {
+    if map.len() >= 8 && !map.contains_key(&key) {
+        map.clear();
     }
+    map.entry(key)
 }
 
-impl<'a> Decision<'a> {
-    fn new(
-        engine: &'a GovernorEngine,
-        constitution: &'a Constitution,
-        spec: &'a ActionSpec,
-    ) -> Self {
-        let proposers = constitution
-            .swarm_graph_genesis
-            .active_members_of_group(&spec.proposers);
-        let mut exclusions = Vec::new();
-        let mut fields = BTreeSet::new();
-        for rule in &spec.exclude_voters {
-            match rule {
-                VoterExclusion::Proposer => exclusions.push("proposer".into()),
-                // Registration rejects existing IDs, so the new agent cannot be a genesis voter.
-                VoterExclusion::ParamField(name)
-                    if spec.module.kind == ACTION_REGISTER_AGENT && name == "agent_id" =>
-                {
-                    exclusions.push("params.agent_id (new agent)".into());
-                }
-                VoterExclusion::ParamField(name) => {
-                    fields.insert(name.as_str());
-                    if spec.module.kind != ACTION_SANCTION || name != "target_agent" {
-                        exclusions.push(format!("params.{name}"));
-                    }
-                }
-            }
-        }
-        // Sanctions always exclude their target, even when the selector is omitted.
-        // A field also named in exclude_voters still removes at most one target.
-        if spec.module.kind == ACTION_SANCTION {
-            exclusions.push("params.target_agent (required by std.sanction)".into());
-            fields.insert("target_agent");
-        }
-        let max_param_exclusions = fields.into_iter().fold(0usize, |n, name| {
-            n.saturating_add(match spec.params_schema[name].ty {
-                ParamType::AgentIdList { max_items } => {
-                    max_items.unwrap_or(constitution.payload_caps().max_list_items)
-                }
-                _ => 1,
-            })
-        });
-        Self {
-            engine,
-            constitution,
-            spec,
-            proposers,
-            exclude_proposer: spec.exclude_voters.contains(&VoterExclusion::Proposer),
-            exclusions,
-            max_param_exclusions,
-        }
-    }
+fn members<'a, 'b>(
+    cache: &'b mut BTreeMap<&'a GroupId, BTreeSet<AgentId>>,
+    c: &Constitution,
+    group: &'a GroupId,
+) -> &'b BTreeSet<AgentId> {
+    cache_entry(cache, group)
+        .or_insert_with(|| c.swarm_graph_genesis.active_members_of_group(group))
+}
 
-    fn electorate(&self, leaf: &LeafPolicy) -> McpResult<Electorate> {
-        let graph = &self.constitution.swarm_graph_genesis;
-        let members = graph.active_members_of_group(leaf.target_group());
-        let (candidates, needed) = match &leaf.target {
-            VoterTarget::Sortition { k, .. } => (
-                members.into_iter().map(|a| (a, Weight::ONE)).collect(),
-                *k as usize,
-            ),
-            VoterTarget::Group(group) => {
+impl<'a> Cache<'a> {
+    fn electorate(
+        &mut self,
+        action: &Action<'a>,
+        leaf: &'a LeafPolicy,
+    ) -> McpResult<Electorate<'_>> {
+        let spec = action.spec;
+        let graph = &action.c.swarm_graph_genesis;
+        let group = leaf.target_group();
+        let scope = spec.scope.as_deref();
+        let (pool, needed) = match &leaf.target {
+            VoterTarget::Sortition { k, .. } => (Pool::Jury(group), *k as usize),
+            VoterTarget::Group(_) => (Pool::Group(group, scope), 1),
+        };
+
+        let active = members(&mut self.members, action.c, group);
+        let candidates = match cache_entry(&mut self.pools, pool) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) if leaf.is_sortition() => {
+                entry.insert(active.iter().map(|a| (a.clone(), Weight::ONE)).collect())
+            }
+            Entry::Vacant(entry) => {
                 let ctx = WeightContext {
                     target_group: group,
-                    action_scope: self.spec.scope.as_deref(),
+                    action_scope: scope,
                 };
-                let mut weights = self
-                    .engine
-                    .weight_resolver()
-                    .resolve_weights(graph, &ctx, &members);
-                if let Some(id) = weights.keys().find(|a| !members.contains(*a)) {
+                let resolver = action.engine.weight_resolver();
+                let mut weights = resolver.resolve_weights(graph, &ctx, active);
+                if let Some(id) = weights.keys().find(|a| !active.contains(*a)) {
                     return Err(McpError::Config(format!(
                         "weight resolver returned ineligible voter `{id}` for group `{group}`"
                     )));
                 }
                 weights.retain(|_, w| *w > Weight::ZERO);
-                (weights, 1)
+                entry.insert(weights)
             }
         };
-        let can_remove_proposer =
-            self.exclude_proposer && self.proposers.iter().any(|id| candidates.contains_key(id));
-        let mut excluded = None;
-        if self.exclude_proposer && self.proposers.iter().all(|id| candidates.contains_key(id)) {
-            excluded = self.proposers.first().cloned();
-        }
-        // Other AgentId fields can name non-voters. A sanction target must be a
-        // real, non-expelled agent, but can coincide with an excluded proposer.
-        if self.spec.module.kind == ACTION_SANCTION
-            && excluded.is_none()
+        let proposers = members(&mut self.members, action.c, &spec.proposers);
+        let author = action.exclude_proposer;
+        let voter = |id: &AgentId| candidates.contains_key(id);
+        let possible = author && proposers.iter().any(voter);
+        let possible_removals = action.max_params.saturating_add(usize::from(possible));
+        // A sanction can target the excluded proposer. Other fields can name non-voters.
+        let mut excluded = proposers
+            .first()
+            .filter(|_| author && proposers.iter().all(voter));
+        if excluded.is_none()
+            && spec.module.kind == ACTION_SANCTION
             && graph
                 .agents
                 .iter()
-                .all(|(id, a)| a.status.is_expelled() || candidates.contains_key(id))
+                .all(|(id, a)| a.status.is_expelled() || voter(id))
         {
-            excluded = candidates.keys().next().cloned();
+            excluded = candidates.keys().next();
         }
-        let possible_removals = self
-            .max_param_exclusions
-            .saturating_add(usize::from(can_remove_proposer));
+        let available = candidates.len() - usize::from(excluded.is_some());
         Ok(Electorate {
             candidates,
             excluded,
+            available,
             possible_removals,
             needed,
         })
     }
+}
 
-    fn stage(&self, out: &mut String, index: usize, policy: &Policy) -> McpResult<()> {
-        let visibility = match self.constitution.resolved_visibility(self.spec) {
-            BallotVisibility::Public => "public",
-            BallotVisibility::TallyOnly => "tally_only",
-            BallotVisibility::AuditorOnly => "auditor_only",
-        };
-        let early = if self.constitution.resolved_early_finalize(self.spec) {
-            "enabled"
-        } else {
-            "disabled"
-        };
-        writeln!(
-            out,
-            "Stage {}  {}s  early finalization {early}  {visibility}",
-            index + 1,
-            self.constitution.resolved_ttl(self.spec)
-        )
-        .unwrap();
-        if index > 0 {
-            out.push_str("  Assuming earlier stages passed and membership is unchanged.\n");
-        }
-        self.policy(out, policy, "  ")
-    }
+struct Action<'a> {
+    engine: &'a GovernorEngine,
+    c: &'a Constitution,
+    spec: &'a ActionSpec,
+    exclusions: Vec<String>,
+    max_params: usize,
+    exclude_proposer: bool,
+}
 
-    fn policy(&self, out: &mut String, policy: &Policy, indent: &str) -> McpResult<()> {
-        match policy {
-            Policy::Immediate => out.push_str("Immediate  no ballot\n"),
-            Policy::Sequential(stages) => {
-                out.push_str("Sequential  each stage must pass in order\n");
-                for (i, child) in stages.iter().enumerate() {
-                    self.stage(out, i, child)?;
+impl<'a> Action<'a> {
+    fn new(engine: &'a GovernorEngine, c: &'a Constitution, spec: &'a ActionSpec) -> Self {
+        let mut fields = BTreeSet::new();
+        let mut exclusions = Vec::new();
+        let kind = spec.module.kind.as_str();
+        for rule in &spec.exclude_voters {
+            use VoterExclusion::*;
+            match (kind, rule) {
+                (_, Proposer) => exclusions.push("proposer".into()),
+                (ACTION_REGISTER_AGENT, ParamField(n)) if n == "agent_id" => {
+                    // The new ID cannot already be a voter.
+                    exclusions.push("params.agent_id (new agent)".into());
+                }
+                (ACTION_SANCTION, ParamField(n)) if n == "target_agent" => (),
+                (_, ParamField(name)) => {
+                    fields.insert(name);
+                    exclusions.push(format!("params.{name}"));
                 }
             }
+        }
+        // Sanctions always exclude their target, even without a selector.
+        let sanction = kind == ACTION_SANCTION;
+        if sanction {
+            exclusions.push("params.target_agent (required by std.sanction)".into());
+        }
+        let limit = c.payload_caps().max_list_items;
+        let max_params = fields.into_iter().fold(usize::from(sanction), |n, name| {
+            n.saturating_add(match spec.params_schema[name].ty {
+                ParamType::AgentIdList { max_items } => max_items.unwrap_or(limit),
+                _ => 1,
+            })
+        });
+        let exclude_proposer = spec.exclude_voters.contains(&VoterExclusion::Proposer);
+        Self {
+            engine,
+            c,
+            spec,
+            exclusions,
+            max_params,
+            exclude_proposer,
+        }
+    }
+
+    fn policy(
+        &self,
+        cache: &mut Cache<'a>,
+        out: &mut String,
+        policy: &'a Policy,
+        indent: &str,
+    ) -> McpResult<()> {
+        let child_indent = format!("{indent}  ");
+        match policy {
             Policy::All(children) | Policy::Any(children) => {
                 let requirement = if matches!(policy, Policy::All(_)) {
                     "All children must pass"
                 } else {
                     "Any one child must pass"
                 };
-                writeln!(out, "{indent}{requirement}").unwrap();
+                line!(out, "{indent}{requirement}");
                 for child in children {
-                    self.policy(out, child, &format!("{indent}  "))?;
+                    self.policy(cache, out, child, &child_indent)?;
                 }
             }
             Policy::WeightedCombine(children) => {
-                writeln!(
+                line!(
                     out,
                     "{indent}Weighted combine  passing weight must exceed half the total"
-                )
-                .unwrap();
+                );
+                let nested = format!("{child_indent}  ");
                 for (child, weight) in children {
-                    writeln!(out, "{indent}  Child weight {weight}").unwrap();
-                    self.policy(out, child, &format!("{indent}    "))?;
+                    line!(out, "{child_indent}Child weight {weight}");
+                    self.policy(cache, out, child, &nested)?;
                 }
             }
-            Policy::Leaf(leaf) => self.leaf(out, leaf, indent)?,
+            Policy::Leaf(leaf) => self.leaf(cache, out, leaf, indent)?,
+            Policy::Immediate | Policy::Sequential(_) => unreachable!("root-only policies"),
         }
         Ok(())
     }
 
-    fn leaf(&self, out: &mut String, leaf: &LeafPolicy, indent: &str) -> McpResult<()> {
-        let mut voters = self.electorate(leaf)?;
+    fn leaf(
+        &self,
+        cache: &mut Cache<'a>,
+        out: &mut String,
+        leaf: &'a LeafPolicy,
+        indent: &str,
+    ) -> McpResult<()> {
+        let voters = cache.electorate(self, leaf)?;
+        let mut weights = Cow::Borrowed(voters.candidates);
         match &leaf.target {
             VoterTarget::Group(group) => {
-                let people = voters
-                    .candidates
-                    .iter()
-                    .map(|(id, w)| format!("{id} ({w})"));
-                writeln!(out, "{indent}Voters in {group}  {}", list(people)).unwrap();
+                let people = weights.iter().map(|(id, w)| format!("{id} ({w})"));
+                line!(out, "{indent}Voters in {group}  {}", list(people));
             }
             VoterTarget::Sortition { pool, k } => {
-                writeln!(
+                let timeout = self.c.resolved_t_replace(self.spec);
+                line!(
                     out,
-                    "{indent}Sortition pool {pool}  {}  {k} seats  replacement timeout {}s",
-                    list(voters.candidates.keys()),
-                    self.constitution.resolved_t_replace(self.spec)
-                )
-                .unwrap();
+                    "{indent}Sortition pool {pool}  {}  {k} seats  replacement timeout {timeout}s",
+                    list(weights.keys())
+                );
             }
         }
-        writeln!(out, "{indent}Exclusions  {}", list(&self.exclusions)).unwrap();
+        line!(out, "{indent}Exclusions  {}", list(&self.exclusions));
         let ctx = EvalContext {
-            default_quorum: self.constitution.default_quorum(),
-            early_finalize: self.constitution.resolved_early_finalize(self.spec),
+            default_quorum: self.c.default_quorum(),
+            early_finalize: self.c.resolved_early_finalize(self.spec),
             is_expired: true,
         };
         let (description, choice) = describe_rule(&leaf.rule, ctx.default_quorum)?;
-        writeln!(out, "{indent}Rule  {}  {description}", leaf.rule.kind).unwrap();
-        if voters.available() < voters.needed {
-            writeln!(
+        line!(out, "{indent}Rule  {}  {description}", leaf.rule.kind);
+        let needed = voters.needed;
+        let available = voters.available;
+        if available < needed {
+            line!(
                 out,
-                "{indent}No electorate possible at genesis ({} available after exclusions, {} needed)",
-                voters.available(), voters.needed
-            ).unwrap();
+                "{indent}No electorate possible at genesis ({available} available after exclusions, {needed} needed)"
+            );
             return Ok(());
         }
-        if voters.possible_removals > 0 {
-            if let Some(id) = voters.excluded {
-                voters.candidates.remove(&id);
-                writeln!(
-                    out,
-                    "{indent}Assuming exclusions remove only {id} from the pool"
-                )
-                .unwrap();
-            } else {
-                writeln!(out, "{indent}Assuming exclusions fall outside the pool").unwrap();
-            }
+        if let Some(id) = voters.excluded {
+            line!(
+                out,
+                "{indent}Assuming exclusions remove only {id} from the pool"
+            );
+        } else if voters.possible_removals > 0 {
+            line!(out, "{indent}Assuming exclusions fall outside the pool");
         }
-        let weights = if leaf.is_sortition() {
-            writeln!(out, "{indent}Hypothetical equal-weight seats").unwrap();
-            (1..=voters.needed)
-                .map(|i| (AgentId::new(format!("seat-{i}")), Weight::ONE))
-                .collect()
-        } else {
-            voters.candidates
-        };
+        if leaf.is_sortition() {
+            line!(out, "{indent}Hypothetical equal-weight seats");
+            let seats = (1..=needed).map(|i| (AgentId::new(format!("seat-{i}")), Weight::ONE));
+            weights = Cow::Owned(seats.collect());
+        } else if let Some(id) = voters.excluded {
+            weights.to_mut().remove(id);
+        }
         if let Some(choice) = choice {
             let result = example(self.engine, &leaf.rule, &weights, choice, &ctx)?;
-            writeln!(out, "{indent}Example  {result}").unwrap();
+            line!(out, "{indent}Example  {result}");
         } else {
-            writeln!(out, "{indent}example unavailable").unwrap();
+            line!(out, "{indent}example unavailable");
         }
         Ok(())
     }
@@ -295,53 +299,47 @@ fn disabled_reason(constitution: &Constitution, spec: &ActionSpec) -> Option<&'s
 
 pub(super) fn warnings(
     engine: &GovernorEngine,
-    constitution: &Constitution,
+    c: &Constitution,
 ) -> McpResult<Vec<(String, String)>> {
     let mut result = Vec::new();
-    for (name, spec) in &constitution.actions {
-        if let Some(reason) = disabled_reason(constitution, spec) {
-            result.push((
-                format!("actions.{name}.module"),
-                format!("W_ESCALATION_DISABLED {reason}"),
-            ));
+    let mut cache = Cache::default();
+    for (name, spec) in &c.actions {
+        let mut warn =
+            |field: &str, message| result.push((format!("actions.{name}.{field}"), message));
+        if let Some(reason) = disabled_reason(c, spec) {
+            warn("module", format!("W_ESCALATION_DISABLED {reason}"));
             continue;
         }
-        let decision = Decision::new(engine, constitution, spec);
-        if decision.proposers.is_empty() {
-            result.push((
-                format!("actions.{name}.proposers"),
+        let decision = Action::new(engine, c, spec);
+        if members(&mut cache.members, c, &spec.proposers).is_empty() {
+            warn(
+                "proposers",
                 "W_EMPTY_PROPOSERS no active proposers at genesis".into(),
-            ));
+            );
         }
+        // Opening a stage requires every leaf to have voters, even under Any.
         for item in spec.policy.collect_leaves("") {
-            let voters = decision.electorate(item.leaf)?;
-            let code = if item.leaf.is_sortition() {
-                "W_JURY_SHORTAGE"
-            } else {
-                "W_EMPTY_ELECTORATE"
-            };
-            let condition = if voters.available() < voters.needed {
+            let leaf = item.leaf;
+            let voters = cache.electorate(&decision, leaf)?;
+            let count = voters.candidates.len();
+            let needed = voters.needed;
+            let condition = if voters.available < needed {
                 "insufficient eligible voters"
-            } else if voters
-                .candidates
-                .len()
-                .saturating_sub(voters.possible_removals)
-                < voters.needed
-            {
+            } else if count.saturating_sub(voters.possible_removals) < needed {
                 "possible shortage after exclusions"
             } else {
                 continue;
             };
-            result.push((
-                format!("actions.{name}.policy"),
-                format!(
-                    "{code} {condition} at genesis for {} in {} ({} candidates, {} needed)",
-                    item.id,
-                    item.leaf.target_group(),
-                    voters.candidates.len(),
-                    voters.needed
-                ),
-            ));
+            let code = match leaf.target {
+                VoterTarget::Group(_) => "W_EMPTY_ELECTORATE",
+                VoterTarget::Sortition { .. } => "W_JURY_SHORTAGE",
+            };
+            let group = leaf.target_group();
+            let id = item.id;
+            let message = format!(
+                "{code} {condition} at genesis for {id} in {group} ({count} candidates, {needed} needed)"
+            );
+            warn("policy", message);
         }
     }
     Ok(result)
@@ -349,84 +347,67 @@ pub(super) fn warnings(
 
 fn describe_rule(rule: &PluginSpec, quorum: Ratio) -> McpResult<(String, Option<&'static str>)> {
     let cfg = rule.config.as_slice();
-    let threshold = |r: Ratio| {
-        let op = if r.is_half() { ">" } else { ">=" };
-        format!("{op} {r}")
-    };
-    let (description, choice) = match rule.kind.as_str() {
+    let threshold = |r: Ratio| format!("{} {r}", if r.is_half() { ">" } else { ">=" });
+    let approve = |text| (text, Some("approve"));
+    Ok(match rule.kind.as_str() {
         RULE_RELATIVE_MAJORITY => {
             let c: RelativeMajorityConfig = from_canonical_cbor(cfg)?;
             let quorum = c.quorum.unwrap_or(quorum);
             let threshold = threshold(c.threshold);
-            (
-                format!(
-                    "quorum {quorum} of eligible weight, threshold {threshold} of decisive weight (approve + reject)"
-                ),
-                "approve",
-            )
+            approve(format!(
+                "quorum {quorum} of eligible weight, threshold {threshold} of decisive weight (approve + reject)"
+            ))
         }
         RULE_ABSOLUTE_THRESHOLD => {
             let c: AbsoluteThresholdConfig = from_canonical_cbor(cfg)?;
             let threshold = threshold(c.threshold);
-            (
-                format!("threshold {threshold} of eligible weight"),
-                "approve",
-            )
+            approve(format!("threshold {threshold} of eligible weight"))
         }
         RULE_CONSENSUS => {
             let c: ConsensusConfig = from_canonical_cbor(cfg)?;
             let quorum = c.quorum.unwrap_or(quorum);
             let support = c.min_support;
-            (
-                format!(
-                    "no blocks, quorum {quorum} and minimum support {support} of eligible weight"
-                ),
-                "support",
-            )
+            let text = format!(
+                "no blocks, quorum {quorum} and minimum support {support} of eligible weight"
+            );
+            (text, Some("support"))
         }
         RULE_SOCIOCRACY => {
             let c: SociocracyConfig = from_canonical_cbor(cfg)?;
             let quorum = c.quorum.unwrap_or(Ratio::ZERO);
-            (
-                format!("no paramount objections, quorum {quorum} of eligible weight"),
-                "consent",
-            )
+            let text = format!("no paramount objections, quorum {quorum} of eligible weight");
+            (text, Some("consent"))
         }
-        _ => return Ok((String::new(), None)),
-    };
-    Ok((description, Some(choice)))
+        _ => (String::new(), None),
+    })
 }
 
-// Exercise the registered rule, including its actual expiry semantics. The decoded
-// tally is used only to present exact weights, never to decide the result.
+// Exercise the registered rule at expiry. Decode the tally only to display exact weights.
 fn example(
     engine: &GovernorEngine,
-    spec: &PluginSpec,
-    weights: &BTreeMap<AgentId, Weight>,
+    rule: &PluginSpec,
+    weights: &Weights,
     choice: &str,
     ctx: &EvalContext,
 ) -> McpResult<String> {
     let plugin = engine
-        .voting_rule(&spec.kind)
-        .ok_or_else(|| McpError::Config(format!("unknown rule {}", spec.kind)))?;
-    let cfg = &spec.config;
+        .voting_rule(&rule.kind)
+        .ok_or_else(|| McpError::Config(format!("unknown rule {}", rule.kind)))?;
+    let cfg = &rule.config;
     let mut tally = plugin.init_tally(cfg, weights)?;
-    for (i, (voter, &weight)) in weights.iter().enumerate() {
-        let tag = if choice == "approve" && i > 0 {
-            "abstain"
-        } else {
-            choice
+    let first = weights.first_key_value().unwrap().0;
+    let positive = BallotValue::choice(choice);
+    let abstain = BallotValue::choice("abstain");
+    for (voter, &weight) in weights {
+        let abstains = choice == "approve" && voter != first;
+        let value = if abstains { &abstain } else { &positive };
+        let ballot = BallotInput {
+            voter,
+            weight,
+            value,
+            reason: None,
         };
-        tally = plugin.record_ballot(
-            cfg,
-            &tally,
-            &BallotInput {
-                voter,
-                weight,
-                value: &BallotValue::choice(tag),
-                reason: None,
-            },
-        )?;
+        tally = plugin.record_ballot(cfg, &tally, &ballot)?;
     }
     let result = match plugin.evaluate(cfg, &tally, ctx)? {
         PolicyOutcome::Passed => "passes".into(),
@@ -434,28 +415,22 @@ fn example(
         PolicyOutcome::Pending => "pending".into(),
     };
     let t = WeightedTally::from_bytes(&tally)?;
-    let cast = format_scaled_u128(t.cast_weight);
-    let total = format_scaled_u128(t.eligible_weight);
-    let positive = format_scaled_u128(t.approve_weight);
+    let cast = scaled(t.cast_weight);
+    let total = scaled(t.eligible_weight);
+    let yes = scaled(t.approve_weight);
+    let count = weights.len();
     let votes = if choice == "approve" {
-        let denominator = if spec.kind == RULE_RELATIVE_MAJORITY {
-            format!(
-                "{} decisive",
-                format_scaled_u128(t.approve_weight + t.reject_weight)
-            )
+        let denominator = if rule.kind == RULE_RELATIVE_MAJORITY {
+            format!("{} decisive", scaled(t.approve_weight + t.reject_weight))
         } else {
             format!("{total} eligible")
         };
+        let abstain = count - 1;
         format!(
-            "1 approve ({}), 0 reject, {} abstain  {positive}/{denominator} weight approved",
-            weights.first_key_value().unwrap().0,
-            weights.len() - 1
+            "1 approve ({first}), 0 reject, {abstain} abstain  {yes}/{denominator} weight approved"
         )
     } else {
-        format!(
-            "{} {choice}  {positive}/{total} eligible weight",
-            weights.len()
-        )
+        format!("{count} {choice}  {yes}/{total} eligible weight")
     };
     Ok(format!(
         "{votes}  {cast}/{total} participated  {result} at close"
@@ -471,26 +446,21 @@ fn config_text(spec: &PluginSpec) -> McpResult<String> {
     })
 }
 
-fn describe_module(
-    out: &mut String,
-    constitution: &Constitution,
-    action: &ActionSpec,
-) -> McpResult<()> {
-    let config = &action.module;
-    let genesis = constitution.module_genesis.get(&config.kind);
-    match config.kind.as_str() {
+fn describe_module(out: &mut String, c: &Constitution, module: &PluginSpec) -> McpResult<()> {
+    let genesis = c.module_genesis.get(&module.kind);
+    match module.kind.as_str() {
         ACTION_TYPED_KV => {
-            let cfg: TypedKvActionConfig = from_canonical_cbor(config.config.as_slice())?;
-            let genesis =
+            let cfg: TypedKvActionConfig = from_canonical_cbor(module.config.as_slice())?;
+            let keys =
                 genesis.ok_or_else(|| McpError::Config("missing typed KV genesis".into()))?;
-            let keys: TypedKvGenesisConfig = from_canonical_cbor(genesis.as_slice())?;
-            let caps = constitution.payload_caps();
+            let keys: TypedKvGenesisConfig = from_canonical_cbor(keys.as_slice())?;
             for key in &cfg.allowed_keys {
+                use TypedKvKeyType as Key;
                 let ty = match keys.keys[key].ty {
-                    TypedKvKeyType::U64 { min, max } => ParamType::U64 { min, max },
-                    TypedKvKeyType::Bool => ParamType::Bool,
-                    TypedKvKeyType::String { max_bytes } => ParamType::String { max_bytes },
-                    TypedKvKeyType::StringList {
+                    Key::U64 { min, max } => ParamType::U64 { min, max },
+                    Key::Bool => ParamType::Bool,
+                    Key::String { max_bytes } => ParamType::String { max_bytes },
+                    Key::StringList {
                         max_items,
                         max_item_bytes,
                     } => ParamType::StringList {
@@ -498,7 +468,7 @@ fn describe_module(
                         max_item_bytes,
                     },
                 };
-                writeln!(out, "Key  {key}  {}", bounds(&ty, caps)).unwrap();
+                line!(out, "Key  {key}  {}", bounds(&ty, c.payload_caps()));
             }
             out.push_str("Both the key bounds and the parameter schema apply.\n");
         }
@@ -507,117 +477,121 @@ fn describe_module(
                 .map(|bytes| from_canonical_cbor(bytes.as_slice()))
                 .transpose()?
                 .unwrap_or_default();
-            writeln!(out, "Sanctions  {}", serde_json::to_string(&cfg)?).unwrap();
+            line!(out, "Sanctions  {}", serde_json::to_string(&cfg)?);
         }
         ACTION_ESCALATE => {
-            let rate = constitution.escalation_rate_limit();
-            writeln!(
+            let rate = c.escalation_rate_limit();
+            let limit = format!("{} per {}s", rate.max_count, rate.window_secs);
+            line!(
                 out,
-                "Escalation  {} per {}s per proposer for immediate actions",
-                rate.max_count, rate.window_secs
-            )
-            .unwrap();
+                "Escalation  {limit} per proposer for immediate actions"
+            );
         }
-        ACTION_EXTERNAL_HANDLER => writeln!(
-            out,
-            "Handler  {}  dispatch bindings unchecked",
-            config_text(config)?
-        )
-        .unwrap(),
-        _ => writeln!(out, "Module settings  {}", config_text(config)?).unwrap(),
+        ACTION_EXTERNAL_HANDLER => {
+            let handler = config_text(module)?;
+            line!(out, "Handler  {handler}  dispatch bindings unchecked");
+        }
+        _ => line!(out, "Module settings  {}", config_text(module)?),
     }
     Ok(())
 }
 
 fn bounds(ty: &ParamType, caps: PayloadCaps) -> String {
+    use ParamType::*;
     match ty {
-        ParamType::U64 { min, max } => format!(
-            "u64 {}..{}",
-            min.unwrap_or_default(),
-            max.unwrap_or(u64::MAX)
-        ),
-        ParamType::Bool => "bool".into(),
-        ParamType::String { max_bytes } => format!(
-            "string up to {} bytes",
-            max_bytes.unwrap_or(caps.max_summary_bytes)
-        ),
-        ParamType::Bytes { max_bytes } => format!("bytes up to {}", max_bytes.unwrap_or(4096)),
-        ParamType::StringList {
+        U64 { min, max } => format!("u64 {}..{}", min.unwrap_or(0), max.unwrap_or(u64::MAX)),
+        Bool => "bool".into(),
+        String { max_bytes } => {
+            let limit = max_bytes.unwrap_or(caps.max_summary_bytes);
+            format!("string up to {limit} bytes")
+        }
+        Bytes { max_bytes } => format!("bytes up to {}", max_bytes.unwrap_or(4096)),
+        StringList {
             max_items,
             max_item_bytes,
-        } => format!(
-            "string list up to {} items, {} bytes each",
-            max_items.unwrap_or(caps.max_list_items),
-            max_item_bytes.unwrap_or(caps.max_list_item_bytes)
-        ),
-        ParamType::AgentId => "AgentId".into(),
-        ParamType::AgentIdList { max_items } => format!(
-            "AgentId list up to {} items",
-            max_items.unwrap_or(caps.max_list_items)
-        ),
-        ParamType::EvidenceRefList => {
-            format!("evidence list up to {} references", caps.max_evidence_refs)
+        } => {
+            let items = max_items.unwrap_or(caps.max_list_items);
+            let bytes = max_item_bytes.unwrap_or(caps.max_list_item_bytes);
+            format!("string list up to {items} items, {bytes} bytes each")
         }
-        ParamType::Enum { variants } => format!("one of {variants:?}"),
+        AgentId => "AgentId".into(),
+        AgentIdList { max_items } => {
+            let items = max_items.unwrap_or(caps.max_list_items);
+            format!("AgentId list up to {items} items")
+        }
+        EvidenceRefList => format!("evidence list up to {} references", caps.max_evidence_refs),
+        Enum { variants } => format!("one of {variants:?}"),
     }
 }
 
-pub(super) fn render(
-    engine: &GovernorEngine,
-    constitution: &Constitution,
-    action: &str,
-) -> McpResult<String> {
-    let spec = constitution
+pub(super) fn render(engine: &GovernorEngine, c: &Constitution, action: &str) -> McpResult<String> {
+    let spec = c
         .actions
         .get(&ActionType::new(action))
         .ok_or_else(|| McpError::Config(format!("unknown action `{action}`")))?;
-    let mut out = format!(
-        "{action}  {}  scope {}\n",
-        spec.module.kind,
-        spec.scope.as_deref().unwrap_or("none")
-    );
-    if let Some(reason) = disabled_reason(constitution, spec) {
-        writeln!(out, "{reason}. No agent can propose this action.").unwrap();
+    let scope = spec.scope.as_deref().unwrap_or("none");
+    let mut out = format!("{action}  {}  scope {scope}\n", spec.module.kind);
+    if let Some(reason) = disabled_reason(c, spec) {
+        line!(out, "{reason}. No agent can propose this action.");
         return Ok(out);
     }
-    let decision = Decision::new(engine, constitution, spec);
-    describe_module(&mut out, constitution, spec)?;
+    describe_module(&mut out, c, &spec.module)?;
     for (name, param) in &spec.params_schema {
-        let requirement = if param.required {
+        let mode = if param.required {
             "required"
         } else {
             "optional"
         };
         let description = match &param.ty {
-            ParamType::U64 {
-                min: None,
-                max: None,
-            } => "u64".into(),
-            ty => bounds(ty, constitution.payload_caps()),
+            ParamType::U64 { min, max } if min.is_none() && max.is_none() => "u64".into(),
+            ty => bounds(ty, c.payload_caps()),
         };
-        writeln!(out, "Parameter  {name}  {requirement}  {description}").unwrap();
+        line!(out, "Parameter  {name}  {mode}  {description}");
     }
-    writeln!(
-        out,
-        "Proposers in {}  {}",
-        spec.proposers,
-        list(&decision.proposers)
-    )
-    .unwrap();
-    let guards = constitution.effective_guards(spec);
+    let mut cache = Cache::default();
+    let decision = Action::new(engine, c, spec);
+    let proposers = list(members(&mut cache.members, c, &spec.proposers));
+    line!(out, "Proposers in {}  {proposers}", spec.proposers);
+    let guards = c.effective_guards(spec);
     if guards.is_empty() {
         out.push_str("Guards  none\n");
     }
     for guard in guards {
-        writeln!(out, "Guard  {}  {}", guard.kind, config_text(&guard)?).unwrap();
+        line!(out, "Guard  {}  {}", guard.kind, config_text(&guard)?);
     }
     out.push_str("Membership at genesis can change.\n");
-    if !matches!(spec.policy, Policy::Immediate | Policy::Leaf(_)) {
-        out.push_str("Each example applies only to its leaf.\n");
+    if matches!(spec.policy, Policy::Immediate) {
+        out.push_str("Immediate  no ballot\n");
+        return Ok(out);
     }
-    match &spec.policy {
-        Policy::Immediate | Policy::Sequential(_) => decision.policy(&mut out, &spec.policy, "")?,
-        policy => decision.stage(&mut out, 0, policy)?,
+    if !matches!(spec.policy, Policy::Leaf(_)) {
+        out.push_str("Each example applies only to its leaf. Every leaf needs enough voters to open the stage, even under `any`.\n");
+    }
+    let stages = match &spec.policy {
+        Policy::Sequential(stages) => {
+            out.push_str("Sequential  each stage must pass in order\n");
+            stages.as_slice()
+        }
+        policy => std::slice::from_ref(policy),
+    };
+    let visibility = match c.resolved_visibility(spec) {
+        BallotVisibility::Public => "public",
+        BallotVisibility::TallyOnly => "tally_only",
+        BallotVisibility::AuditorOnly => "auditor_only",
+    };
+    let early = c.resolved_early_finalize(spec);
+    let early = if early { "enabled" } else { "disabled" };
+    let ttl = c.resolved_ttl(spec);
+    for (i, stage) in stages.iter().enumerate() {
+        let number = i + 1;
+        line!(
+            out,
+            "Stage {number}  {ttl}s  early finalization {early}  {visibility}"
+        );
+        if i > 0 {
+            out.push_str("  Assuming earlier stages passed and membership is unchanged.\n");
+        }
+        decision.policy(&mut cache, &mut out, stage, "  ")?;
     }
     Ok(out)
 }

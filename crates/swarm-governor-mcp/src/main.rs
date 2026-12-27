@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use swarm_governor_mcp::config::{check_constitution, expand_constitution};
+use swarm_governor_mcp::config::{check_with_explanation, expand_constitution};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use swarm_governor_core::{AgentId, KeyId};
@@ -252,7 +252,7 @@ async fn main() {
 async fn run(cli: Cli) -> McpResult<()> {
     match cli.command {
         Commands::Check { path, explain } => {
-            let report = check_constitution(&path, &default_engine(), explain.as_deref())?;
+            let report = check_with_explanation(&path, &default_engine(), explain.as_deref())?;
             std::io::stdout().lock().write_all(report.as_bytes())?;
             Ok(())
         }
