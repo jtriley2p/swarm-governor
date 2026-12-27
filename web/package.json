@@ -34,7 +34,7 @@
     "@types/d3-zoom": "^3.0.9",
     "@types/react": "^19.1.4",
     "@types/react-dom": "^19.1.4",
-    "@vitejs/plugin-react": "^4.5.0",
+    "@vitejs/plugin-react": "^6.4.0",
     "playwright-core": "1.66.1",
     "tailwindcss": "^4.1.7",
     "typescript": "~5.8.3",
