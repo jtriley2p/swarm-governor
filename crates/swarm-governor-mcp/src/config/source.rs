@@ -1,19 +1,36 @@
-//! Parse strict YAML and retain source positions for compiler diagnostics.
+//! Source positions belong to the authoring document only. Generated paths
+//! resolve to both the caller and the declaration, never to a synthetic line.
 use super::*;
 use CanonicalValue as Value;
 use Event::*;
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
-const MAX_NODES: usize = 1_000_000;
-
 #[derive(Default)]
 pub(super) struct Locations {
     file: String,
     marks: BTreeMap<String, (usize, usize)>,
+    used_prefixes: BTreeSet<usize>,
+    pub origins: BTreeMap<String, Vec<String>>,
 }
 
 impl Locations {
+    // Reserve a namespace absent from all literal keys and values, including
+    // shorthand enums. The parser sees decoded scalars before expansion.
+    pub fn placeholder_prefix(&self) -> String {
+        let n = (0..)
+            .find(|n| !self.used_prefixes.contains(n))
+            .expect("finite source");
+        format!("${n}")
+    }
+
+    pub fn reference(&mut self, path: &str, origin: &str) {
+        self.origins
+            .entry(path.into())
+            .or_insert_with(|| vec![path.into()])
+            .push(origin.into());
+    }
+
     fn ancestors(path: &str) -> impl Iterator<Item = &str> {
         std::iter::successors(Some(path), |s| s.rfind(['.', '[']).map(|i| &s[..i]))
     }
@@ -24,13 +41,29 @@ impl Locations {
             .unwrap_or((1, 1))
     }
 
+    fn primary<'a>(&'a self, path: &'a str) -> &'a str {
+        Self::ancestors(path)
+            .find_map(|p| self.origins.get(p)?.first().map(String::as_str))
+            .unwrap_or(path)
+    }
+
     pub fn location(&self, path: &str) -> String {
-        let (line, col) = self.position(path);
+        let (line, col) = self.position(self.primary(path));
         format!("{}:{line}:{col}", self.file)
     }
 
-    fn message(&self, path: &str, code: &str, detail: impl std::fmt::Display) -> String {
-        format!("{} {code} {path}  {detail}", self.location(path))
+    pub fn message(&self, path: &str, code: &str, detail: impl std::fmt::Display) -> String {
+        let mut text = format!("{} {code} {path}  {detail}", self.location(path));
+        for parent in Self::ancestors(path) {
+            if let Some(origins) = self.origins.get(parent) {
+                for origin in origins {
+                    let source = format!("{origin}{}", &path[parent.len()..]);
+                    let (line, col) = self.position(&source);
+                    text.push_str(&format!("\n  Related: {}:{line}:{col} {origin}", self.file));
+                }
+            }
+        }
+        text
     }
 
     pub fn error(&self, path: &str, detail: impl std::fmt::Display) -> McpError {
@@ -38,7 +71,7 @@ impl Locations {
     }
 
     pub fn report(&self, items: &mut [(String, String)]) -> String {
-        items.sort_by_cached_key(|(path, text)| (self.position(path), text.clone()));
+        items.sort_by_cached_key(|(path, text)| (self.position(self.primary(path)), text.clone()));
         items
             .iter()
             .map(|(path, text)| {
@@ -57,7 +90,7 @@ struct Source<'a> {
     nodes: usize,
 }
 
-pub(super) fn parse_source(text: &str, file: &str) -> McpResult<(Value, Locations)> {
+pub(super) fn parse_source(text: &str, file: &str) -> McpResult<(Value, Locations, usize)> {
     let mut source = Source {
         parser: Parser::new_from_str(text),
         loc: Locations {
@@ -77,52 +110,7 @@ pub(super) fn parse_source(text: &str, file: &str) -> McpResult<(Value, Location
             .loc
             .error("$", "multi-document constitution YAML is not supported"));
     }
-    validate_shapes(&root, &source.loc)?;
-    Ok((root, source.loc))
-}
-
-// Serde also accepts positional sequences for structs. Require mappings for
-// source records before deserializing, leaving plugin configuration opaque.
-fn validate_shapes(source: &Value, loc: &Locations) -> McpResult<()> {
-    let Value::Map(root) = source else {
-        return Err(loc.error("$", "expected a constitution mapping"));
-    };
-    if let Some(actions) = root.get("actions").and_then(Value::as_map) {
-        for (name, action) in actions {
-            let path = format!("actions.{name}");
-            let action = action
-                .as_map()
-                .ok_or_else(|| loc.error(&path, "expected an action mapping"))?;
-            if let Some(policy) = action.get("policy") {
-                validate_policy_shape(policy, &format!("{path}.policy"), loc)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_policy_shape(policy: &Value, path: &str, loc: &Locations) -> McpResult<()> {
-    let map = policy
-        .as_map()
-        .ok_or_else(|| loc.error(path, "expected a policy mapping"))?;
-    for key in ["policies", "stages", "children"] {
-        if let Some(items) = map.get(key).and_then(Value::as_array) {
-            for (i, item) in items.iter().enumerate() {
-                let child = format!("{path}.{key}[{i}]");
-                if key == "children" {
-                    let record = item
-                        .as_map()
-                        .ok_or_else(|| loc.error(&child, "expected a weighted child mapping"))?;
-                    if let Some(p) = record.get("policy") {
-                        validate_policy_shape(p, &format!("{child}.policy"), loc)?;
-                    }
-                } else {
-                    validate_policy_shape(item, &child, loc)?;
-                }
-            }
-        }
-    }
-    Ok(())
+    Ok((root, source.loc, source.nodes))
 }
 
 impl Source<'_> {
@@ -134,8 +122,15 @@ impl Source<'_> {
 
     fn validate(&mut self, event: &Event, path: &str) -> McpResult<()> {
         self.nodes += 1;
-        if self.nodes > MAX_NODES {
+        if self.nodes > authoring::MAX_NODES {
             return Err(self.loc.error(path, "source exceeds 1,000,000 YAML nodes"));
+        }
+        if let Scalar(text, ..) = event {
+            self.loc.used_prefixes.extend(
+                text.split('$')
+                    .skip(1)
+                    .filter_map(|s| s.split_once('.')?.0.parse::<usize>().ok()),
+            );
         }
         match event {
             Scalar(_, _, 0, None) | MappingStart(0, None) | SequenceStart(0, None) => Ok(()),

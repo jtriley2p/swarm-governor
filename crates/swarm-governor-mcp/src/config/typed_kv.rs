@@ -30,7 +30,7 @@ pub(super) fn check(c: &Constitution, loc: &Locations) -> McpResult<Vec<(String,
         let selected = allowed_keys
             .iter()
             .filter(|k| accepts(key, k, &caps))
-            .map(|k| &genesis.keys[k].ty);
+            .map(|k| Some(&genesis.keys[k].ty));
         let result = reachability(selected, schema, &caps);
         if matches!(result, Reachability::NoKey) {
             let found = match key {
@@ -72,14 +72,16 @@ pub(super) fn check(c: &Constitution, loc: &Locations) -> McpResult<Vec<(String,
     }
 }
 
-enum Reachability {
+pub(super) enum Reachability {
     NoKey,
     NoMutation,
     Possible,
 }
 
-fn reachability<'a>(
-    selected: impl Iterator<Item = &'a TypedKvKeyType>,
+// A symbolic key can bind to any supported type, but the action still needs
+// at least one valid mutation. Check key-specific bounds at the call site.
+pub(super) fn reachability<'a>(
+    selected: impl Iterator<Item = Option<&'a TypedKvKeyType>>,
     schema: &ParamsSchema,
     caps: &PayloadCaps,
 ) -> Reachability {
@@ -93,7 +95,7 @@ fn reachability<'a>(
     result
 }
 
-fn accepts(ty: &ParamType, text: &str, caps: &PayloadCaps) -> bool {
+pub(super) fn accepts(ty: &ParamType, text: &str, caps: &PayloadCaps) -> bool {
     match ty {
         ParamType::Enum { variants } => variants.iter().any(|v| v == text),
         ParamType::String { max_bytes } => {
@@ -103,7 +105,7 @@ fn accepts(ty: &ParamType, text: &str, caps: &PayloadCaps) -> bool {
     }
 }
 
-fn compatible(key: &TypedKvKeyType, schema: &ParamsSchema, caps: &PayloadCaps) -> bool {
+fn compatible(key: Option<&TypedKvKeyType>, schema: &ParamsSchema, caps: &PayloadCaps) -> bool {
     use TypedKvKeyType as Key;
     const SCALARS: [&str; 4] = ["value", "u64_value", "bool_value", "string_value"];
     // Other parameters, e.g. a guard's reason, are unrestricted.
@@ -120,9 +122,10 @@ fn compatible(key: &TypedKvKeyType, schema: &ParamsSchema, caps: &PayloadCaps) -
             continue;
         }
         let alias = match (param, key) {
-            (ParamType::Bool, Key::Bool) => "bool_value",
-            (ParamType::String { .. }, Key::String { .. }) => "string_value",
-            (ParamType::U64 { min: lo, max: hi }, Key::U64 { min, max })
+            (ParamType::Bool, Some(Key::Bool) | None) => "bool_value",
+            (ParamType::String { .. }, Some(Key::String { .. }) | None) => "string_value",
+            (ParamType::U64 { .. }, None) => "u64_value",
+            (ParamType::U64 { min: lo, max: hi }, Some(Key::U64 { min, max }))
                 if lo.unwrap_or(0) <= max.unwrap_or(u64::MAX)
                     && min.unwrap_or(0) <= hi.unwrap_or(u64::MAX) =>
             {
@@ -135,9 +138,10 @@ fn compatible(key: &TypedKvKeyType, schema: &ParamsSchema, caps: &PayloadCaps) -
         }
     }
     let item_limit = match key {
-        Key::StringList { max_item_bytes, .. } => {
+        Some(Key::StringList { max_item_bytes, .. }) => {
             max_item_bytes.unwrap_or(caps.max_list_item_bytes)
         }
+        None => usize::MAX,
         _ => return false,
     };
     let Some(op) = ty("op") else { return false };

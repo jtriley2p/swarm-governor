@@ -23,6 +23,8 @@ use swarm_governor_core::{
 };
 use yaml_rust2::Yaml as YamlValue;
 
+mod authoring;
+mod explain;
 mod source;
 mod typed_kv;
 use source::{Locations, parse_source};
@@ -674,6 +676,7 @@ impl StagedConstitution {
 
 struct Draft {
     constitution: Constitution,
+    expanded: CanonicalValue,
     warning_count: usize,
 }
 
@@ -687,14 +690,16 @@ impl Draft {
     }
 
     fn compile(yaml_str: &str, file: &str, engine: &GovernorEngine) -> McpResult<Self> {
-        let (source, locations) = parse_source(yaml_str, file)?;
-        let constitution = compile_source(&source, &locations, engine)?;
+        let (mut expanded, mut locations, nodes) = parse_source(yaml_str, file)?;
+        let constitution = authoring::compile(&mut expanded, &mut locations, nodes, engine)?;
         let mut warnings = typed_kv::check(&constitution, &locations)?;
+        warnings.extend(explain::warnings(engine, &constitution)?);
         if !warnings.is_empty() {
             eprintln!("{}", locations.report(&mut warnings));
         }
         Ok(Self {
             constitution,
+            expanded,
             warning_count: warnings.len(),
         })
     }
@@ -728,6 +733,15 @@ impl Draft {
 
 /// Validate a source document without accessing a workspace or minting keys.
 pub fn check_constitution(path: &Path, engine: &GovernorEngine) -> McpResult<String> {
+    check_with_explanation(path, engine, None)
+}
+
+/// Check a constitution and optionally explain one action at genesis.
+pub fn check_with_explanation(
+    path: &Path,
+    engine: &GovernorEngine,
+    explain: Option<&str>,
+) -> McpResult<String> {
     let draft = Draft::read(path, engine)?;
     let c = &draft.constitution;
     let graph = &c.swarm_graph_genesis;
@@ -736,22 +750,31 @@ pub fn check_constitution(path: &Path, engine: &GovernorEngine) -> McpResult<Str
         .filter(|k| k.as_bytes().is_empty())
         .count();
     let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
-    Ok(format!(
+    let mut report = format!(
         "{}, {}, {}, {}, {}\n",
         count(graph.agents.len(), "agent"),
         count(graph.groups.len(), "group"),
         count(c.actions.len(), "action"),
         count(deferred, "deferred key check"),
         count(draft.warning_count, "warning")
-    ))
+    );
+    if let Some(name) = explain {
+        report.push_str(&explain::render(engine, c, name)?);
+    }
+    Ok(report)
 }
 
-fn compile_source(
-    source: &CanonicalValue,
+/// Return deterministic, validated concrete YAML without materializing keys.
+pub fn expand_constitution(path: &Path, engine: &GovernorEngine) -> McpResult<String> {
+    authoring::emit(&mut Draft::read(path, engine)?.expanded)
+}
+
+fn compile_expanded(
+    expanded: &CanonicalValue,
     locations: &Locations,
     engine: &GovernorEngine,
 ) -> McpResult<Constitution> {
-    let raw: RawConstitution = serde_path_to_error::deserialize(serde_json::to_value(source)?)
+    let raw: RawConstitution = serde_path_to_error::deserialize(serde_json::to_value(expanded)?)
         .map_err(|e| {
             let path = e.path().to_string();
             if key_path(&path) || path == "human_root_pubkeys" {
