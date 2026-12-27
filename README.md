@@ -21,7 +21,7 @@ export PATH="$PWD/target/release:$PATH"
 
 mkdir -m 700 ~/governor-demo && cd ~/governor-demo &&
   governor init --write-template constitution.yaml &&
-  governor check constitution.yaml &&
+  governor check constitution.yaml --explain update_operational_param &&
   governor up --constitution constitution.yaml
 ```
 
@@ -29,8 +29,9 @@ The first run creates `.governor/` with the ledger, signing keys, and client
 configuration. **Keep this directory private.** Later runs load the constitution
 from the ledger, so editing the YAML only affects new workspaces.
 
-Use `governor check` to validate the whole file before creating a workspace.
-See [authoring a constitution](doc/reference.md#checking-and-expanding-a-constitution)
+You can run `governor check` before creating a workspace. It validates the
+whole file and can explain one action using the initial group memberships
+and voting weights. See [authoring a constitution](doc/reference.md#checking-and-expanding-a-constitution)
 for reusable rules, policies, and team templates.
 
 ### Try a proposal

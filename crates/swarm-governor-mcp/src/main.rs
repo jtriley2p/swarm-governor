@@ -105,7 +105,12 @@ struct ServeArgs {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Validate a constitution without minting keys or opening a workspace.
-    Check { path: PathBuf },
+    Check {
+        path: PathBuf,
+        /// Explain one concrete action at genesis.
+        #[arg(long, value_name = "ACTION")]
+        explain: Option<String>,
+    },
     /// Emit a validated concrete constitution as YAML.
     Expand { path: PathBuf },
     /// Zero-ceremony workspace initialization: mint PQC keys, sign Genesis #0, and emit manifests.
@@ -246,8 +251,8 @@ async fn main() {
 
 async fn run(cli: Cli) -> McpResult<()> {
     match cli.command {
-        Commands::Check { path } => {
-            let report = check_constitution(&path, &default_engine())?;
+        Commands::Check { path, explain } => {
+            let report = check_constitution(&path, &default_engine(), explain.as_deref())?;
             std::io::stdout().lock().write_all(report.as_bytes())?;
             Ok(())
         }

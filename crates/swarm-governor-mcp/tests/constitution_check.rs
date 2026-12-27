@@ -54,11 +54,12 @@ fn cli_contract_and_shared_errors() {
     );
     assert!(output.stderr.is_empty());
     run(QUEUE, &["check"], 2);
-    run(QUEUE, &["expand"], 2);
+    run(QUEUE, &["expand", "source.yaml", "--explain", "x"], 2);
     run(QUEUE, &["check", "missing.yaml"], 1);
+    run(QUEUE, &["check", "source.yaml", "--explain", "unknown"], 1);
     let typo = QUEUE.replace("enum(job_limit)", "enum(job_limits)");
     for args in [
-        &["check", "source.yaml"][..],
+        &["check", "source.yaml", "--explain", "unknown"][..],
         &["expand", "source.yaml"],
         &["init", "--constitution", "source.yaml", "--data-dir", "new"],
         &["up", "--constitution", "source.yaml", "--data-dir", "new"],
@@ -72,6 +73,40 @@ fn cli_contract_and_shared_errors() {
         ] {
             assert!(err.contains(part), "{err}");
         }
+    }
+}
+
+#[test]
+fn disabled_escalation_warns_and_cannot_open_a_ballot() {
+    let source = r#"
+invariants: {always_allow_human_escalation: false}
+swarm_graph_genesis: {agents: [{id: bob}]}
+actions:
+  alert:
+    module: std.escalate
+    proposers: all_active
+    policy: {type: immediate}
+  appeal:
+    module: std.escalate
+    proposers: all_active
+    policy: {type: leaf, group: all_active, rule: {kind: std.consensus}}
+"#;
+    for name in ["alert", "appeal"] {
+        let args = ["check", "source.yaml", "--explain", name];
+        let disabled = run(source, &args, 0);
+        let diagnostics = String::from_utf8(disabled.stderr).unwrap();
+        assert!(diagnostics.contains(&format!("W_ESCALATION_DISABLED actions.{name}.module")));
+        let text = String::from_utf8(disabled.stdout).unwrap();
+        assert!(text.contains("2 warnings"));
+        assert!(text.contains("invariants.always_allow_human_escalation is false"));
+        assert!(text.contains("No agent can propose this action"));
+        assert!(!text.contains("bob") && !text.contains("Example"));
+
+        let enabled = run(&source.replace("false", "true"), &args, 0);
+        assert!(enabled.stderr.is_empty());
+        let text = String::from_utf8(enabled.stdout).unwrap();
+        assert!(text.contains("Proposers in all_active  bob"));
+        assert_eq!(text.contains("Example"), name == "appeal");
     }
 }
 
@@ -198,7 +233,7 @@ fn invalid(input: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.yaml");
     fs::write(&path, input).unwrap();
-    check_constitution(&path, &standard_engine())
+    check_constitution(&path, &standard_engine(), None)
         .unwrap_err()
         .to_string()
 }

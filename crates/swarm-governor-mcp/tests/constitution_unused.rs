@@ -8,7 +8,7 @@ fn check(declarations: &str) -> Result<String, String> {
     let source =
         format!("swarm_graph_genesis: {{agents: [{{id: bob}}]}}\nactions: {{}}\n{declarations}");
     fs::write(&path, source).unwrap();
-    check_constitution(&path, &standard_engine()).map_err(|e| e.to_string())
+    check_constitution(&path, &standard_engine(), None).map_err(|e| e.to_string())
 }
 
 #[test]

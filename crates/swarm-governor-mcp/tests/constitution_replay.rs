@@ -120,18 +120,25 @@ fn unit_source_expansion_and_explicit_constitution_replay_identically() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("constitution.yaml");
     fs::write(&path, SOURCE).unwrap();
-    assert!(
-        check_constitution(&path, &engine)
-            .unwrap()
-            .contains("7 agents, 7 groups, 5 actions")
-    );
+    let report = check_constitution(&path, &engine, Some("api.submit_patch")).unwrap();
+    for expected in [
+        "7 agents, 7 groups, 5 actions",
+        "api.writer  api_coder",
+        "api.manager  api_manager (1)",
+        "api.patch  string up to 512 bytes",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    let cross = check_constitution(&path, &engine, Some("request_cross_review")).unwrap();
+    assert!(cross.contains("web.manager  web_manager (1)"));
+    assert!(cross.contains("reviews.request"));
     let source = with_explicit_keys(SOURCE);
     fs::write(&path, &source).unwrap();
     let expanded = expand_constitution(&path, &engine).unwrap();
     fs::write(&path, &expanded).unwrap();
     assert_eq!(expanded, expand_constitution(&path, &engine).unwrap());
     assert!(
-        check_constitution(&path, &engine)
+        check_constitution(&path, &engine, None)
             .unwrap()
             .contains("0 deferred key checks")
     );
