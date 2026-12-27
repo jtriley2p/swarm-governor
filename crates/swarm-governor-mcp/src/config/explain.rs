@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::fmt::Write;
+use std::rc::Rc;
 
 use super::*;
 use swarm_governor_core::{
@@ -23,25 +24,68 @@ macro_rules! line {
 
 type Weights = BTreeMap<AgentId, Weight>;
 
-// A jury ignores scope and weights. Exclusions are always action-specific.
+// A resolver may select or reweight voters based on the entire eligible set.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Pool<'a> {
-    Jury(&'a GroupId),
-    Group(&'a GroupId, Option<&'a str>),
+struct Pool<'a> {
+    group: &'a GroupId,
+    scope: Option<&'a str>,
+    excluded: Option<AgentId>,
+}
+
+impl Pool<'_> {
+    fn resolve(&self, action: &Action<'_>, active: &BTreeSet<AgentId>) -> McpResult<Weights> {
+        let mut eligible = Cow::Borrowed(active);
+        if let Some(id) = &self.excluded {
+            eligible.to_mut().remove(id);
+        }
+        if eligible.is_empty() {
+            return Ok(Weights::new());
+        }
+        let ctx = WeightContext {
+            target_group: self.group,
+            action_scope: self.scope,
+        };
+        let resolver = action.engine.weight_resolver();
+        let mut weights = resolver.resolve_weights(&action.c.swarm_graph_genesis, &ctx, &eligible);
+        if let Some(id) = weights.keys().find(|a| !eligible.contains(*a)) {
+            return Err(McpError::Config(format!(
+                "weight resolver returned ineligible voter `{id}` for group `{}`",
+                self.group
+            )));
+        }
+        weights.retain(|_, w| *w > Weight::ZERO);
+        Ok(weights)
+    }
 }
 
 #[derive(Default)]
 struct Cache<'a> {
-    members: BTreeMap<&'a GroupId, BTreeSet<AgentId>>,
+    members: BTreeMap<&'a GroupId, Rc<BTreeSet<AgentId>>>,
     pools: BTreeMap<Pool<'a>, Weights>,
 }
 
 struct Electorate<'a> {
-    candidates: &'a Weights,
-    excluded: Option<&'a AgentId>,
-    available: usize,
+    active: Rc<BTreeSet<AgentId>>,
+    weights: Option<&'a Weights>,
+    excluded: Option<AgentId>,
     possible_removals: usize,
     needed: usize,
+    variable: bool,
+}
+
+impl Electorate<'_> {
+    fn available(&self) -> usize {
+        self.weights.map_or_else(
+            || self.active.len() - usize::from(self.excluded.is_some()),
+            Weights::len,
+        )
+    }
+
+    fn impossible(&self) -> bool {
+        // A different exclusion can change a custom resolver's entire result.
+        let remaining = self.active.len() - usize::from(self.excluded.is_some());
+        remaining < self.needed || (!self.variable && self.available() < self.needed)
+    }
 }
 
 // Keep memory proportional to the graph, even with thousands of distinct scopes.
@@ -53,16 +97,13 @@ fn cache_entry<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K) -> Entry<'_, K, V> {
     map.entry(key)
 }
 
-fn members<'a, 'b>(
-    cache: &'b mut BTreeMap<&'a GroupId, BTreeSet<AgentId>>,
-    c: &Constitution,
-    group: &'a GroupId,
-) -> &'b BTreeSet<AgentId> {
-    cache_entry(cache, group)
-        .or_insert_with(|| c.swarm_graph_genesis.active_members_of_group(group))
-}
-
 impl<'a> Cache<'a> {
+    fn members(&mut self, c: &Constitution, group: &'a GroupId) -> Rc<BTreeSet<AgentId>> {
+        cache_entry(&mut self.members, group)
+            .or_insert_with(|| Rc::new(c.swarm_graph_genesis.active_members_of_group(group)))
+            .clone()
+    }
+
     fn electorate(
         &mut self,
         action: &Action<'a>,
@@ -71,59 +112,51 @@ impl<'a> Cache<'a> {
         let spec = action.spec;
         let graph = &action.c.swarm_graph_genesis;
         let group = leaf.target_group();
-        let scope = spec.scope.as_deref();
-        let (pool, needed) = match &leaf.target {
-            VoterTarget::Sortition { k, .. } => (Pool::Jury(group), *k as usize),
-            VoterTarget::Group(_) => (Pool::Group(group, scope), 1),
-        };
-
-        let active = members(&mut self.members, action.c, group);
-        let candidates = match cache_entry(&mut self.pools, pool) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) if leaf.is_sortition() => {
-                entry.insert(active.iter().map(|a| (a.clone(), Weight::ONE)).collect())
-            }
-            Entry::Vacant(entry) => {
-                let ctx = WeightContext {
-                    target_group: group,
-                    action_scope: scope,
-                };
-                let resolver = action.engine.weight_resolver();
-                let mut weights = resolver.resolve_weights(graph, &ctx, active);
-                if let Some(id) = weights.keys().find(|a| !active.contains(*a)) {
-                    return Err(McpError::Config(format!(
-                        "weight resolver returned ineligible voter `{id}` for group `{group}`"
-                    )));
-                }
-                weights.retain(|_, w| *w > Weight::ZERO);
-                entry.insert(weights)
-            }
-        };
-        let proposers = members(&mut self.members, action.c, &spec.proposers);
+        let active = self.members(action.c, group);
+        let proposers = self.members(action.c, &spec.proposers);
         let author = action.exclude_proposer;
-        let voter = |id: &AgentId| candidates.contains_key(id);
-        let possible = author && proposers.iter().any(voter);
+        let possible = author && !proposers.is_disjoint(&active);
         let possible_removals = action.max_params.saturating_add(usize::from(possible));
         // A sanction can target the excluded proposer. Other fields can name non-voters.
         let mut excluded = proposers
             .first()
-            .filter(|_| author && proposers.iter().all(voter));
+            .filter(|_| author && proposers.is_subset(&active));
         if excluded.is_none()
             && spec.module.kind == ACTION_SANCTION
             && graph
                 .agents
                 .iter()
-                .all(|(id, a)| a.status.is_expelled() || voter(id))
+                .all(|(id, a)| a.status.is_expelled() || active.contains(id))
         {
-            excluded = candidates.keys().next();
+            excluded = active.first();
         }
-        let available = candidates.len() - usize::from(excluded.is_some());
+
+        let (weights, needed) = match &leaf.target {
+            VoterTarget::Sortition { k, .. } => (None, *k as usize),
+            VoterTarget::Group(_) => {
+                let scope = spec.scope.as_deref();
+                let pool = Pool {
+                    group,
+                    scope,
+                    excluded: excluded.cloned(),
+                };
+                let weights: &Weights = match cache_entry(&mut self.pools, pool) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let weights = entry.key().resolve(action, &active)?;
+                        entry.insert(weights)
+                    }
+                };
+                (Some(weights), 1)
+            }
+        };
         Ok(Electorate {
-            candidates,
-            excluded,
-            available,
+            excluded: excluded.cloned(),
+            active,
+            weights,
             possible_removals,
             needed,
+            variable: action.max_params > 0 || (possible && proposers.len() > 1),
         })
     }
 }
@@ -225,20 +258,18 @@ impl<'a> Action<'a> {
         indent: &str,
     ) -> McpResult<()> {
         let voters = cache.electorate(self, leaf)?;
-        let mut weights = Cow::Borrowed(voters.candidates);
-        match &leaf.target {
-            VoterTarget::Group(group) => {
-                let people = weights.iter().map(|(id, w)| format!("{id} ({w})"));
-                line!(out, "{indent}Voters in {group}  {}", list(people));
-            }
-            VoterTarget::Sortition { pool, k } => {
-                let timeout = self.c.resolved_t_replace(self.spec);
-                line!(
-                    out,
-                    "{indent}Sortition pool {pool}  {}  {k} seats  replacement timeout {timeout}s",
-                    list(weights.keys())
-                );
-            }
+        let group = leaf.target_group();
+        if let Some(weights) = voters.weights {
+            let people = weights.iter().map(|(id, w)| format!("{id} ({w})"));
+            line!(out, "{indent}Voters in {group}  {}", list(people));
+        } else {
+            let timeout = self.c.resolved_t_replace(self.spec);
+            line!(
+                out,
+                "{indent}Sortition pool {group}  {}  {} seats  replacement timeout {timeout}s",
+                list(voters.active.iter()),
+                voters.needed
+            );
         }
         line!(out, "{indent}Exclusions  {}", list(&self.exclusions));
         let ctx = EvalContext {
@@ -249,8 +280,8 @@ impl<'a> Action<'a> {
         let (description, choice) = describe_rule(&leaf.rule, ctx.default_quorum)?;
         line!(out, "{indent}Rule  {}  {description}", leaf.rule.kind);
         let needed = voters.needed;
-        let available = voters.available;
-        if available < needed {
+        let available = voters.available();
+        if voters.impossible() {
             line!(
                 out,
                 "{indent}No electorate possible at genesis ({available} available after exclusions, {needed} needed)"
@@ -265,15 +296,22 @@ impl<'a> Action<'a> {
         } else if voters.possible_removals > 0 {
             line!(out, "{indent}Assuming exclusions fall outside the pool");
         }
-        if leaf.is_sortition() {
-            line!(out, "{indent}Hypothetical equal-weight seats");
-            let seats = (1..=needed).map(|i| (AgentId::new(format!("seat-{i}")), Weight::ONE));
-            weights = Cow::Owned(seats.collect());
-        } else if let Some(id) = voters.excluded {
-            weights.to_mut().remove(id);
+        if available < needed {
+            line!(out, "{indent}No eligible voters under these assumptions");
+            return Ok(());
         }
+        let seats;
+        let weights = if let Some(weights) = voters.weights {
+            weights
+        } else {
+            line!(out, "{indent}Hypothetical equal-weight seats");
+            seats = (1..=needed)
+                .map(|i| (AgentId::new(format!("seat-{i}")), Weight::ONE))
+                .collect();
+            &seats
+        };
         if let Some(choice) = choice {
-            let result = example(self.engine, &leaf.rule, &weights, choice, &ctx)?;
+            let result = example(self.engine, &leaf.rule, weights, choice, &ctx)?;
             line!(out, "{indent}Example  {result}");
         } else {
             line!(out, "{indent}example unavailable");
@@ -311,7 +349,7 @@ pub(super) fn warnings(
             continue;
         }
         let decision = Action::new(engine, c, spec);
-        if members(&mut cache.members, c, &spec.proposers).is_empty() {
+        if cache.members(c, &spec.proposers).is_empty() {
             warn(
                 "proposers",
                 "W_EMPTY_PROPOSERS no active proposers at genesis".into(),
@@ -321,11 +359,13 @@ pub(super) fn warnings(
         for item in spec.policy.collect_leaves("") {
             let leaf = item.leaf;
             let voters = cache.electorate(&decision, leaf)?;
-            let count = voters.candidates.len();
+            let count = voters.active.len();
             let needed = voters.needed;
-            let condition = if voters.available < needed {
+            let condition = if voters.impossible() {
                 "insufficient eligible voters"
-            } else if count.saturating_sub(voters.possible_removals) < needed {
+            } else if voters.available() < needed
+                || count.saturating_sub(voters.possible_removals) < needed
+            {
                 "possible shortage after exclusions"
             } else {
                 continue;
@@ -550,7 +590,7 @@ pub(super) fn render(engine: &GovernorEngine, c: &Constitution, action: &str) ->
     }
     let mut cache = Cache::default();
     let decision = Action::new(engine, c, spec);
-    let proposers = list(members(&mut cache.members, c, &spec.proposers));
+    let proposers = list(cache.members(c, &spec.proposers).iter());
     line!(out, "Proposers in {}  {proposers}", spec.proposers);
     let guards = c.effective_guards(spec);
     if guards.is_empty() {

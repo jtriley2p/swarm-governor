@@ -157,3 +157,58 @@ fn unit_source_expansion_and_explicit_constitution_replay_identically() {
         assert_eq!(signed_history(&engine, result), history);
     }
 }
+
+#[test]
+fn explanation_and_replay_resolve_weights_after_proposer_exclusion() {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+    use swarm_governor_core::{AgentId, OrgGraph, Weight, WeightContext, WeightResolver};
+
+    struct FirstEligible;
+    impl WeightResolver for FirstEligible {
+        fn id(&self) -> &'static str {
+            "test.first_eligible"
+        }
+
+        fn resolve_weights(
+            &self,
+            _: &OrgGraph,
+            _: &WeightContext<'_>,
+            eligible: &BTreeSet<AgentId>,
+        ) -> BTreeMap<AgentId, Weight> {
+            eligible
+                .iter()
+                .take(1)
+                .map(|id| (id.clone(), Weight::ONE))
+                .collect()
+        }
+    }
+
+    let engine = swarm_governor_mcp::standard_builder()
+        .with_weight_resolver(Arc::new(FirstEligible))
+        .build();
+    // The coder sorts first in the manager group but cannot vote on their own patch.
+    // Both actions share a group and scope, with different eligible sets.
+    let source = with_explicit_keys(SOURCE)
+        .replace("manager: api_manager", "manager: [api_coder, api_manager]")
+        .replace(
+            "proposers: { arg: author }",
+            "proposers: { arg: author }\n      exclude_voters: [proposer]",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("constitution.yaml");
+    fs::write(&path, &source).unwrap();
+    let report = check_with_explanation(&path, &engine, Some("api.submit_patch")).unwrap();
+    assert!(report.contains("0 warnings"), "{report}");
+    assert!(
+        report.contains("Voters in api.manager  api_manager (1)"),
+        "{report}"
+    );
+    assert!(report.contains("1 approve (api_manager)"), "{report}");
+    let constitution = parse_constitution_yaml(&source, &InMemoryKeyBackend::new(), &engine)
+        .unwrap()
+        .0;
+    signed_history(&engine, constitution);
+}

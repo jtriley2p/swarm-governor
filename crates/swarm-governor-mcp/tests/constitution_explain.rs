@@ -197,7 +197,7 @@ actions:
 }
 
 #[test]
-fn shared_electorates_resolve_once_per_group_and_scope() {
+fn shared_electorates_resolve_once_per_group_scope_and_exclusion() {
     use std::{
         collections::{BTreeMap, BTreeSet},
         sync::{Arc, Mutex},
@@ -207,7 +207,7 @@ fn shared_electorates_resolve_once_per_group_and_scope() {
     };
 
     #[derive(Default)]
-    struct Counter(Mutex<Vec<(String, String)>>);
+    struct Counter(Mutex<Vec<(String, String, usize)>>);
     impl WeightResolver for Counter {
         fn id(&self) -> &'static str {
             "test.counter"
@@ -222,6 +222,7 @@ fn shared_electorates_resolve_once_per_group_and_scope() {
             self.0.lock().unwrap().push((
                 ctx.target_group.to_string(),
                 ctx.action_scope.unwrap().into(),
+                eligible.len(),
             ));
             UniformWeightResolver.resolve_weights(graph, ctx, eligible)
         }
@@ -235,19 +236,20 @@ fn shared_electorates_resolve_once_per_group_and_scope() {
     fs::write(&path, r#"
 swarm_graph_genesis:
   groups: [{id: leads, kind: role}]
-  agents: [{id: a, groups: [leads]}]
+  agents: [{id: a, groups: [leads]}, {id: b}]
 policies:
   everyone: {type: leaf, group: all_active, rule: {kind: std.consensus}}
   leaders: {type: leaf, group: leads, rule: {kind: std.consensus}}
 actions:
   one: {module: std.escalate, scope: build, proposers: all_active, policy: everyone}
-  two: {module: std.escalate, scope: build, proposers: all_active, policy: everyone, exclude_voters: [proposer]}
+  two: {module: std.escalate, scope: build, proposers: leads, policy: everyone, exclude_voters: [proposer]}
+  repeat: {module: std.escalate, scope: build, proposers: leads, policy: everyone, exclude_voters: [proposer]}
   three: {module: std.escalate, scope: build, proposers: all_active, policy: leaders}
   four: {module: std.escalate, scope: release, proposers: all_active, policy: everyone}
 "#).unwrap();
     let summary = check_constitution(&path, &engine).unwrap();
-    assert!(summary.contains("1 warning"), "{summary}");
+    assert!(summary.contains("0 warnings"), "{summary}");
     let calls = counter.0.lock().unwrap();
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    assert_eq!(calls.iter().collect::<BTreeSet<_>>().len(), 3);
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls.iter().collect::<BTreeSet<_>>().len(), 4);
 }
