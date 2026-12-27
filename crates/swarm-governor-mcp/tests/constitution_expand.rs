@@ -1,4 +1,4 @@
-//! Round-trip YAML keys whose serialized form exceeds the implicit key limit.
+//! Expansion and round-trip behavior for generated and quoted YAML keys.
 use std::fs;
 use swarm_governor_mcp::{config::expand_constitution, standard_engine};
 
@@ -49,4 +49,50 @@ actions: {{}}
 "#
     ));
     assert!(expanded.contains(&serde_json::to_string(&key).unwrap()));
+}
+
+#[test]
+fn equivalent_authority_edges_expand_independently_of_order() {
+    let expand = |first, second| {
+        round_trip(&format!(
+            r#"swarm_graph_genesis:
+  agents: [{{id: a, groups: [team]}}]
+  groups: [{{id: team, kind: role}}]
+  authority_over:
+    - {{source: {{agent: a}}, target: team, weight: {first}}}
+    - {{source: {{agent: a}}, target: team, weight: {second}}}
+actions: {{}}
+"#
+        ))
+    };
+    assert_eq!(expand("1", "'1.0'"), expand("'1.0'", "1"));
+}
+
+#[test]
+fn local_keys_and_global_groups_are_resolved_without_string_substitution() {
+    let yaml = r#"
+swarm_graph_genesis:
+  agents: [{id: one, groups: [office]}]
+  groups: [{id: office, kind: role}]
+templates:
+  team:
+    roles: [lead]
+    keys: {doc: {type: {string: {}}, initial: "null"}}
+    actions:
+      save:
+        module: std.typed_kv
+        module_config: {allowed_keys: [{local_key: doc}]}
+        proposers: {global: office}
+        policy: {type: leaf, group: lead, rule: {kind: std.consensus}}
+        params_schema: {param: {type: enum, variants: [{local_key: doc}]}, value: string}
+units:
+  api: {template: team, members: {lead: one}}
+"#;
+    let expanded = round_trip(yaml);
+    assert!(
+        expanded.contains("api.doc")
+            && expanded.contains("api.lead")
+            && expanded.contains("initial: \"null\""),
+        "{expanded}"
+    );
 }

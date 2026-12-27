@@ -2,17 +2,28 @@
 //! resolve to both the caller and the declaration, never to a synthetic line.
 use super::*;
 use CanonicalValue as Value;
+use Event::*;
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
 #[derive(Default)]
 pub(super) struct Locations {
-    pub file: String,
-    pub marks: BTreeMap<String, (usize, usize)>,
+    file: String,
+    marks: BTreeMap<String, (usize, usize)>,
+    used_prefixes: BTreeSet<usize>,
     pub origins: BTreeMap<String, Vec<String>>,
 }
 
 impl Locations {
+    // Reserve a namespace absent from all literal keys and values, including
+    // shorthand enums. The parser sees decoded scalars before expansion.
+    pub fn placeholder_prefix(&self) -> String {
+        let n = (0..)
+            .find(|n| !self.used_prefixes.contains(n))
+            .expect("finite source");
+        format!("${n}")
+    }
+
     pub fn reference(&mut self, path: &str, origin: &str) {
         self.origins
             .entry(path.into())
@@ -89,11 +100,12 @@ pub(super) fn parse_source(text: &str, file: &str) -> McpResult<(Value, Location
         nodes: 0,
     };
     source.next()?; // StreamStart
-    if source.next()?.0 != Event::DocumentStart {
+    if source.next()?.0 != DocumentStart {
         return Err(source.loc.error("$", "constitution YAML is empty"));
     }
-    let root = source.node("", 0)?;
-    if source.next()?.0 != Event::DocumentEnd || source.next()?.0 != Event::StreamEnd {
+    let first = source.next()?;
+    let root = source.node(first, "", 0)?;
+    if source.next()?.0 != DocumentEnd || source.next()?.0 != StreamEnd {
         return Err(source
             .loc
             .error("$", "multi-document constitution YAML is not supported"));
@@ -113,52 +125,37 @@ impl Source<'_> {
         if self.nodes > authoring::MAX_NODES {
             return Err(self.loc.error(path, "source exceeds 1,000,000 YAML nodes"));
         }
-        let unsupported = match event {
-            Event::Alias(_) => "aliases",
-            Event::Scalar(_, _, anchor, tag)
-            | Event::MappingStart(anchor, tag)
-            | Event::SequenceStart(anchor, tag) => {
-                if *anchor != 0 {
-                    "anchors"
-                } else if tag.is_some() {
-                    "tags"
-                } else {
-                    return Ok(());
-                }
-            }
-            _ => return Err(self.loc.error(path, "expected a YAML node")),
-        };
-        Err(self.loc.error(
-            path,
-            format!("YAML {unsupported} are not supported in constitution files"),
-        ))
-    }
-
-    fn at_end(&mut self, end: Event) -> McpResult<bool> {
-        let (event, _) = self
-            .parser
-            .peek()
-            .map_err(|e| McpError::Config(format!("{}: {e}", self.loc.file)))?;
-        if *event != end {
-            return Ok(false);
+        if let Scalar(text, ..) = event {
+            self.loc.used_prefixes.extend(
+                text.split('$')
+                    .skip(1)
+                    .filter_map(|s| s.split_once('.')?.0.parse::<usize>().ok()),
+            );
         }
-        self.next()?;
-        Ok(true)
+        match event {
+            Scalar(_, _, 0, None) | MappingStart(0, None) | SequenceStart(0, None) => Ok(()),
+            _ => Err(self
+                .loc
+                .error(path, "YAML anchors, aliases and tags are not supported")),
+        }
     }
 
-    fn node(&mut self, path: &str, depth: usize) -> McpResult<Value> {
-        let (event, mark) = self.next()?;
+    fn node(
+        &mut self,
+        (event, mark): (Event, Marker),
+        path: &str,
+        depth: usize,
+    ) -> McpResult<Value> {
         self.loc
             .marks
             .insert(path.into(), (mark.line(), mark.col() + 1));
         self.validate(&event, path)?;
-        if let Event::Scalar(text, style, ..) = event {
-            return scalar(text, style).map_err(|e| {
-                if key_path(path) || path == "human_root_pubkeys" {
+        if let Scalar(text, style, ..) = event {
+            return scalar(text, style).map_err(|e| match path {
+                _ if key_path(path) || path == "human_root_pubkeys" => {
                     self.loc.error(path, "invalid public key scalar")
-                } else {
-                    self.loc.error(path, e)
                 }
+                _ => self.loc.error(path, e),
             });
         }
         if depth >= MAX_YAML_DEPTH {
@@ -171,44 +168,65 @@ impl Source<'_> {
         if key_path(path) {
             return Err(self.loc.error(path, "expected a public key scalar"));
         }
-        if matches!(event, Event::SequenceStart(..)) {
-            if path == "human_root_pubkeys" {
-                return Err(self.loc.error(path, "expected a public key mapping"));
+        if matches!(event, SequenceStart(..)) {
+            // Serde accepts positional sequences for records, including partial
+            // payload caps. Keep these source fields mapping-only.
+            if matches!(
+                path,
+                "defaults"
+                    | "invariants"
+                    | "swarm_graph_genesis"
+                    | "human_root_pubkeys"
+                    | "defaults.payload_caps"
+                    | "defaults.escalation_rate_limit"
+            ) {
+                return Err(self.loc.error(path, "expected a mapping"));
             }
+            let records = matches!(
+                path.strip_prefix("swarm_graph_genesis."),
+                Some("agents" | "groups" | "sub_group_of" | "authority_over")
+            );
             let mut items = Vec::new();
-            while !self.at_end(Event::SequenceEnd)? {
-                items.push(self.node(&format!("{path}[{}]", items.len()), depth + 1)?);
+            loop {
+                let next = self.next()?;
+                if next.0 == SequenceEnd {
+                    break;
+                }
+                let child = format!("{path}[{}]", items.len());
+                let item = self.node(next, &child, depth + 1)?;
+                if records && item.as_map().is_none() {
+                    return Err(self.loc.error(&child, "expected a graph record mapping"));
+                }
+                items.push(item);
             }
             return Ok(Value::Array(items));
         }
         let mut entries = BTreeMap::new();
-        while !self.at_end(Event::MappingEnd)? {
+        loop {
             let (key, mark) = self.next()?;
+            if key == MappingEnd {
+                break;
+            }
             self.validate(&key, path)?;
             let bad_key = || self.loc.error(path, "YAML mapping keys must be strings");
-            let Event::Scalar(text, style, ..) = key else {
+            let Scalar(text, style, ..) = key else {
                 return Err(bad_key());
             };
             let Value::String(key) = scalar(text, style).map_err(|_| bad_key())? else {
                 return Err(bad_key());
             };
-            let child = if path.is_empty() {
-                key.clone()
-            } else {
-                format!("{path}.{key}")
+            let child = match path {
+                "" => key.clone(),
+                _ => format!("{path}.{key}"),
             };
             if entries.contains_key(&key) {
-                return Err(self.loc.error(
-                    &child,
-                    format!(
-                        "duplicate YAML key `{key}` at {}:{}:{}",
-                        self.loc.file,
-                        mark.line(),
-                        mark.col() + 1
-                    ),
-                ));
+                let at = format!("{}:{}:{}", self.loc.file, mark.line(), mark.col() + 1);
+                return Err(self
+                    .loc
+                    .error(&child, format!("duplicate YAML key `{key}` at {at}")));
             }
-            entries.insert(key, self.node(&child, depth + 1)?);
+            let next = self.next()?;
+            entries.insert(key, self.node(next, &child, depth + 1)?);
         }
         Ok(Value::Map(entries))
     }

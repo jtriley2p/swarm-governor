@@ -223,14 +223,14 @@ impl OrgGraph {
     ///    (directly via `MemberOf` or transitively via `SubGroupOf`) to two isolated groups.
     /// 5. All `AuthorityOver` weights satisfy `0 < weight <= max_weight`.
     pub fn validate(&self, max_weight: Weight) -> Result<(), GovernorError> {
-        self.validate_graph(max_weight, false)
+        self.validate_graph(max_weight, false).map(|_| ())
     }
 
     pub(crate) fn validate_graph(
         &self,
         max_weight: Weight,
         allow_deferred: bool,
-    ) -> Result<(), GovernorError> {
+    ) -> Result<BTreeSet<&PublicKey>, GovernorError> {
         // 1. Validate group nodes.
         for gid in self.groups.keys() {
             if Self::is_all_active(gid) {
@@ -314,7 +314,7 @@ impl OrgGraph {
             }
         }
 
-        Ok(())
+        Ok(seen_pks)
     }
 
     fn check_subgroup_dag(&self) -> Result<(), GovernorError> {

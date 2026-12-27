@@ -1,5 +1,5 @@
 use super::*;
-use std::borrow::Cow;
+use std::fmt::Write;
 
 fn sort_set(values: &mut Vec<Value>) {
     values.sort();
@@ -32,6 +32,8 @@ fn normalize(root: &mut Map) -> McpResult<()> {
             sort_set(edges)
         }
         if let Some(Value::Array(edges)) = graph.get_mut("authority_over") {
+            // Use a deterministic spelling for equivalent edges, e.g. 1 and "1.0".
+            edges.sort();
             let mut ordered = BTreeMap::new();
             for value in std::mem::take(edges) {
                 let edge: RawAuthorityEdge = value.deserialize_into()?;
@@ -61,47 +63,40 @@ fn write_node(v: &Value, out: &mut String, indent: usize) -> McpResult<()> {
     match v {
         Value::Map(m) if !m.is_empty() => {
             for (key, value) in m {
-                out.push_str(&pad);
-                let rendered = if identifier(key)
-                    && !matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "null" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
-                    ) {
-                    Cow::Borrowed(key.as_str())
+                let reserved = matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "null" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
+                );
+                let quoted;
+                let label = if identifier(key) && !reserved {
+                    key
                 } else {
-                    Cow::Owned(serde_json::to_string(key)?)
+                    quoted = serde_json::to_string(key)?;
+                    &quoted
                 };
-                // YAML limits implicit keys to 1024 characters including quotes and escapes.
-                if rendered.chars().count() > 1024 {
-                    out.push_str("? ");
-                    out.push_str(&rendered);
-                    out.push('\n');
-                    out.push_str(&pad);
+                // YAML limits implicit keys to 1024 characters, including escapes.
+                if label.chars().count() > 1024 {
+                    write!(out, "{pad}? {label}\n{pad}:").unwrap();
                 } else {
-                    out.push_str(&rendered);
+                    write!(out, "{pad}{label}:").unwrap();
                 }
-                out.push(':');
                 write_child(value, out, indent)?;
             }
         }
         Value::Array(a) if !a.is_empty() => {
             for value in a {
-                out.push_str(&pad);
-                out.push('-');
+                write!(out, "{pad}-").unwrap();
                 write_child(value, out, indent)?;
             }
         }
-        _ => {
-            out.push_str(&serde_json::to_string(v)?);
-            out.push('\n');
-        }
+        _ => writeln!(out, "{}", serde_json::to_string(v)?).unwrap(),
     }
     Ok(())
 }
 
 fn write_child(v: &Value, out: &mut String, indent: usize) -> McpResult<()> {
-    let nested =
-        matches!(v,Value::Map(m) if !m.is_empty()) || matches!(v,Value::Array(a) if !a.is_empty());
+    let nested = matches!(v, Value::Map(m) if !m.is_empty())
+        || matches!(v, Value::Array(a) if !a.is_empty());
     out.push(if nested { '\n' } else { ' ' });
     write_node(v, out, indent + 2)
 }
