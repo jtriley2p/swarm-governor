@@ -283,6 +283,14 @@ impl Constitution {
             .unwrap_or(default)
     }
 
+    /// Genesis keys in root, server (operational then checkpoint), and agent order.
+    pub fn genesis_public_keys(&self) -> impl Iterator<Item = &PublicKey> {
+        self.human_root_pubkeys
+            .values()
+            .chain([&self.server_pubkey, &self.server_checkpoint_pubkey])
+            .chain(self.swarm_graph_genesis.agents.values().map(|a| &a.pubkey))
+    }
+
     /// Validate all kernel-level Genesis #0 constitutional invariants (plugin-specific validation
     /// is performed by [`crate::engine::GovernorEngine::validate_constitution`]).
     pub fn validate_structure(&self) -> Result<(), GovernorError> {
@@ -312,7 +320,7 @@ impl Constitution {
                 "human_root_pubkeys must contain at least one root key".into(),
             ));
         }
-        let mut seen_root_pks = BTreeSet::new();
+        let mut seen_pks = BTreeSet::new();
         for (kid, pk) in &self.human_root_pubkeys {
             if allow_deferred && pk.bytes.is_empty() {
                 continue;
@@ -322,25 +330,22 @@ impl Constitution {
                     "human root key `{kid}` must have non-empty alg and bytes"
                 )));
             }
-            if !seen_root_pks.insert(pk) {
+            if !seen_pks.insert(pk) {
                 return Err(GovernorError::InvalidConstitution(format!(
                     "duplicate human root pubkey for `{kid}`"
                 )));
             }
         }
-        if self.server_pubkey.alg.trim().is_empty()
-            || (!allow_deferred && self.server_pubkey.bytes.is_empty())
-        {
-            return Err(GovernorError::InvalidConstitution(
-                "server_pubkey must have non-empty alg and bytes".into(),
-            ));
-        }
-        if self.server_checkpoint_pubkey.alg.trim().is_empty()
-            || (!allow_deferred && self.server_checkpoint_pubkey.bytes.is_empty())
-        {
-            return Err(GovernorError::InvalidConstitution(
-                "server_checkpoint_pubkey must have non-empty alg and bytes".into(),
-            ));
+        let server_keys = [
+            ("server_pubkey", &self.server_pubkey),
+            ("server_checkpoint_pubkey", &self.server_checkpoint_pubkey),
+        ];
+        for (name, pk) in server_keys {
+            if pk.alg.trim().is_empty() || (!allow_deferred && pk.bytes.is_empty()) {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "{name} must have non-empty alg and bytes"
+                )));
+            }
         }
 
         // Validate global defaults.
@@ -353,20 +358,7 @@ impl Constitution {
         if let Some(q) = self.defaults.quorum {
             q.validate()?;
         }
-        if let Some(ttl) = self.defaults.overrides.ttl
-            && (ttl == 0 || ttl > i64::MAX as u64)
-        {
-            return Err(GovernorError::InvalidConstitution(
-                "defaults.ttl must satisfy 0 < ttl <= i64::MAX".into(),
-            ));
-        }
-        if let Some(tr) = self.defaults.overrides.t_replace
-            && (tr == 0 || tr > i64::MAX as u64)
-        {
-            return Err(GovernorError::InvalidConstitution(
-                "defaults.t_replace must satisfy 0 < t_replace <= i64::MAX".into(),
-            ));
-        }
+        self.defaults.overrides.validate("defaults.")?;
         let rate = self.escalation_rate_limit();
         if rate.max_count == 0 || rate.window_secs == 0 || rate.window_secs > i64::MAX as u64 {
             return Err(GovernorError::InvalidConstitution(
@@ -375,81 +367,57 @@ impl Constitution {
             ));
         }
 
-        // Validate unique default guard kinds.
-        let mut seen_default_guards = BTreeSet::new();
-        for g in &self.default_guards {
-            if g.kind.trim().is_empty() {
-                return Err(GovernorError::InvalidConstitution(
-                    "default_guards entry has empty kind".into(),
-                ));
-            }
-            if !seen_default_guards.insert(g.kind.as_str()) {
-                return Err(GovernorError::InvalidConstitution(format!(
-                    "duplicate default guard kind `{}`",
-                    g.kind
-                )));
-            }
-        }
+        validate_guards(&self.default_guards, None)?;
 
-        // Validate Genesis OrgGraph invariants.
-        self.swarm_graph_genesis
+        // Check cross-role reuse against the agent keys already collected by graph validation.
+        let agent_keys = self
+            .swarm_graph_genesis
             .validate_graph(max_weight, allow_deferred)?;
-
-        // Enforce pairwise public key uniqueness across ALL roles (HumanRoot, ServerOperational,
-        // ServerCheckpoint, and Genesis Agents) to prevent cross-role key reuse (e.g. under ecdsa-p384).
-        let mut all_pks: BTreeSet<&PublicKey> = seen_root_pks;
-        if (!allow_deferred || !self.server_pubkey.bytes.is_empty())
-            && !all_pks.insert(&self.server_pubkey)
-        {
-            return Err(GovernorError::DuplicateOrRevokedPublicKey);
-        }
-        if (!allow_deferred || !self.server_checkpoint_pubkey.bytes.is_empty())
-            && !all_pks.insert(&self.server_checkpoint_pubkey)
-        {
-            return Err(GovernorError::DuplicateOrRevokedPublicKey);
-        }
-        for node in self.swarm_graph_genesis.agents.values() {
-            if (!allow_deferred || !node.pubkey.bytes.is_empty()) && !all_pks.insert(&node.pubkey) {
+        for (_, pk) in server_keys {
+            if !pk.bytes.is_empty() && !seen_pks.insert(pk) {
                 return Err(GovernorError::DuplicateOrRevokedPublicKey);
             }
+        }
+        if !seen_pks.is_disjoint(&agent_keys) {
+            return Err(GovernorError::DuplicateOrRevokedPublicKey);
         }
 
         // Validate every registered action structurally.
         for (action_type, spec) in &self.actions {
-            self.validate_action_structure(action_type, spec)?;
+            spec.validate_structure(action_type, &self.swarm_graph_genesis)?;
         }
 
         Ok(())
     }
+}
 
-    fn validate_action_structure(
+impl ActionSpec {
+    /// Validate one action's group references, policy structure, exclusions,
+    /// guard uniqueness, and overrides without installing it in a constitution.
+    pub fn validate_structure(
         &self,
         action_type: &ActionType,
-        spec: &ActionSpec,
+        graph: &OrgGraph,
     ) -> Result<(), GovernorError> {
-        if spec.module.kind.trim().is_empty() {
+        if self.module.kind.trim().is_empty() {
             return Err(GovernorError::InvalidConstitution(format!(
                 "action `{action_type}` module.kind must be non-empty"
             )));
         }
 
         // Proposer group must exist or be `all_active`.
-        if !OrgGraph::is_all_active(&spec.proposers)
-            && !self
-                .swarm_graph_genesis
-                .groups
-                .contains_key(&spec.proposers)
+        if !OrgGraph::is_all_active(&self.proposers) && !graph.groups.contains_key(&self.proposers)
         {
-            return Err(GovernorError::UnknownGroup(spec.proposers.clone()));
+            return Err(GovernorError::UnknownGroup(self.proposers.clone()));
         }
 
         // Policy tree structural validation (depth <= 2, valid groups/JuryPools, non-empty rule kinds).
-        spec.policy.validate(&self.swarm_graph_genesis)?;
+        self.policy.validate(graph)?;
 
         // Validate `exclude_voters` selectors against `params_schema`.
-        for excl in &spec.exclude_voters {
+        for excl in &self.exclude_voters {
             if let VoterExclusion::ParamField(field) = excl {
-                let field_spec = spec.params_schema.get(field).ok_or_else(|| {
+                let field_spec = self.params_schema.get(field).ok_or_else(|| {
                     GovernorError::InvalidConstitution(format!(
                         "action `{action_type}` exclude_voters references unknown param `{field}`"
                     ))
@@ -465,37 +433,44 @@ impl Constitution {
             }
         }
 
-        // Validate unique per-action guard kinds.
-        let mut seen_guards = BTreeSet::new();
-        for g in &spec.guards {
-            if g.kind.trim().is_empty() {
+        validate_guards(&self.guards, Some(action_type))?;
+        self.overrides
+            .validate(format_args!("action `{action_type}` "))
+    }
+}
+
+fn validate_guards(
+    guards: &[PluginSpec],
+    action: Option<&ActionType>,
+) -> Result<(), GovernorError> {
+    let mut seen = BTreeSet::new();
+    for guard in guards {
+        let kind = &guard.kind;
+        if kind.trim().is_empty() {
+            return Err(GovernorError::InvalidConstitution(match action {
+                Some(id) => format!("action `{id}` has guard with empty kind"),
+                None => "default_guards entry has empty kind".into(),
+            }));
+        }
+        if !seen.insert(kind) {
+            return Err(GovernorError::InvalidConstitution(match action {
+                Some(id) => format!("action `{id}` has duplicate guard kind `{kind}`"),
+                None => format!("duplicate default guard kind `{kind}`"),
+            }));
+        }
+    }
+    Ok(())
+}
+
+impl ActionOverrides {
+    fn validate(&self, prefix: impl std::fmt::Display) -> Result<(), GovernorError> {
+        for (name, value) in [("ttl", self.ttl), ("t_replace", self.t_replace)] {
+            if value.is_some_and(|v| v == 0 || v > i64::MAX as u64) {
                 return Err(GovernorError::InvalidConstitution(format!(
-                    "action `{action_type}` has guard with empty kind"
+                    "{prefix}{name} must satisfy 0 < {name} <= i64::MAX"
                 )));
             }
-            if !seen_guards.insert(g.kind.as_str()) {
-                return Err(GovernorError::InvalidConstitution(format!(
-                    "action `{action_type}` has duplicate guard kind `{}`",
-                    g.kind
-                )));
-            }
         }
-
-        if let Some(ttl) = spec.overrides.ttl
-            && (ttl == 0 || ttl > i64::MAX as u64)
-        {
-            return Err(GovernorError::InvalidConstitution(format!(
-                "action `{action_type}` ttl must satisfy 0 < ttl <= i64::MAX"
-            )));
-        }
-        if let Some(tr) = spec.overrides.t_replace
-            && (tr == 0 || tr > i64::MAX as u64)
-        {
-            return Err(GovernorError::InvalidConstitution(format!(
-                "action `{action_type}` t_replace must satisfy 0 < t_replace <= i64::MAX"
-            )));
-        }
-
         Ok(())
     }
 }

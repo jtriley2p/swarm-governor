@@ -49,17 +49,11 @@ pub enum SignatureSuite {
 }
 
 impl SignatureSuite {
-    fn operational_alg(self) -> &'static str {
-        match self {
-            Self::Pqc => ALG_ML_DSA_65,
-            Self::EcdsaP384 => ALG_ECDSA_P384,
-        }
-    }
-
-    fn root_or_checkpoint_alg(self) -> &'static str {
-        match self {
-            Self::Pqc => ALG_SLH_DSA,
-            Self::EcdsaP384 => ALG_ECDSA_P384,
+    fn algorithm(self, role: KeyRole) -> &'static str {
+        match (self, role) {
+            (Self::EcdsaP384, _) => ALG_ECDSA_P384,
+            (Self::Pqc, KeyRole::HumanRoot | KeyRole::ServerCheckpoint) => ALG_SLH_DSA,
+            (Self::Pqc, KeyRole::ServerOperational | KeyRole::Agent) => ALG_ML_DSA_65,
         }
     }
 }
@@ -263,10 +257,6 @@ impl<'de> Deserialize<'de> for YamlWeight {
                 Weight::parse_decimal(v).map(YamlWeight).map_err(E::custom)
             }
 
-            fn visit_f32<E: de::Error>(self, _v: f32) -> Result<Self::Value, E> {
-                Err(E::custom("floating-point values are forbidden in Weight"))
-            }
-
             fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
                 Err(E::custom("floating-point values are forbidden in Weight"))
             }
@@ -289,10 +279,6 @@ fn validate_safe_id(kind: &str, id: &str) -> McpResult<()> {
         )));
     }
     Ok(())
-}
-
-fn write_restricted_file(path: &Path, bytes: &[u8]) -> McpResult<()> {
-    write_atomic_restricted(path, bytes, false)
 }
 
 #[derive(Default, Deserialize)]
@@ -617,15 +603,6 @@ fn parse_voter_exclusion(s: &str) -> McpResult<VoterExclusion> {
     }
 }
 
-fn mint_seed_for_alg(alg: &str) -> McpResult<SigningKeySeed> {
-    match normalize_alg_name(alg)? {
-        ALG_ML_DSA_65 => Ok(MlDsa65Seed::generate()?.into()),
-        ALG_SLH_DSA => Ok(SlhDsaSeed::generate()?.into()),
-        ALG_ECDSA_P384 => Ok(EcdsaP384Seed::generate()?.into()),
-        _ => unreachable!(),
-    }
-}
-
 // An empty byte vector is reserved for a deferred key in a private draft.
 // Explicit keys are always decoded and checked, including when no keys are minted.
 fn parse_key_request(val: Option<&str>, default_alg: &str) -> McpResult<PublicKey> {
@@ -655,7 +632,12 @@ fn materialize(pk: &mut PublicKey) -> McpResult<Option<SigningKeySeed>> {
     if !pk.as_bytes().is_empty() {
         return Ok(None);
     }
-    let seed = mint_seed_for_alg(pk.alg())?;
+    let seed: SigningKeySeed = match normalize_alg_name(pk.alg())? {
+        ALG_ML_DSA_65 => MlDsa65Seed::generate()?.into(),
+        ALG_SLH_DSA => SlhDsaSeed::generate()?.into(),
+        ALG_ECDSA_P384 => EcdsaP384Seed::generate()?.into(),
+        _ => unreachable!(),
+    };
     *pk = seed.public_key();
     Ok(Some(seed))
 }
@@ -750,10 +732,7 @@ pub fn check_constitution(path: &Path, engine: &GovernorEngine) -> McpResult<Str
     let c = &draft.constitution;
     let graph = &c.swarm_graph_genesis;
     let deferred = c
-        .human_root_pubkeys
-        .values()
-        .chain([&c.server_pubkey, &c.server_checkpoint_pubkey])
-        .chain(graph.agents.values().map(|a| &a.pubkey))
+        .genesis_public_keys()
         .filter(|k| k.as_bytes().is_empty())
         .count();
     let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
@@ -851,30 +830,27 @@ fn compile_draft(
     engine: &GovernorEngine,
     loc: &Locations,
 ) -> McpResult<Constitution> {
-    let suite = raw.signature_suite;
-    let root_default_alg = suite.root_or_checkpoint_alg();
-    let op_default_alg = suite.operational_alg();
-
     let mut seen_keys = BTreeMap::new();
     let mut draft_key =
-        |input: Option<&str>, alg: &str, role: KeyRole, path: String| -> McpResult<PublicKey> {
-            let pk = parse_key_request(input, alg).map_err(|e| loc.error(&path, e))?;
+        |input: Option<String>, role: KeyRole, path: &str| -> McpResult<PublicKey> {
+            let pk = parse_key_request(input.as_deref(), raw.signature_suite.algorithm(role))
+                .map_err(|e| loc.error(path, e))?;
             let scheme = engine
                 .signature_scheme(pk.alg())
-                .ok_or_else(|| loc.error(&path, "missing signature scheme"))?;
+                .ok_or_else(|| loc.error(path, "missing signature scheme"))?;
             if !scheme.supports_role(role) {
                 return Err(loc.error(
-                    &path,
+                    path,
                     format!("algorithm `{}` is not permitted for {role:?}", pk.alg()),
                 ));
             }
             if !pk.as_bytes().is_empty() {
-                engine
-                    .validate_pubkey_for_role(&pk, role)
-                    .map_err(|_| loc.error(&path, "invalid explicit public key"))?;
-                if let Some(previous) = seen_keys.insert(pk.clone(), path.clone()) {
+                scheme
+                    .validate_pubkey(pk.as_bytes())
+                    .map_err(|_| loc.error(path, "invalid explicit public key"))?;
+                if let Some(previous) = seen_keys.insert(pk.clone(), path.to_owned()) {
                     return Err(loc.error(
-                        &path,
+                        path,
                         format!(
                             "duplicate public key also supplied at {} {previous}",
                             loc.location(&previous)
@@ -891,36 +867,37 @@ fn compile_draft(
     {
         let path = format!("human_root_pubkeys.{kid}");
         validate_safe_id("human root key_id", kid.as_str()).map_err(|e| loc.error(&path, e))?;
-        let pk = draft_key(pk.as_deref(), root_default_alg, KeyRole::HumanRoot, path)?;
+        let pk = draft_key(pk, KeyRole::HumanRoot, &path)?;
         human_root_pubkeys.insert(kid, pk);
     }
     let server_pubkey = draft_key(
-        raw.server_pubkey.as_deref(),
-        op_default_alg,
+        raw.server_pubkey,
         KeyRole::ServerOperational,
-        "server_pubkey".into(),
+        "server_pubkey",
     )?;
     let server_checkpoint_pubkey = draft_key(
-        raw.server_checkpoint_pubkey.as_deref(),
-        root_default_alg,
+        raw.server_checkpoint_pubkey,
         KeyRole::ServerCheckpoint,
-        "server_checkpoint_pubkey".into(),
+        "server_checkpoint_pubkey",
     )?;
 
     let mut graph = OrgGraph::new();
     let mut seen = BTreeMap::new();
-    for (i, g) in raw.swarm_graph_genesis.groups.into_iter().enumerate() {
-        let path = format!("swarm_graph_genesis.groups[{i}].id");
-        if let Some(first) = seen.insert(g.id.clone(), path.clone()) {
+    let mut check_id = |kind: &'static str, id: &str, path: &str| {
+        if let Some(first) = seen.insert((kind, id.to_owned()), path.to_owned()) {
             return Err(loc.error(
-                &path,
+                path,
                 format!(
-                    "duplicate group `{}` also at {} {first}",
-                    g.id,
+                    "duplicate {kind} `{id}` also at {} {first}",
                     loc.location(&first)
                 ),
             ));
         }
+        Ok(())
+    };
+    for (i, g) in raw.swarm_graph_genesis.groups.into_iter().enumerate() {
+        let path = format!("swarm_graph_genesis.groups[{i}].id");
+        check_id("group", g.id.as_str(), &path)?;
         graph.groups.insert(
             g.id,
             GroupNode {
@@ -929,26 +906,12 @@ fn compile_draft(
             },
         );
     }
-    let mut seen = BTreeMap::new();
     for (i, a) in raw.swarm_graph_genesis.agents.into_iter().enumerate() {
         let path = format!("swarm_graph_genesis.agents[{i}]");
         let id = a.id;
         validate_safe_id("agent_id", id.as_str()).map_err(|e| loc.error(&path, e))?;
-        if let Some(first) = seen.insert(id.clone(), path.clone()) {
-            return Err(loc.error(
-                &path,
-                format!(
-                    "duplicate agent `{id}` also at {} {first}",
-                    loc.location(&first)
-                ),
-            ));
-        }
-        let pubkey = draft_key(
-            a.pubkey.as_deref(),
-            op_default_alg,
-            KeyRole::Agent,
-            format!("{path}.pubkey"),
-        )?;
+        check_id("agent", id.as_str(), &path)?;
+        let pubkey = draft_key(a.pubkey, KeyRole::Agent, &format!("{path}.pubkey"))?;
         graph.agents.insert(
             id.clone(),
             AgentNode {
@@ -993,7 +956,6 @@ fn compile_draft(
         escalation_rate_limit: raw.defaults.escalation_rate_limit,
         payload_caps: raw.defaults.payload_caps,
     };
-    let invariants = raw.invariants;
 
     let mut module_genesis = BTreeMap::new();
     for (mod_id, raw_cfg) in raw.modules {
@@ -1042,7 +1004,7 @@ fn compile_draft(
         server_checkpoint_pubkey,
         swarm_graph_genesis: graph,
         defaults,
-        invariants,
+        invariants: raw.invariants,
         module_genesis,
         default_guards,
         actions,
@@ -1053,12 +1015,28 @@ fn compile_draft(
         .map_err(|e| loc.error("$", e))?;
     engine
         .validate_constitution_draft(&constitution)
-        .map_err(|e| loc.error(&validation_path(&constitution, &e.to_string()), e))?;
+        .map_err(|e| loc.error(&validation_path(&constitution, &e), e))?;
     Ok(constitution)
 }
 
 // Kernel errors refer to concrete action and guard names, not YAML paths.
-fn validation_path(c: &Constitution, message: &str) -> String {
+fn validation_path(c: &Constitution, error: &GovernorError) -> String {
+    use GovernorError::*;
+    let message = match error {
+        UnknownAgent(_)
+        | ReservedGroupName(_)
+        | UnknownGroup(_)
+        | SubGroupCycle(_)
+        | IsolationViolation(_)
+        | WeightOutOfBounds(_) => return "swarm_graph_genesis".into(),
+        InvalidParams(msg) if msg.starts_with("typed_kv key `") => {
+            return "modules.std.typed_kv".into();
+        }
+        InvalidConstitution(msg) if msg.starts_with("escalation_rate_limit ") => {
+            return "defaults.escalation_rate_limit".into();
+        }
+        _ => error.to_string(),
+    };
     for (id, spec) in &c.actions {
         if !message.contains(&format!("`{id}`")) {
             continue;
@@ -1080,7 +1058,7 @@ fn validation_path(c: &Constitution, message: &str) -> String {
     ]
     .into_iter()
     .find(|key| message.contains(key))
-    .unwrap_or("swarm_graph_genesis")
+    .unwrap_or("$")
     .into()
 }
 
@@ -1194,13 +1172,6 @@ pub fn init_workspace(
     let ev0 = engine.ingest(&uninit, genesis_cmd, genesis_timestamp, [0u8; 32])?;
     let _ = engine.apply_event(&uninit, &ev0)?;
 
-    engine
-        .validate_pubkey_for_role(
-            &staged.constitution.server_pubkey,
-            KeyRole::ServerOperational,
-        )
-        .map_err(|e| McpError::Config(format!("invalid server_pubkey: {e}")))?;
-
     // All validation passed; now materialize workspace directories, keys, ledger, and manifests.
     fs::create_dir_all(data_dir)?;
     fs::create_dir_all(&sockets_dir)?;
@@ -1213,25 +1184,13 @@ pub fn init_workspace(
     let server_pubkey_alg = constitution.server_pubkey.alg().to_owned();
     let server_pubkey_hex = hex::encode(constitution.server_pubkey.as_bytes());
     let server_pubkey_path = data_dir.join("server_pubkey.hex");
-    fs::write(
-        &server_pubkey_path,
-        format!(
-            "{}\n",
-            format_server_pubkey_file(&constitution.server_pubkey)
-        ),
-    )?;
+    let pinned_key = format_server_pubkey_file(&constitution.server_pubkey);
+    fs::write(&server_pubkey_path, format!("{pinned_key}\n"))?;
 
-    let agent_ids: Vec<AgentId> = constitution
-        .swarm_graph_genesis
-        .agents
-        .keys()
-        .cloned()
-        .collect();
-    let human_root_ids: Vec<KeyId> = constitution.human_root_pubkeys.keys().cloned().collect();
-
+    let agents = &constitution.swarm_graph_genesis.agents;
     // Emit work-mode `mcp.json` (one `governor proxy` entry per agent).
     let mut mcp_servers = serde_json::Map::new();
-    for aid in &agent_ids {
+    for aid in agents.keys() {
         mcp_servers.insert(
             format!("governor_{aid}"),
             serde_json::json!({
@@ -1251,8 +1210,8 @@ pub fn init_workspace(
     fs::write(&mcp_json_path, serde_json::to_vec_pretty(&mcp_json)?)?;
 
     // Emit research-mode manifest (per-agent Unix socket + opaque local bearer token).
-    let mut research_agents = Vec::with_capacity(agent_ids.len());
-    for aid in &agent_ids {
+    let mut research_agents = Vec::with_capacity(agents.len());
+    for aid in agents.keys() {
         let tok_bytes = Zeroizing::new(random_bytes::<24>()?);
         research_agents.push(ResearchAgentEntry {
             agent_id: aid.clone(),
@@ -1270,7 +1229,7 @@ pub fn init_workspace(
     };
     let research_manifest_path = data_dir.join("research_manifest.json");
     let manifest_bytes = Zeroizing::new(serde_json::to_vec_pretty(&manifest)?);
-    write_restricted_file(&research_manifest_path, &manifest_bytes)?;
+    write_atomic_restricted(&research_manifest_path, &manifest_bytes, false)?;
 
     Ok(InitSummary {
         data_dir: data_dir.to_path_buf(),
@@ -1282,8 +1241,8 @@ pub fn init_workspace(
         genesis_event_hash_hex: hex::encode(genesis_hash),
         server_pubkey_alg,
         server_pubkey_hex,
-        human_root_ids,
-        agent_ids,
+        human_root_ids: constitution.human_root_pubkeys.keys().cloned().collect(),
+        agent_ids: agents.keys().cloned().collect(),
     })
 }
 

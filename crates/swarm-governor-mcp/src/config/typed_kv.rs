@@ -17,20 +17,17 @@ pub(super) fn check(c: &Constitution, loc: &Locations) -> McpResult<Vec<(String,
         if action.module.kind != ACTION_TYPED_KV {
             continue;
         }
-        let cfg: TypedKvActionConfig = from_canonical_cbor(action.module.config.as_slice())?;
+        let TypedKvActionConfig { allowed_keys } =
+            from_canonical_cbor(action.module.config.as_slice())?;
         let schema = &action.params_schema;
         // The registered plugin has already validated key/param exclusivity and
         // all allowed key references.
-        let field = if schema.contains_key("key") {
-            "key"
-        } else {
-            "param"
-        };
-        let key = &schema[field].ty;
+        let (field, key) = schema
+            .get("key")
+            .map_or_else(|| ("param", &schema["param"].ty), |p| ("key", &p.ty));
         let path = format!("actions.{name}.params_schema.{field}");
         let allowed = format!("actions.{name}.module_config.allowed_keys");
-        let selected = cfg
-            .allowed_keys
+        let selected = allowed_keys
             .iter()
             .filter(|k| accepts(key, k, &caps))
             .map(|k| &genesis.keys[k].ty);
@@ -40,12 +37,7 @@ pub(super) fn check(c: &Constitution, loc: &Locations) -> McpResult<Vec<(String,
                 ParamType::Enum { variants } => variants.join(", "),
                 _ => "no key within the string byte limit".into(),
             };
-            let expected = cfg
-                .allowed_keys
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
+            let expected = allowed_keys.into_iter().collect::<Vec<_>>().join(", ");
             let related = loc.location(&allowed);
             errors.push((path,format!(
                 "E_KV_KEY_SET No selectable key is allowed. Found {found}, expected {expected}.\n  Related: {related} {allowed}"
@@ -53,22 +45,18 @@ pub(super) fn check(c: &Constitution, loc: &Locations) -> McpResult<Vec<(String,
             continue;
         }
         if let ParamType::Enum { variants } = key {
-            for variant in variants {
-                if !cfg.allowed_keys.contains(variant) {
-                    warnings.push((
-                        path.clone(),
-                        format!("W_KV_VARIANT enum variant `{variant}` is not allowed"),
-                    ));
-                }
-            }
-        }
-        for k in &cfg.allowed_keys {
-            if !accepts(key, k, &caps) {
+            for v in variants.iter().filter(|v| !allowed_keys.contains(*v)) {
                 warnings.push((
-                    allowed.clone(),
-                    format!("W_KV_UNREACHABLE allowed key `{k}` is unreachable"),
+                    path.clone(),
+                    format!("W_KV_VARIANT enum variant `{v}` is not allowed"),
                 ));
             }
+        }
+        for k in allowed_keys.iter().filter(|k| !accepts(key, k, &caps)) {
+            warnings.push((
+                allowed.clone(),
+                format!("W_KV_UNREACHABLE allowed key `{k}` is unreachable"),
+            ));
         }
         if matches!(result, Reachability::NoMutation) {
             errors.push((
@@ -115,57 +103,54 @@ fn accepts(ty: &ParamType, text: &str, caps: &PayloadCaps) -> bool {
     }
 }
 
-fn compatible(ty: &TypedKvKeyType, schema: &ParamsSchema, caps: &PayloadCaps) -> bool {
-    // Each mutation takes exactly one value alias or one list operation.
-    // Non-reserved parameters (e.g. a reason for a guard) remain unrestricted.
+fn compatible(key: &TypedKvKeyType, schema: &ParamsSchema, caps: &PayloadCaps) -> bool {
+    use TypedKvKeyType as Key;
+    const SCALARS: [&str; 4] = ["value", "u64_value", "bool_value", "string_value"];
+    // Other parameters, e.g. a guard's reason, are unrestricted.
     let possible = |fields: &[&str]| {
-        [
-            "value",
-            "u64_value",
-            "bool_value",
-            "string_value",
-            "op",
-            "item",
-        ]
-        .iter()
-        .all(|&f| fields.contains(&f) || !schema.get(f).is_some_and(|p| p.required))
+        SCALARS
+            .into_iter()
+            .chain(["op", "item"])
+            .all(|f| fields.contains(&f) || !schema.get(f).is_some_and(|p| p.required))
     };
-    let scalar = |alias: &str, matches: &dyn Fn(&ParamType) -> bool| {
-        [alias, "value"]
-            .iter()
-            .any(|&field| possible(&[field]) && schema.get(field).is_some_and(|p| matches(&p.ty)))
-    };
-    match ty {
-        TypedKvKeyType::U64 { min, max } => scalar("u64_value", &|p| {
-            let ParamType::U64 { min: lo, max: hi } = p else {
-                return false;
-            };
-            lo.unwrap_or(0) <= max.unwrap_or(u64::MAX) && min.unwrap_or(0) <= hi.unwrap_or(u64::MAX)
-        }),
-        TypedKvKeyType::Bool => scalar("bool_value", &|p| matches!(p, ParamType::Bool)),
-        TypedKvKeyType::String { .. } => {
-            scalar("string_value", &|p| matches!(p, ParamType::String { .. }))
+    let ty = |field: &str| schema.get(field).map(|p| &p.ty);
+    for field in SCALARS {
+        let Some(param) = ty(field) else { continue };
+        if !possible(&[field]) {
+            continue;
         }
-        TypedKvKeyType::StringList { max_item_bytes, .. } => {
-            let Some(op) = schema.get("op") else {
-                return false;
-            };
-            if possible(&["op"]) && accepts(&op.ty, "clear", caps) {
-                return true;
+        let alias = match (param, key) {
+            (ParamType::Bool, Key::Bool) => "bool_value",
+            (ParamType::String { .. }, Key::String { .. }) => "string_value",
+            (ParamType::U64 { min: lo, max: hi }, Key::U64 { min, max })
+                if lo.unwrap_or(0) <= max.unwrap_or(u64::MAX)
+                    && min.unwrap_or(0) <= hi.unwrap_or(u64::MAX) =>
+            {
+                "u64_value"
             }
-            let Some(ParamFieldSpec {
-                ty: ParamType::String { max_bytes },
-                ..
-            }) = schema.get("item")
-            else {
-                return false;
-            };
-            possible(&["op", "item"])
-                && ["add", "remove"].iter().any(|v| accepts(&op.ty, v, caps))
-                && max_item_bytes.unwrap_or(caps.max_list_item_bytes) > 0
-                && max_bytes.unwrap_or(caps.max_summary_bytes) > 0
+            _ => continue,
+        };
+        if field == "value" || field == alias {
+            return true;
         }
     }
+    let item_limit = match key {
+        Key::StringList { max_item_bytes, .. } => {
+            max_item_bytes.unwrap_or(caps.max_list_item_bytes)
+        }
+        _ => return false,
+    };
+    let Some(op) = ty("op") else { return false };
+    if possible(&["op"]) && accepts(op, "clear", caps) {
+        return true;
+    }
+    let Some(ParamType::String { max_bytes }) = ty("item") else {
+        return false;
+    };
+    possible(&["op", "item"])
+        && item_limit > 0
+        && max_bytes.unwrap_or(caps.max_summary_bytes) > 0
+        && (accepts(op, "add", caps) || accepts(op, "remove", caps))
 }
 
 // Plugins can report a decoding error without naming the failing declaration.
