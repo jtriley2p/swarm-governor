@@ -29,9 +29,9 @@ The first run creates `.governor/` with the ledger, signing keys, and client
 configuration. **Keep this directory private.** Later runs load the constitution
 from the ledger, so editing the YAML only affects new workspaces.
 
-Run [`governor check constitution.yaml`](doc/reference.md#checking-a-constitution)
-after editing the file to catch configuration errors before generating keys
-or creating a workspace.
+Use `governor check` to validate the whole file before creating a workspace.
+See [authoring a constitution](doc/reference.md#checking-and-expanding-a-constitution)
+for reusable rules, policies, and team templates.
 
 ### Try a proposal
 

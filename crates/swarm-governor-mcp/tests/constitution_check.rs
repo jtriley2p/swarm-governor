@@ -4,10 +4,12 @@ use std::{
     process::{Command, Output},
 };
 use swarm_governor_mcp::{
-    EcdsaP384Seed, InMemoryKeyBackend, SigningKeySeed, config::check_constitution,
+    EcdsaP384Seed, InMemoryKeyBackend, SigningKeySeed,
+    config::{check_constitution, expand_constitution},
     parse_constitution_yaml, standard_engine,
 };
 
+const TEAMS: &str = include_str!("../../../examples/engineering-teams.yaml");
 const QUEUE: &str = r#"swarm_graph_genesis:
   agents: [{id: a}, {id: b}, {id: c}]
 modules:
@@ -52,10 +54,12 @@ fn cli_contract_and_shared_errors() {
     );
     assert!(output.stderr.is_empty());
     run(QUEUE, &["check"], 2);
+    run(QUEUE, &["expand"], 2);
     run(QUEUE, &["check", "missing.yaml"], 1);
     let typo = QUEUE.replace("enum(job_limit)", "enum(job_limits)");
     for args in [
         &["check", "source.yaml"][..],
+        &["expand", "source.yaml"],
         &["init", "--constitution", "source.yaml", "--data-dir", "new"],
         &["up", "--constitution", "source.yaml", "--data-dir", "new"],
     ] {
@@ -96,7 +100,7 @@ fn key_requests_are_checked_and_redacted() {
     let out = run(&explicit, &["check", "source.yaml"], 0);
     assert!(String::from_utf8_lossy(&out.stdout).contains("5 deferred key checks"));
     let duplicate = format!("server_checkpoint_pubkey: ecdsa-p384:{hex}\n{explicit}");
-    let out = run(&duplicate, &["check", "source.yaml"], 1);
+    let out = run(&duplicate, &["expand", "source.yaml"], 1);
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(
         err.contains("duplicate public key")
@@ -205,10 +209,15 @@ fn strict_source_and_parameter_bounds() {
     assert!(invalid(&deep).contains("nesting depth"));
     assert!(invalid(&format!("{QUEUE}---\n{QUEUE}")).contains("multi-document"));
     let max = format!("value: {{type: u64, max: {}}}", u64::MAX);
-    run(
+    let out = run(
         &QUEUE.replace("value: u64", &max),
-        &["check", "source.yaml"],
+        &["expand", "source.yaml"],
         0,
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains(&u64::MAX.to_string())
     );
     for (ty, bound) in [
         ("string", "max_items: 3"),
@@ -230,7 +239,7 @@ fn source_records_require_mappings() {
         assert!(invalid(&format!("{field}: []\n{QUEUE}")).contains("expected a mapping"));
     }
     let action = "swarm_graph_genesis: {}\nactions: {save: []}";
-    assert!(invalid(action).contains("expected an action mapping"));
+    assert!(invalid(action).contains("expected an inline action mapping"));
     let weighted = QUEUE.replace(
         "type: leaf, group: all_active, rule: {kind: std.relative_majority, threshold: \"2/3\"}",
         "type: weighted_combine, children: [[{type: immediate}, 1]]",
@@ -248,32 +257,255 @@ fn source_records_require_mappings() {
 }
 
 #[test]
-fn immediate_never_silently_discards_a_ballot_or_unknown_fields() {
-    for extra in [
-        "group: all_active, rule: {kind: std.consensus}",
-        "extra: ignored",
+fn errors_trace_generated_roles_and_actions() {
+    let err = invalid(&TEAMS.replace("author: writer", "author: writre"));
+    for part in [
+        "units.api",
+        "templates.engineering_team.actions.submit_patch",
+        "action_templates.accept_artifact.body",
+        "unknown local role",
     ] {
-        let malformed = format!("{{type: immediate, {extra}}}");
-        let yaml = QUEUE.replace("{type: leaf, group: all_active, rule: {kind: std.relative_majority, threshold: \"2/3\"}}", &malformed);
-        let err = invalid(&yaml);
-        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains(part), "{err}");
+    }
+    for source in [
+        TEAMS.replace("output: kv_key", "output: group"),
+        TEAMS.replace(
+            "id: director, groups: [office]",
+            "id: director, groups: [office, api.manager]",
+        ),
+        TEAMS.replace("id: office, kind: role", "id: api.manager, kind: role"),
+        TEAMS.replace(
+            "  request_cross_review:",
+            "  api.submit_patch: {}\n  request_cross_review:",
+        ),
+        TEAMS.replace(
+            "manager: api_manager",
+            "manager: [api_manager, api_manager]",
+        ),
+        TEAMS.replace("manager: api_manager", "manager: []"),
+        TEAMS.replace("manager: api_manager", "manager: typo"),
+        TEAMS.replace(
+            "  groups:",
+            "  sub_group_of: [{child: office, parent: api.writer}]\n  groups:",
+        ),
+        TEAMS.replace(
+            "module: std.typed_kv",
+            "module: std.typed_kv\n      scope: {arg: output}",
+        ),
+        TEAMS.replace("output: patch", "output: patch, extra: writer"),
+        TEAMS.replace(
+            "reviewer: web_critic",
+            "reviewer: web_critic, extra: director",
+        ),
+        TEAMS.replace("manager, writer, reviewer", "manager, manager, reviewer"),
+        TEAMS.replace("  engineering_team:", "  engineering_team:\n    units: {}"),
+        TEAMS.replace("  signoff:", "  signoff: {}\n  signoff:"),
+        format!("imports: [other.yaml]\n{TEAMS}"),
+    ] {
+        let err = invalid(&source);
+        assert!(err.contains("bad.yaml:"), "{err}");
     }
 }
 
 #[test]
-fn ordinary_parameter_names_do_not_enable_key_redaction() {
+fn invalid_named_rule_is_reported_once_at_its_declaration() {
+    // Both the web_signoff policy and all four generated actions use signoff.
+    let source = TEAMS.replace(
+        r#"threshold: "1/1" }"#,
+        "threshold: \"1/3\" }\n  another: { kind: std.missing }",
+    );
+    let err = invalid(&source);
+    let lines: Vec<_> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(
+        lines[0].contains("bad.yaml:14:12 E_CONFIG rules.signoff"),
+        "{err}"
+    );
+    assert!(lines[0].contains("threshold"), "{err}");
+    assert!(lines[1].contains("rules.another"), "{err}");
+}
+
+#[test]
+fn forward_references_unused_definitions_and_expansion_limits() {
+    let alias=QUEUE.replace("policy: {type: leaf, group: all_active, rule: {kind: std.relative_majority, threshold: \"2/3\"}}","policy: decision");
+    let source = format!(
+        "{alias}policies:\n  decision: {{type: leaf, group: all_active, rule: vote}}\nrules:\n  vote: {{kind: std.relative_majority, threshold: \"2/3\"}}\n"
+    );
+    run(&source, &["check", "source.yaml"], 0);
+    for suffix in [
+        "policies: {a: b, b: a}",
+        "policies: {unused: {type: all, policies: [{type: immediate}]}}",
+        "policies: {unused: {type: leaf, group: all_active, rule: missing}}",
+        "rules: {unused: {kind: std.missing}}",
+        "action_templates: {unused: {parameters: {}, body: {use: unused, with: {}}}}",
+    ] {
+        invalid(&format!("{QUEUE}{suffix}"));
+    }
+    let mut source = format!("{QUEUE}policies:\n");
+    for i in 0..67 {
+        source.push_str(&format!("  p{i}: p{}\n", i + 1));
+    }
+    source.push_str("  p67: {type: immediate}\n");
+    assert!(invalid(&source).contains("depth"));
+    let mut large = format!("{QUEUE}policies:\n");
+    for i in 0..19 {
+        large.push_str(&format!(
+            "  p{i}: {{type: all, policies: [p{0}, p{0}]}}\n",
+            i + 1
+        ));
+    }
+    large.push_str("  p19: {type: immediate}\n");
+    assert!(invalid(&large).contains("1,000,000"));
+}
+
+#[test]
+fn local_keys_and_global_groups_are_resolved_without_string_substitution() {
+    let yaml = r#"
+swarm_graph_genesis:
+  agents: [{id: one, groups: [office]}]
+  groups: [{id: office, kind: role}]
+templates:
+  team:
+    roles: [lead]
+    keys: {doc: {type: {string: {}}, initial: "null"}}
+    actions:
+      save:
+        module: std.typed_kv
+        module_config: {allowed_keys: [{local_key: doc}]}
+        proposers: {global: office}
+        policy: {type: leaf, group: lead, rule: {kind: std.consensus}}
+        params_schema: {param: {type: enum, variants: [{local_key: doc}]}, value: string}
+units:
+  api: {template: team, members: {lead: one}}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.yaml");
+    fs::write(&path, yaml).unwrap();
+    let expanded = expand_constitution(&path, &standard_engine()).unwrap();
+    assert!(
+        expanded.contains("api.doc")
+            && expanded.contains("api.lead")
+            && expanded.contains("initial: \"null\""),
+        "{expanded}"
+    );
+    fs::write(&path, &expanded).unwrap();
+    assert_eq!(
+        expand_constitution(&path, &standard_engine()).unwrap(),
+        expanded
+    );
+}
+
+#[test]
+fn generated_roles_cannot_acquire_members_through_positional_edges() {
+    for edges in [
+        "[[office, api.writer]]",
+        "[{child: office, parent: api.writer}]",
+    ] {
+        let yaml = TEAMS.replace("  groups:", &format!("  sub_group_of: {edges}\n  groups:"));
+        assert!(invalid(&yaml).contains("sub_group_of[0]"));
+    }
+    let valid = TEAMS.replace(
+        "  groups:",
+        "  sub_group_of: [{child: api.writer, parent: office}]\n  groups:",
+    );
+    run(&valid, &["check", "source.yaml"], 0);
+}
+
+#[test]
+fn immediate_never_silently_discards_a_ballot_or_unknown_fields() {
+    for extra in ["group: all_active, rule: signoff", "extra: ignored"] {
+        let malformed = format!("{{type: immediate, {extra}}}");
+        for yaml in [
+            TEAMS.replace("policy: web_signoff", &format!("policy: {malformed}")),
+            TEAMS.replace(
+                "{ type: leaf, group: web.manager, rule: signoff }",
+                &malformed,
+            ),
+            format!(
+                "{QUEUE}rules:\n  signoff: {{kind: std.sociocracy}}\npolicies: {{unused: {malformed}}}"
+            ),
+        ] {
+            let err = invalid(&yaml);
+            assert!(err.contains("unknown field"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_parameter_names_do_not_enable_authoring_syntax_or_key_redaction() {
     for schema in [
         "arg: string",
         "local_key: string",
         "pubkey: {type: bytes, max_bytes: 42}",
     ] {
-        let yaml = QUEUE.replace("value: u64", &format!("value: u64\n      {schema}"));
+        let yaml = TEAMS.replace("patch_id: string", schema);
         run(&yaml, &["check", "source.yaml"], 0);
     }
 }
 
 #[test]
-fn malformed_key_values_are_redacted() {
+fn validate_unbound_references_and_action_fields_even_when_unused() {
+    for extra in [
+        "ttl: 0",
+        "t_replace: 0",
+        "exclude_voters: [params.missing]",
+        "guards: [{kind: std.dedup_key, fields: [missing]}]",
+    ] {
+        let yaml = format!(
+            r#"{QUEUE}action_templates:
+  unused:
+    parameters: {{voters: group}}
+    body:
+      module: std.external_handler
+      module_config: {{handler_id: x}}
+      proposers: {{arg: voters}}
+      policy: {{type: immediate}}
+      {extra}
+"#
+        );
+        let err = invalid(&yaml);
+        assert!(err.contains("action_templates.unused.body"), "{err}");
+    }
+    let yaml = format!(
+        r#"{QUEUE}templates:
+  unused:
+    roles: [person]
+    actions:
+      save:
+        module: std.typed_kv
+        module_config: {{allowed_keys: [missing]}}
+        proposers: person
+        policy: {{type: immediate}}
+        params_schema: {{key: string, value: string}}
+"#
+    );
+    assert!(invalid(&yaml).contains("undeclared key"));
+    let qualified = TEAMS
+        .replace(
+            "parameters: { author: group",
+            "parameters: { unused: group, author: group",
+        )
+        .replace("with: { author:", "with: { unused: api.unknown, author:");
+    assert!(invalid(&qualified).contains("unknown group argument"));
+}
+
+#[test]
+fn generated_errors_retain_binding_and_definition_and_redact_malformed_keys() {
+    let key = invalid(&TEAMS.replace("max_bytes: 512", "max_bytes: \"typo\""));
+    for part in [
+        "units.api",
+        "templates.engineering_team.keys.patch",
+        "modules.std.typed_kv.keys.api.patch.type.string.max_bytes",
+    ] {
+        assert!(key.contains(part), "{key}");
+    }
+    assert!(!key.contains("bad.yaml:1:1 "), "{key}");
+    let member = invalid(&TEAMS.replace("manager: api_manager", "manager: missing"));
+    assert!(
+        member.contains("units.api.members.manager")
+            && member.contains("templates.engineering_team.roles[0]"),
+        "{member}"
+    );
     for (value, secret) in [
         ("[321.456]", "321.456"),
         ("deadbeef:auto", "deadbeef"),

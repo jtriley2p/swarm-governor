@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use swarm_governor_mcp::config::check_constitution;
+use swarm_governor_mcp::config::{check_constitution, expand_constitution};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use swarm_governor_core::{AgentId, KeyId};
@@ -106,6 +106,8 @@ struct ServeArgs {
 enum Commands {
     /// Validate a constitution without minting keys or opening a workspace.
     Check { path: PathBuf },
+    /// Emit a validated concrete constitution as YAML.
+    Expand { path: PathBuf },
     /// Zero-ceremony workspace initialization: mint PQC keys, sign Genesis #0, and emit manifests.
     Init {
         /// Path to `constitution.yaml` (omit with `--write-template` to generate a starter file).
@@ -247,6 +249,11 @@ async fn run(cli: Cli) -> McpResult<()> {
         Commands::Check { path } => {
             let report = check_constitution(&path, &default_engine())?;
             std::io::stdout().lock().write_all(report.as_bytes())?;
+            Ok(())
+        }
+        Commands::Expand { path } => {
+            let yaml = expand_constitution(&path, &default_engine())?;
+            std::io::stdout().lock().write_all(yaml.as_bytes())?;
             Ok(())
         }
         Commands::Init {

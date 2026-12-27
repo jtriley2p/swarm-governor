@@ -65,17 +65,22 @@ default_guards:
     max_revisions: 3
     revision_window_secs: 900
 
+# Count abstentions toward quorum, then require two thirds of decisive votes.
+rules:
+  two_thirds: { kind: std.relative_majority, threshold: "2/3" }
+
+policies:
+  jury_vote:
+    type: sortition
+    pool: independent_jury
+    k: 3
+    rule: two_thirds
+
 actions:
   sanction_agent:
     module: std.sanction
     proposers: all_active
-    policy:
-      type: sortition
-      pool: independent_jury
-      k: 3
-      rule:
-        kind: std.relative_majority
-        threshold: "2/3"
+    policy: jury_vote
     exclude_voters: ["proposer", "params.target_agent"]
     guards:
       - kind: std.dedup_key
@@ -95,9 +100,7 @@ actions:
     policy:
       type: leaf
       group: independent_jury
-      rule:
-        kind: std.relative_majority
-        threshold: "2/3"
+      rule: two_thirds
     ballot_visibility_after_close: public
     params_schema:
       key: "enum(max_concurrent_jobs, banned_keywords, operational_rules)"
@@ -111,13 +114,7 @@ actions:
       handler_id: "knowledge_library.retract"
     scope: "knowledge_library"
     proposers: all_active
-    policy:
-      type: sortition
-      pool: independent_jury
-      k: 3
-      rule:
-        kind: std.relative_majority
-        threshold: "2/3"
+    policy: jury_vote
     exclude_voters: ["proposer"]
     guards:
       - kind: std.dedup_key

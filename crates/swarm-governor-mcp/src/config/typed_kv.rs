@@ -33,7 +33,7 @@ pub(super) fn check(c: &Constitution, loc: &Locations) -> McpResult<Vec<(String,
             .allowed_keys
             .iter()
             .filter(|k| accepts(key, k, &caps))
-            .map(|k| &genesis.keys[k].ty);
+            .map(|k| Some(&genesis.keys[k].ty));
         let result = reachability(selected, schema, &caps);
         if matches!(result, Reachability::NoKey) {
             let found = match key {
@@ -84,20 +84,39 @@ pub(super) fn check(c: &Constitution, loc: &Locations) -> McpResult<Vec<(String,
     }
 }
 
-enum Reachability {
+pub(super) enum Reachability {
     NoKey,
     NoMutation,
     Possible,
 }
 
-fn reachability<'a>(
-    selected: impl Iterator<Item = &'a TypedKvKeyType>,
+// A symbolic key can bind to any supported type, but the action still needs
+// at least one valid mutation. Check key-specific bounds at the call site.
+pub(super) fn reachability<'a>(
+    selected: impl Iterator<Item = Option<&'a TypedKvKeyType>>,
     schema: &ParamsSchema,
     caps: &PayloadCaps,
 ) -> Reachability {
     let mut result = Reachability::NoKey;
     for ty in selected {
-        if compatible(ty, schema, caps) {
+        let possible = match ty {
+            Some(ty) => compatible(ty, schema, caps),
+            None => [
+                TypedKvKeyType::U64 {
+                    min: None,
+                    max: None,
+                },
+                TypedKvKeyType::Bool,
+                TypedKvKeyType::String { max_bytes: None },
+                TypedKvKeyType::StringList {
+                    max_items: None,
+                    max_item_bytes: Some(usize::MAX),
+                },
+            ]
+            .iter()
+            .any(|ty| compatible(ty, schema, caps)),
+        };
+        if possible {
             return Reachability::Possible;
         }
         result = Reachability::NoMutation;
@@ -105,7 +124,7 @@ fn reachability<'a>(
     result
 }
 
-fn accepts(ty: &ParamType, text: &str, caps: &PayloadCaps) -> bool {
+pub(super) fn accepts(ty: &ParamType, text: &str, caps: &PayloadCaps) -> bool {
     match ty {
         ParamType::Enum { variants } => variants.iter().any(|v| v == text),
         ParamType::String { max_bytes } => {

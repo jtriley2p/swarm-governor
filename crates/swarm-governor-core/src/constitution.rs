@@ -416,40 +416,40 @@ impl Constitution {
 
         // Validate every registered action structurally.
         for (action_type, spec) in &self.actions {
-            self.validate_action_structure(action_type, spec)?;
+            spec.validate_structure(action_type, &self.swarm_graph_genesis)?;
         }
 
         Ok(())
     }
+}
 
-    fn validate_action_structure(
+impl ActionSpec {
+    /// Validate one action's group references, policy structure, exclusions,
+    /// guard uniqueness, and overrides without installing it in a constitution.
+    pub fn validate_structure(
         &self,
         action_type: &ActionType,
-        spec: &ActionSpec,
+        graph: &OrgGraph,
     ) -> Result<(), GovernorError> {
-        if spec.module.kind.trim().is_empty() {
+        if self.module.kind.trim().is_empty() {
             return Err(GovernorError::InvalidConstitution(format!(
                 "action `{action_type}` module.kind must be non-empty"
             )));
         }
 
         // Proposer group must exist or be `all_active`.
-        if !OrgGraph::is_all_active(&spec.proposers)
-            && !self
-                .swarm_graph_genesis
-                .groups
-                .contains_key(&spec.proposers)
+        if !OrgGraph::is_all_active(&self.proposers) && !graph.groups.contains_key(&self.proposers)
         {
-            return Err(GovernorError::UnknownGroup(spec.proposers.clone()));
+            return Err(GovernorError::UnknownGroup(self.proposers.clone()));
         }
 
         // Policy tree structural validation (depth <= 2, valid groups/JuryPools, non-empty rule kinds).
-        spec.policy.validate(&self.swarm_graph_genesis)?;
+        self.policy.validate(graph)?;
 
         // Validate `exclude_voters` selectors against `params_schema`.
-        for excl in &spec.exclude_voters {
+        for excl in &self.exclude_voters {
             if let VoterExclusion::ParamField(field) = excl {
-                let field_spec = spec.params_schema.get(field).ok_or_else(|| {
+                let field_spec = self.params_schema.get(field).ok_or_else(|| {
                     GovernorError::InvalidConstitution(format!(
                         "action `{action_type}` exclude_voters references unknown param `{field}`"
                     ))
@@ -467,7 +467,7 @@ impl Constitution {
 
         // Validate unique per-action guard kinds.
         let mut seen_guards = BTreeSet::new();
-        for g in &spec.guards {
+        for g in &self.guards {
             if g.kind.trim().is_empty() {
                 return Err(GovernorError::InvalidConstitution(format!(
                     "action `{action_type}` has guard with empty kind"
@@ -481,14 +481,14 @@ impl Constitution {
             }
         }
 
-        if let Some(ttl) = spec.overrides.ttl
+        if let Some(ttl) = self.overrides.ttl
             && (ttl == 0 || ttl > i64::MAX as u64)
         {
             return Err(GovernorError::InvalidConstitution(format!(
                 "action `{action_type}` ttl must satisfy 0 < ttl <= i64::MAX"
             )));
         }
-        if let Some(tr) = spec.overrides.t_replace
+        if let Some(tr) = self.overrides.t_replace
             && (tr == 0 || tr > i64::MAX as u64)
         {
             return Err(GovernorError::InvalidConstitution(format!(
