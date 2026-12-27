@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value as JsonValue;
+use swarm_governor_core::crypto::MockSignatureScheme;
 use swarm_governor_core::payloads::{
     EscalatePayload, ExpelPayload, GenesisPayload, ProposalPayload, VotePayload,
 };
@@ -17,9 +18,10 @@ use swarm_governor_core::{
     TypedParams, TypedValue, Weight, to_canonical_cbor,
 };
 use swarm_governor_mcp::{
-    AdminRouterConfig, DispatcherConfig, EventStore, EvidenceSource, FileKeyBackend,
-    GovernorRuntime, HandlerRegistry, KeyBackend, MlDsa65Seed, SchedulerConfig, SigningKeySeed,
-    SlhDsaSeed, build_admin_router_with_config, default_engine, init_workspace, unix_now_secs,
+    AdminRouterConfig, DispatcherConfig, EcdsaP384Seed, EventStore, EvidenceSource, FileKeyBackend,
+    GovernorRuntime, HandlerRegistry, KeyBackend, SchedulerConfig, SigningKeySeed,
+    build_admin_router_with_config, default_engine, init_workspace, standard_builder,
+    unix_now_secs,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -28,6 +30,7 @@ const ADMIN_TOKEN: &str = "phase1-test-admin-token";
 
 fn rich_constitution_yaml() -> &'static str {
     r#"constitution_version: 2
+signature_suite: ecdsa-p384
 
 swarm_graph_genesis:
   groups:
@@ -742,12 +745,22 @@ async fn phase1_cors_allowlist_and_static_ui_hosting() {
 
 #[tokio::test]
 async fn phase1_thousand_agent_org_summary_and_pagination_performance() {
-    // Build a synthetic 1,000-agent OrgGraph with fast ECDSA-P384 pubkeys and verify
+    // Build a synthetic 1,000-agent OrgGraph with fast mock agent pubkeys and verify
     // `/admin/org/summary` stays tiny and sub-second, and `/admin/agents` paginates cleanly.
-    let engine = default_engine();
-    let root_seed: SigningKeySeed = SlhDsaSeed::generate().unwrap().into();
-    let server_op: SigningKeySeed = MlDsa65Seed::generate().unwrap().into();
-    let server_cp: SigningKeySeed = SlhDsaSeed::generate().unwrap().into();
+    let engine = Arc::new(
+        standard_builder()
+            .with_signature_scheme(Arc::new(MockSignatureScheme::new(
+                "mock-agent",
+                false,
+                false,
+                false,
+                true,
+            )))
+            .build(),
+    );
+    let root_seed: SigningKeySeed = EcdsaP384Seed::generate().unwrap().into();
+    let server_op: SigningKeySeed = EcdsaP384Seed::generate().unwrap().into();
+    let server_cp: SigningKeySeed = EcdsaP384Seed::generate().unwrap().into();
 
     let mut graph = OrgGraph::new();
     graph.groups.insert(
@@ -781,11 +794,10 @@ async fn phase1_thousand_agent_org_summary_and_pagination_performance() {
 
     for i in 0..1000 {
         let aid = AgentId::new(format!("agent_{i:04}"));
-        let seed: SigningKeySeed = MlDsa65Seed::generate().unwrap().into();
         graph.agents.insert(
             aid.clone(),
             AgentNode {
-                pubkey: seed.public_key(),
+                pubkey: MockSignatureScheme::pubkey("mock-agent", aid.as_str()),
                 status: AgentStatus::Active,
                 strikes: (i % 3) as u32,
                 metadata: BTreeMap::from([("tier".into(), format!("t{}", i % 4))]),

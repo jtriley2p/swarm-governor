@@ -200,7 +200,12 @@ fn batch3_config_yaml_bounds_no_orphan_keys_and_starter_template_reserve() {
 
     // Medium #25: starter template compiles cleanly and has >= 5 jurors for k=3 (non-zero reserve).
     let tpl_path = tmp.path().join("starter.yaml");
-    fs::write(&tpl_path, default_constitution_template()).unwrap();
+    let starter_ecdsa = default_constitution_template().replacen(
+        "constitution_version: 2",
+        "constitution_version: 2\nsignature_suite: ecdsa-p384",
+        1,
+    );
+    fs::write(&tpl_path, starter_ecdsa).unwrap();
     let data_ok = tmp.path().join("data_ok");
     let summary = init_workspace(
         &tpl_path,
@@ -948,7 +953,12 @@ async fn sec_medium_followup_regressions() {
     let tmp = TempDir::new().unwrap();
     let engine = Arc::new(default_engine());
     let tpl_path = tmp.path().join("starter.yaml");
-    fs::write(&tpl_path, default_constitution_template()).unwrap();
+    let starter_ecdsa = default_constitution_template().replacen(
+        "constitution_version: 2",
+        "constitution_version: 2\nsignature_suite: ecdsa-p384",
+        1,
+    );
+    fs::write(&tpl_path, starter_ecdsa).unwrap();
     let data_dir = tmp.path().join("data");
     init_workspace(
         &tpl_path,

@@ -27,16 +27,16 @@ use swarm_governor_core::{
     ActionModule, ActionSpec, ActionType, AgentId, AgentStatus, BallotInput, BallotPayloadKind,
     BallotSchema, CanonicalBytes, CanonicalValue, Constitution, Effect, EvalContext, EventAuthor,
     EventKind, ExecutionContext, FailureOutcome, GovernorError, KeyId, PolicyOutcome, ProposalId,
-    ProposalState, PublicKey, ResolvedOutcome, Signature, SignedCommand, State, TypedParams,
-    TypedValue, VotingRulePlugin, Weight, blake3_hash, from_cbor, to_canonical_cbor,
+    ProposalState, PublicKey, ResolvedOutcome, SignedCommand, State, TypedParams, TypedValue,
+    VotingRulePlugin, Weight, blake3_hash, from_cbor, to_canonical_cbor,
 };
 use swarm_governor_mcp::{
     ActionHandler, AgentStatusProjection, BlockingReasonsView, DispatchError, DispatcherConfig,
-    EventStore, EvidenceFetchResponse, EvidenceSource, FileKeyBackend, GovernorRuntime,
-    HandlerRegistry, InMemoryKeyBackend, JsonRpcRequest, JsonRpcResponse, KeyBackend, MlDsa65Seed,
-    MultiplexedSigner, SchedulerConfig, SignedActionDispatch, SigningClient, build_admin_router,
-    build_agent_router, default_engine, init_workspace, parse_constitution_yaml, run_stdio_bridge,
-    standard_builder, unix_now_secs,
+    EcdsaP384Seed, EventStore, EvidenceFetchResponse, EvidenceSource, FileKeyBackend,
+    GovernorRuntime, HandlerRegistry, InMemoryKeyBackend, JsonRpcRequest, JsonRpcResponse,
+    KeyBackend, MultiplexedSigner, SchedulerConfig, SignedActionDispatch, SigningClient,
+    build_admin_router, build_agent_router, default_engine, init_workspace,
+    parse_constitution_yaml, run_stdio_bridge, standard_builder, unix_now_secs,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -67,6 +67,7 @@ async fn spawn_test_servers(runtime: Arc<GovernorRuntime>) -> (String, String) {
 
 fn test_constitution_yaml() -> &'static str {
     r#"constitution_version: 2
+signature_suite: ecdsa-p384
 
 swarm_graph_genesis:
   groups:
@@ -1346,7 +1347,7 @@ async fn phase2_scheduler_juror_replacement_exhaustion_and_suspension_lifted() {
                 })
                 .unwrap(),
             ),
-            author_sig: Signature::empty("slh-dsa-sha2-128s"),
+            author_sig: root_sk.empty_signature(),
         };
         root_sk.sign_command(&mut expel_cmd).unwrap();
         runtime
@@ -1600,7 +1601,7 @@ async fn phase2_multiplexed_signer_proxy_key_rotation_and_expel_zeroize() {
     }
 
     // 5. Submit `HumanRoot`-signed `RotateAgentKey` via `/admin/command`!
-    let new_w2_seed = MlDsa65Seed::generate().unwrap();
+    let new_w2_seed = EcdsaP384Seed::generate().unwrap();
     let cp_hash = runtime.state_snapshot().latest_checkpoint_hash().unwrap();
     let mut rot_cmd = SignedCommand {
         author: EventAuthor::HumanRoot(KeyId::new("root_1")),
@@ -1614,7 +1615,7 @@ async fn phase2_multiplexed_signer_proxy_key_rotation_and_expel_zeroize() {
             })
             .unwrap(),
         ),
-        author_sig: Signature::empty("slh-dsa-sha2-128s"),
+        author_sig: root_sk.empty_signature(),
     };
     root_sk.sign_command(&mut rot_cmd).unwrap();
 
@@ -1670,7 +1671,7 @@ async fn phase2_multiplexed_signer_proxy_key_rotation_and_expel_zeroize() {
             })
             .unwrap(),
         ),
-        author_sig: Signature::empty("slh-dsa-sha2-128s"),
+        author_sig: root_sk.empty_signature(),
     };
     root_sk.sign_command(&mut expel_cmd).unwrap();
 
@@ -1752,6 +1753,15 @@ fn phase2_cli_binary_init_keygen_and_verify() {
     );
     assert!(tpl_path.exists());
 
+    // Switch generated template to fast ECDSA P-384 for non-crypto CLI verification
+    // (default PQC CLI flow is covered in `tests/crypto.rs`).
+    let tpl_ecdsa = fs::read_to_string(&tpl_path).unwrap().replacen(
+        "constitution_version: 2",
+        "constitution_version: 2\nsignature_suite: ecdsa-p384",
+        1,
+    );
+    fs::write(&tpl_path, tpl_ecdsa).unwrap();
+
     // 2. `governor init --constitution ... --data-dir ...`
     let out2 = std::process::Command::new(bin)
         .args([
@@ -1786,12 +1796,14 @@ fn phase2_cli_binary_init_keygen_and_verify() {
     assert_eq!(report["verified"], true);
     assert_eq!(report["event_count"], 1);
 
-    // 4. `governor keygen --id new_agent --keys-dir ...`
+    // 4. `governor keygen --id new_agent --alg ecdsa-p384 --keys-dir ...`
     let out4 = std::process::Command::new(bin)
         .args([
             "keygen",
             "--id",
             "new_agent",
+            "--alg",
+            "ecdsa-p384",
             "--keys-dir",
             data_dir.join("keys").to_str().unwrap(),
         ])
@@ -1803,7 +1815,7 @@ fn phase2_cli_binary_init_keygen_and_verify() {
         String::from_utf8_lossy(&out4.stderr)
     );
     let kg: serde_json::Value = serde_json::from_slice(&out4.stdout).unwrap();
-    assert_eq!(kg["alg"], "ml-dsa-65");
+    assert_eq!(kg["alg"], "ecdsa-p384");
     assert!(!kg["pubkey_hex"].as_str().unwrap().is_empty());
 }
 
@@ -2162,11 +2174,7 @@ async fn scheduler_counts_failed_reserve_evaluation_once_per_leaf_per_tick() {
         .replacen("k: 2", "k: 4", 1)
         .replacen("kind: std.relative_majority\n        threshold: \"1/2\"",
             "kind: custom.score_threshold\n        min_total_score: 12\n        max_score_per_voter: 10", 1);
-    fs::write(
-        &const_path,
-        format!("{yaml}\nsignature_suite: ecdsa-p384\n"),
-    )
-    .unwrap();
+    fs::write(&const_path, yaml).unwrap();
     let engine = Arc::new(
         standard_builder()
             .with_voting_rule(Arc::new(CustomScoreRule {
@@ -2220,6 +2228,7 @@ async fn scheduler_counts_failed_reserve_evaluation_once_per_leaf_per_tick() {
 #[tokio::test]
 async fn phase2_custom_plugins_via_yaml_mcp_and_fail_closed_verify() {
     let custom_yaml = r#"constitution_version: 2
+signature_suite: ecdsa-p384
 
 swarm_graph_genesis:
   groups:

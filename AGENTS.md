@@ -25,6 +25,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 (cd web && bun install --frozen-lockfile && bun run verify)
 ```
 
+Real signature-scheme and PQC integration tests live under `mod crypto` in `crates/swarm-governor-std/tests/crypto.rs` and `crates/swarm-governor-mcp/tests/crypto.rs`. CI skips them (`-- --skip crypto::`) unless cryptography modules, crypto tests, Cargo manifests/lockfile, toolchain, or `.github/workflows/verify.yml` change; run them directly with `cargo test --workspace --locked --tests -- crypto::`. Keep non-crypto MCP integration tests on `signature_suite: ecdsa-p384`.
+
 For admin API changes, update `web/src/api/` types and tests alongside Rust and run both suites. For intentional changes to the shared health or SSE fixture, regenerate it and review the diff.
 
 ```sh
