@@ -223,6 +223,14 @@ impl OrgGraph {
     ///    (directly via `MemberOf` or transitively via `SubGroupOf`) to two isolated groups.
     /// 5. All `AuthorityOver` weights satisfy `0 < weight <= max_weight`.
     pub fn validate(&self, max_weight: Weight) -> Result<(), GovernorError> {
+        self.validate_graph(max_weight, false).map(|_| ())
+    }
+
+    pub(crate) fn validate_graph(
+        &self,
+        max_weight: Weight,
+        allow_deferred: bool,
+    ) -> Result<BTreeSet<&PublicKey>, GovernorError> {
         // 1. Validate group nodes.
         for gid in self.groups.keys() {
             if Self::is_all_active(gid) {
@@ -233,6 +241,9 @@ impl OrgGraph {
         // 2. Validate agent pubkey structure and uniqueness (scheme/role validation runs on GovernorEngine).
         let mut seen_pks = BTreeSet::new();
         for node in self.agents.values() {
+            if allow_deferred && node.pubkey.bytes.is_empty() {
+                continue;
+            }
             if node.pubkey.alg.trim().is_empty() || node.pubkey.bytes.is_empty() {
                 return Err(GovernorError::SignatureAlgorithmMismatch);
             }
@@ -303,7 +314,7 @@ impl OrgGraph {
             }
         }
 
-        Ok(())
+        Ok(seen_pks)
     }
 
     fn check_subgroup_dag(&self) -> Result<(), GovernorError> {

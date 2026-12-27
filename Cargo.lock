@@ -2055,6 +2055,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "slh-dsa",
  "swarm-governor-core",

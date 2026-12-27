@@ -8,72 +8,66 @@ impl GovernorEngine {
         constitution: &Constitution,
     ) -> Result<PluginManifest, GovernorError> {
         let mut manifest = PluginManifest::new();
-        let mut categories: BTreeMap<String, &'static str> = BTreeMap::new();
-        let mut insert_entry =
-            |category: &'static str, id: String, ver: &'static str| -> Result<(), GovernorError> {
-                if let Some(&prev_cat) = categories.get(&id)
-                    && prev_cat != category
-                {
-                    return Err(GovernorError::InvalidConstitution(format!(
-                        "plugin ID `{id}` collides across `{prev_cat}` and `{category}` registries"
-                    )));
-                }
-                categories.insert(id.clone(), category);
-                manifest.insert(id, ver.to_owned());
-                Ok(())
-            };
+        let mut categories = BTreeMap::new();
+        self.visit_required_plugins(constitution, |category, id, version| {
+            if let Some(previous) = categories.insert(id.to_owned(), category)
+                && previous != category
+            {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "plugin ID `{id}` collides across `{previous}` and `{category}` registries"
+                )));
+            }
+            manifest.insert(id.to_owned(), version.to_owned());
+            Ok(())
+        })?;
+        Ok(manifest)
+    }
 
+    // Construction and validation must cover the same references in the same order.
+    fn visit_required_plugins(
+        &self,
+        constitution: &Constitution,
+        mut visit: impl FnMut(&'static str, &str, &str) -> Result<(), GovernorError>,
+    ) -> Result<(), GovernorError> {
         // Always record the active WeightResolver so replay fails closed if switched.
-        insert_entry(
+        visit(
             "weight_resolver",
-            self.weight_resolver.id().to_owned(),
+            self.weight_resolver.id(),
             self.weight_resolver.version(),
         )?;
 
         // Pin every SignatureScheme referenced by Genesis #0 keys.
-        for pk in constitution
-            .human_root_pubkeys
-            .values()
-            .chain(std::iter::once(&constitution.server_pubkey))
-            .chain(std::iter::once(&constitution.server_checkpoint_pubkey))
-            .chain(
-                constitution
-                    .swarm_graph_genesis
-                    .agents
-                    .values()
-                    .map(|a| &a.pubkey),
-            )
-        {
+        for pk in constitution.genesis_public_keys() {
             let scheme = self.require_signature_scheme(&pk.alg)?;
-            insert_entry("signature_scheme", pk.alg.clone(), scheme.version())?;
+            visit("signature_scheme", pk.alg(), scheme.version())?;
         }
 
         for mod_id in constitution.module_genesis.keys() {
             let module = self.require_action_module(mod_id)?;
-            insert_entry("action_module", mod_id.clone(), module.version())?;
+            visit("action_module", mod_id, module.version())?;
         }
 
         for g in &constitution.default_guards {
             let guard = self.require_proposal_guard(&g.kind)?;
-            insert_entry("proposal_guard", g.kind.clone(), guard.version())?;
+            visit("proposal_guard", &g.kind, guard.version())?;
         }
 
         for spec in constitution.actions.values() {
             let module = self.require_action_module(&spec.module.kind)?;
-            insert_entry("action_module", spec.module.kind.clone(), module.version())?;
+            visit("action_module", &spec.module.kind, module.version())?;
 
             for g in &spec.guards {
                 let guard = self.require_proposal_guard(&g.kind)?;
-                insert_entry("proposal_guard", g.kind.clone(), guard.version())?;
+                visit("proposal_guard", &g.kind, guard.version())?;
             }
 
             for leaf in spec.policy.collect_leaves("") {
                 let rule = self.require_voting_rule(&leaf.leaf.rule.kind)?;
-                insert_entry("voting_rule", leaf.leaf.rule.kind.clone(), rule.version())?;
+                visit("voting_rule", &leaf.leaf.rule.kind, rule.version())?;
             }
         }
 
-        Ok(manifest)
+        Ok(())
     }
 
     /// Populate `constitution.plugin_manifest` with the exact `(id, version)` pairs required by `constitution`.
@@ -86,126 +80,97 @@ impl GovernorEngine {
     /// registered plugin at the exact version, and that every plugin referenced by `constitution`
     /// is declared in `constitution.plugin_manifest`.
     pub fn validate_manifest(&self, constitution: &Constitution) -> Result<(), GovernorError> {
-        // 1. Every declared entry in plugin_manifest must be unambiguously registered at the exact
-        //    expected version (rejecting cross-registry ID collisions).
-        for (id, expected_ver) in &constitution.plugin_manifest {
-            let actual_ver = self
-                .registered_plugin_version(id)?
-                .ok_or_else(|| GovernorError::MissingPlugin(id.clone()))?;
-            if actual_ver != expected_ver.as_str() {
-                return Err(GovernorError::PluginVersionMismatch {
-                    id: id.clone(),
-                    expected: expected_ver.clone(),
-                    got: actual_ver.to_owned(),
-                });
-            }
-        }
-
-        // 2. Every plugin referenced in the constitution must be registered and pinned in plugin_manifest.
-        let check_pinned = |id: &str, actual_ver: &str| -> Result<(), GovernorError> {
-            match constitution.plugin_manifest.get(id) {
-                Some(declared) if declared == actual_ver => Ok(()),
-                Some(declared) => Err(GovernorError::PluginVersionMismatch {
-                    id: id.to_owned(),
-                    expected: declared.clone(),
-                    got: actual_ver.to_owned(),
-                }),
-                None => Err(GovernorError::InvalidConstitution(format!(
-                    "plugin `{id}` is referenced by constitution but missing from plugin_manifest"
-                ))),
-            }
+        let manifest = &constitution.plugin_manifest;
+        let check_version = |id: &str, actual_ver: &str| match manifest.get(id) {
+            Some(declared) if declared == actual_ver => Ok(()),
+            Some(declared) => Err(GovernorError::PluginVersionMismatch {
+                id: id.to_owned(),
+                expected: declared.clone(),
+                got: actual_ver.to_owned(),
+            }),
+            None => Err(GovernorError::InvalidConstitution(format!(
+                "plugin `{id}` is referenced by constitution but missing from plugin_manifest"
+            ))),
         };
 
-        // Verify the active WeightResolver is pinned at its exact version (fail-closed replay).
-        check_pinned(self.weight_resolver.id(), self.weight_resolver.version())?;
-
-        for pk in constitution
-            .human_root_pubkeys
-            .values()
-            .chain(std::iter::once(&constitution.server_pubkey))
-            .chain(std::iter::once(&constitution.server_checkpoint_pubkey))
-            .chain(
-                constitution
-                    .swarm_graph_genesis
-                    .agents
-                    .values()
-                    .map(|a| &a.pubkey),
-            )
-        {
-            let scheme = self.require_signature_scheme(&pk.alg)?;
-            check_pinned(&pk.alg, scheme.version())?;
+        // Also verify pins unused by the constitution and reject ambiguous registrations.
+        for id in manifest.keys() {
+            let version = self
+                .registered_plugin_version(id)?
+                .ok_or_else(|| GovernorError::MissingPlugin(id.clone()))?;
+            check_version(id, version)?;
         }
-
-        for mod_id in constitution.module_genesis.keys() {
-            let m = self.require_action_module(mod_id)?;
-            check_pinned(mod_id, m.version())?;
-        }
-
-        for g in &constitution.default_guards {
-            let guard = self.require_proposal_guard(&g.kind)?;
-            check_pinned(&g.kind, guard.version())?;
-        }
-
-        for spec in constitution.actions.values() {
-            let m = self.require_action_module(&spec.module.kind)?;
-            check_pinned(&spec.module.kind, m.version())?;
-
-            for g in &spec.guards {
-                let guard = self.require_proposal_guard(&g.kind)?;
-                check_pinned(&g.kind, guard.version())?;
-            }
-
-            for leaf in spec.policy.collect_leaves("") {
-                let rule = self.require_voting_rule(&leaf.leaf.rule.kind)?;
-                check_pinned(&leaf.leaf.rule.kind, rule.version())?;
-            }
-        }
-
-        Ok(())
+        self.visit_required_plugins(constitution, |_, id, version| check_version(id, version))
     }
 
     /// Full Genesis #0 validation: kernel structural checks + plugin manifest check +
     /// per-plugin validation of all module genesis configs, leaf voting rule configs,
     /// action specs, and proposal guards.
     pub fn validate_constitution(&self, constitution: &Constitution) -> Result<(), GovernorError> {
-        constitution.validate_structure()?;
+        self.validate_with_keys(constitution, false)
+    }
+
+    /// Validate an authoring draft, treating empty public key bytes as requests
+    /// for key generation. Callers must reject explicitly supplied empty keys.
+    /// Genesis and replay always require full `validate_constitution`.
+    pub fn validate_constitution_draft(
+        &self,
+        constitution: &Constitution,
+    ) -> Result<(), GovernorError> {
+        self.validate_with_keys(constitution, true)
+    }
+
+    fn validate_with_keys(
+        &self,
+        constitution: &Constitution,
+        allow_deferred: bool,
+    ) -> Result<(), GovernorError> {
+        constitution.validate_structure_with_keys(allow_deferred)?;
         self.validate_manifest(constitution)?;
 
-        // Validate all Genesis #0 public keys against registered SignatureSchemes and key roles.
-        for (kid, pk) in &constitution.human_root_pubkeys {
-            self.validate_pubkey_for_role(pk, KeyRole::HumanRoot)
-                .map_err(|e| match e {
-                    GovernorError::SignatureAlgorithmMismatch => GovernorError::InvalidConstitution(
-                        format!("human root key `{kid}` algorithm `{}` is not permitted for human roots", pk.alg),
-                    ),
-                    other => other,
-                })?;
-        }
-        self.validate_pubkey_for_role(&constitution.server_pubkey, KeyRole::ServerOperational)
-            .map_err(|e| match e {
-                GovernorError::SignatureAlgorithmMismatch => {
-                    GovernorError::InvalidConstitution(format!(
-                        "server_pubkey algorithm `{}` is not permitted for server operational role",
-                        constitution.server_pubkey.alg
-                    ))
+        let validate_key = |pk: &PublicKey, role| {
+            if allow_deferred && pk.as_bytes().is_empty() {
+                if !self.require_signature_scheme(pk.alg())?.supports_role(role) {
+                    return Err(GovernorError::SignatureAlgorithmMismatch);
                 }
-                other => other,
-            })?;
-        self.validate_pubkey_for_role(
+                return Ok(());
+            }
+            self.validate_pubkey_for_role(pk, role)
+        };
+        let validate_authority =
+            |pk: &PublicKey, role, name: std::fmt::Arguments<'_>, purpose: &str| {
+                validate_key(pk, role).map_err(|e| match e {
+                    GovernorError::SignatureAlgorithmMismatch => {
+                        GovernorError::InvalidConstitution(format!(
+                            "{name} algorithm `{}` is not permitted for {purpose}",
+                            pk.alg
+                        ))
+                    }
+                    other => other,
+                })
+            };
+        for (kid, pk) in &constitution.human_root_pubkeys {
+            validate_authority(
+                pk,
+                KeyRole::HumanRoot,
+                format_args!("human root key `{kid}`"),
+                "human roots",
+            )?;
+        }
+        validate_authority(
+            &constitution.server_pubkey,
+            KeyRole::ServerOperational,
+            format_args!("server_pubkey"),
+            "server operational role",
+        )?;
+        validate_authority(
             &constitution.server_checkpoint_pubkey,
             KeyRole::ServerCheckpoint,
-        )
-        .map_err(|e| match e {
-            GovernorError::SignatureAlgorithmMismatch => {
-                GovernorError::InvalidConstitution(format!(
-                    "server_checkpoint_pubkey algorithm `{}` is not permitted for checkpoint role",
-                    constitution.server_checkpoint_pubkey.alg
-                ))
-            }
-            other => other,
-        })?;
+            format_args!("server_checkpoint_pubkey"),
+            "checkpoint role",
+        )?;
         for node in constitution.swarm_graph_genesis.agents.values() {
-            self.validate_pubkey_for_role(&node.pubkey, KeyRole::Agent)?;
+            validate_key(&node.pubkey, KeyRole::Agent)?;
         }
 
         // Validate module genesis configs for all modules referenced by `module_genesis` or

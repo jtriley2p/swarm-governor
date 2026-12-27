@@ -3,10 +3,12 @@
 //! full linear hash-chain auditor verifier (`verify`).
 
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use swarm_governor_mcp::config::{check_with_explanation, expand_constitution};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use swarm_governor_core::{AgentId, KeyId};
@@ -102,6 +104,15 @@ struct ServeArgs {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Validate a constitution without minting keys or opening a workspace.
+    Check {
+        path: PathBuf,
+        /// Explain one concrete action at genesis.
+        #[arg(long, value_name = "ACTION")]
+        explain: Option<String>,
+    },
+    /// Emit a validated concrete constitution as YAML.
+    Expand { path: PathBuf },
     /// Zero-ceremony workspace initialization: mint PQC keys, sign Genesis #0, and emit manifests.
     Init {
         /// Path to `constitution.yaml` (omit with `--write-template` to generate a starter file).
@@ -240,6 +251,16 @@ async fn main() {
 
 async fn run(cli: Cli) -> McpResult<()> {
     match cli.command {
+        Commands::Check { path, explain } => {
+            let report = check_with_explanation(&path, &default_engine(), explain.as_deref())?;
+            std::io::stdout().lock().write_all(report.as_bytes())?;
+            Ok(())
+        }
+        Commands::Expand { path } => {
+            let yaml = expand_constitution(&path, &default_engine())?;
+            std::io::stdout().lock().write_all(yaml.as_bytes())?;
+            Ok(())
+        }
         Commands::Init {
             constitution,
             write_template,

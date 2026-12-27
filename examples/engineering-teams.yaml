@@ -1,0 +1,63 @@
+swarm_graph_genesis:
+  agents:
+    - { id: director, groups: [office] }
+    - { id: api_manager }
+    - { id: api_coder }
+    - { id: api_critic }
+    - { id: web_manager }
+    - { id: web_coder }
+    - { id: web_critic }
+  groups:
+    - { id: office, kind: role }
+
+rules:
+  signoff: { kind: std.absolute_threshold, threshold: "1/1" }
+
+policies:
+  web_signoff: { type: leaf, group: web.manager, rule: signoff }
+
+action_templates:
+  accept_artifact:
+    parameters: { author: group, approver: group, output: kv_key }
+    body:
+      module: std.typed_kv
+      module_config:
+        allowed_keys: [{ arg: output }]
+      proposers: { arg: author }
+      policy:
+        type: leaf
+        group: { arg: approver }
+        rule: signoff
+      params_schema:
+        key: { type: enum, variants: [{ arg: output }] }
+        value: string
+
+templates:
+  engineering_team:
+    roles: [manager, writer, reviewer]
+    keys:
+      patch: { type: { string: { max_bytes: 512 } }, initial: "none" }
+      review: { type: { string: { max_bytes: 512 } }, initial: "none" }
+    actions:
+      submit_patch:
+        use: accept_artifact
+        with: { author: writer, approver: manager, output: patch }
+      submit_review:
+        use: accept_artifact
+        with: { author: reviewer, approver: manager, output: review }
+
+units:
+  api:
+    template: engineering_team
+    members: { manager: api_manager, writer: api_coder, reviewer: api_critic }
+  web:
+    template: engineering_team
+    members: { manager: web_manager, writer: web_coder, reviewer: web_critic }
+
+actions:
+  request_cross_review:
+    module: std.external_handler
+    module_config: { handler_id: reviews.request }
+    proposers: office
+    policy: web_signoff
+    params_schema: { patch_id: string }

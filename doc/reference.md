@@ -89,6 +89,66 @@ the ledger and client files. Quote ratios and decimals such as `"2/3"` and
 See the [standard plugin registry](../crates/swarm-governor-std/src/lib.rs)
 for implementations.
 
+### Checking and expanding a constitution
+
+From the repository root, try the [engineering teams example](../examples/engineering-teams.yaml).
+
+```sh
+governor check examples/engineering-teams.yaml
+governor check examples/engineering-teams.yaml --explain api.submit_patch
+governor expand examples/engineering-teams.yaml > expanded.yaml
+```
+
+Both commands read a single source file without creating a workspace or
+generating keys. They check supplied public keys and report warnings on
+stderr. A successful check leaves private key availability, generated key
+bytes, and dispatch bindings unverified. Warnings allow success. Invalid
+input or an I/O failure exits with status 1, and a usage error exits with 2.
+
+`--explain` shows who can propose an action and how each ballot would work
+at genesis. A worked vote illustrates one rule at expiry. Sequential stages
+can have different electorates as membership changes. Sortition examples
+use hypothetical seats because jurors are selected when a proposal opens.
+If `invariants.always_allow_human_escalation` is false, the governor rejects
+both direct escalations and proposals using `std.escalate`. The checker
+warns about any such action, even when its proposer group has active members.
+
+The example defines two teams using the same template. The API writer
+`api_coder` can propose `api.submit_patch` with
+`{"key":"api.patch","value":"commit-42"}`. Only `api_manager` votes on
+that proposal. The web team has its own keys and voters.
+
+The five optional maps can be introduced independently.
+
+- `rules` and `policies` give names to complete rules and policy trees.
+  Use the name wherever the corresponding mapping is expected. References
+  can point forward. Named policies always resolve groups globally.
+- `action_templates` defines reusable action bodies. Declare each parameter
+  as `group` or `kv_key`, place `{arg: name}` in a matching field, and supply
+  every argument with `use` and `with`. Group arguments select proposers,
+  voters, or jury pools. Key arguments select typed KV allowed keys and key
+  enum variants. Arguments replace whole YAML nodes.
+- `templates` defines roles, optional typed KV keys, and actions. Each entry
+  in `units` selects a template and binds each role to one or more existing
+  agents. A unit named `api` turns a role named `writer` into `api.writer`.
+  Only the unit's `members` bindings can populate that role.
+
+Inside a unit, use bare roles for local groups, and `all_active`,
+`web.manager`, or `{global: office}` for other groups. Bare key arguments
+refer to local keys. In inline actions, use `{local_key: patch}` for a
+local key in `allowed_keys` or a detailed key enum's `variants`. Plain
+strings in those lists remain literal.
+
+The checker validates unused templates too. Each action must satisfy its
+effective guards, including any inherited defaults. For typed KV actions,
+at least one selectable key must accept a value or list operation the
+action can supply. Checks that depend on a key argument run when the
+argument is bound.
+
+Both `init --constitution` and first-run `up --constitution` accept the
+source file directly. Expansion lets you inspect the concrete declarations
+that go into genesis. Existing ledgers keep their recorded constitution.
+
 ### Signing keys
 
 The default `signature_suite: pqc` uses ML-DSA-65 and SLH-DSA. Set

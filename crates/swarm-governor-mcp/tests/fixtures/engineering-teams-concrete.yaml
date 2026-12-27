@@ -1,0 +1,74 @@
+# Hand-written equivalent of examples/engineering-teams.yaml.
+constitution_version: 2
+swarm_graph_genesis:
+  agents:
+    - { id: director, groups: [office] }
+    - { id: api_manager, groups: [api.manager] }
+    - { id: api_coder, groups: [api.writer] }
+    - { id: api_critic, groups: [api.reviewer] }
+    - { id: web_manager, groups: [web.manager] }
+    - { id: web_coder, groups: [web.writer] }
+    - { id: web_critic, groups: [web.reviewer] }
+  groups:
+    - { id: office, kind: role }
+    - { id: api.manager, kind: role }
+    - { id: api.writer, kind: role }
+    - { id: api.reviewer, kind: role }
+    - { id: web.manager, kind: role }
+    - { id: web.writer, kind: role }
+    - { id: web.reviewer, kind: role }
+
+modules:
+  std.typed_kv:
+    keys:
+      api.patch: { type: { string: { max_bytes: 512 } }, initial: "none" }
+      api.review: { type: { string: { max_bytes: 512 } }, initial: "none" }
+      web.patch: { type: { string: { max_bytes: 512 } }, initial: "none" }
+      web.review: { type: { string: { max_bytes: 512 } }, initial: "none" }
+
+actions:
+  api.submit_patch:
+    module: std.typed_kv
+    module_config: { allowed_keys: [api.patch] }
+    proposers: api.writer
+    policy:
+      type: leaf
+      group: api.manager
+      rule: { kind: std.absolute_threshold, threshold: "1/1" }
+    params_schema: { key: "enum(api.patch)", value: string }
+  api.submit_review:
+    module: std.typed_kv
+    module_config: { allowed_keys: [api.review] }
+    proposers: api.reviewer
+    policy:
+      type: leaf
+      group: api.manager
+      rule: { kind: std.absolute_threshold, threshold: "1/1" }
+    params_schema: { key: "enum(api.review)", value: string }
+  web.submit_patch:
+    module: std.typed_kv
+    module_config: { allowed_keys: [web.patch] }
+    proposers: web.writer
+    policy:
+      type: leaf
+      group: web.manager
+      rule: { kind: std.absolute_threshold, threshold: "1/1" }
+    params_schema: { key: "enum(web.patch)", value: string }
+  web.submit_review:
+    module: std.typed_kv
+    module_config: { allowed_keys: [web.review] }
+    proposers: web.reviewer
+    policy:
+      type: leaf
+      group: web.manager
+      rule: { kind: std.absolute_threshold, threshold: "1/1" }
+    params_schema: { key: "enum(web.review)", value: string }
+  request_cross_review:
+    module: std.external_handler
+    module_config: { handler_id: reviews.request }
+    proposers: office
+    policy:
+      type: leaf
+      group: web.manager
+      rule: { kind: std.absolute_threshold, threshold: "1/1" }
+    params_schema: { patch_id: string }

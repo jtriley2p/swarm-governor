@@ -236,6 +236,45 @@ enum KvMutation {
 pub struct TypedKvActionModule;
 
 impl TypedKvActionModule {
+    /// Validate the action schema and its key references against a supplied
+    /// namespace, including symbolic key parameters during source compilation.
+    pub fn validate_key_references(
+        action_type: &ActionType,
+        spec: &ActionSpec,
+        cfg: &TypedKvActionConfig,
+        declared: impl Fn(&str) -> bool,
+    ) -> Result<(), GovernorError> {
+        for key in &cfg.allowed_keys {
+            if !declared(key) {
+                return Err(GovernorError::InvalidConstitution(format!(
+                    "std.typed_kv action `{action_type}` references undeclared key `{key}`"
+                )));
+            }
+        }
+        if spec.params_schema.contains_key("key") && spec.params_schema.contains_key("param") {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "std.typed_kv action `{action_type}` cannot declare both `key` and `param` in params_schema"
+            )));
+        }
+        let has_key_param = spec
+            .params_schema
+            .get("key")
+            .or_else(|| spec.params_schema.get("param"))
+            .is_some_and(|f| {
+                matches!(
+                    f.ty,
+                    swarm_governor_core::ParamType::Enum { .. }
+                        | swarm_governor_core::ParamType::String { .. }
+                )
+            });
+        if !has_key_param {
+            return Err(GovernorError::InvalidConstitution(format!(
+                "std.typed_kv action `{action_type}` must declare string/enum `key` (or `param`) in params_schema"
+            )));
+        }
+        Ok(())
+    }
+
     /// Read the current `TypedKvState` from `State.module_state`.
     pub fn read_state(state: &State) -> Result<TypedKvState, GovernorError> {
         match state.module_state_entry(ACTION_TYPED_KV) {
@@ -367,35 +406,9 @@ impl ActionModule for TypedKvActionModule {
                 )));
             }
         };
-        for key in &cfg.allowed_keys {
-            if !genesis.keys.contains_key(key) {
-                return Err(GovernorError::InvalidConstitution(format!(
-                    "std.typed_kv action `{action_type}` references undeclared key `{key}`"
-                )));
-            }
-        }
-        if spec.params_schema.contains_key("key") && spec.params_schema.contains_key("param") {
-            return Err(GovernorError::InvalidConstitution(format!(
-                "std.typed_kv action `{action_type}` cannot declare both `key` and `param` in params_schema"
-            )));
-        }
-        let has_key_param = spec
-            .params_schema
-            .get("key")
-            .or_else(|| spec.params_schema.get("param"))
-            .is_some_and(|f| {
-                matches!(
-                    f.ty,
-                    swarm_governor_core::ParamType::Enum { .. }
-                        | swarm_governor_core::ParamType::String { .. }
-                )
-            });
-        if !has_key_param {
-            return Err(GovernorError::InvalidConstitution(format!(
-                "std.typed_kv action `{action_type}` must declare string/enum `key` (or `param`) in params_schema"
-            )));
-        }
-        Ok(())
+        Self::validate_key_references(action_type, spec, &cfg, |key| {
+            genesis.keys.contains_key(key)
+        })
     }
 
     fn validate_proposal(
