@@ -95,6 +95,7 @@ From the repository root, try the [engineering teams example](../examples/engine
 
 ```sh
 governor check examples/engineering-teams.yaml
+governor check examples/engineering-teams.yaml --explain api.submit_patch
 governor expand examples/engineering-teams.yaml > expanded.yaml
 ```
 
@@ -103,6 +104,14 @@ generating keys. They check supplied public keys and report warnings on
 stderr. A successful check leaves private key availability, generated key
 bytes, and dispatch bindings unverified. Warnings allow success. Invalid
 input or an I/O failure exits with status 1, and a usage error exits with 2.
+
+`--explain` shows who can propose an action and how each ballot would work
+at genesis. A worked vote illustrates one rule at expiry. Sequential stages
+can have different electorates as membership changes. Sortition examples
+use hypothetical seats because jurors are selected when a proposal opens.
+If `invariants.always_allow_human_escalation` is false, the governor rejects
+both direct escalations and proposals using `std.escalate`. The checker
+warns about any such action, even when its proposer group has active members.
 
 The example defines two teams using the same template. The API writer
 `api_coder` can propose `api.submit_patch` with

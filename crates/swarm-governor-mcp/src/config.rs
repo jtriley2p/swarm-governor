@@ -24,6 +24,7 @@ use swarm_governor_core::{
 use yaml_rust2::Yaml as YamlValue;
 
 mod authoring;
+mod explain;
 mod source;
 mod typed_kv;
 use source::{Locations, parse_source};
@@ -692,6 +693,7 @@ impl Draft {
         let (mut expanded, mut locations, nodes) = parse_source(yaml_str, file)?;
         let constitution = authoring::compile(&mut expanded, &mut locations, nodes, engine)?;
         let mut warnings = typed_kv::check(&constitution, &locations)?;
+        warnings.extend(explain::warnings(engine, &constitution)?);
         if !warnings.is_empty() {
             eprintln!("{}", locations.report(&mut warnings));
         }
@@ -731,6 +733,15 @@ impl Draft {
 
 /// Validate a source document without accessing a workspace or minting keys.
 pub fn check_constitution(path: &Path, engine: &GovernorEngine) -> McpResult<String> {
+    check_with_explanation(path, engine, None)
+}
+
+/// Check a constitution and optionally explain one action at genesis.
+pub fn check_with_explanation(
+    path: &Path,
+    engine: &GovernorEngine,
+    explain: Option<&str>,
+) -> McpResult<String> {
     let draft = Draft::read(path, engine)?;
     let c = &draft.constitution;
     let graph = &c.swarm_graph_genesis;
@@ -739,14 +750,18 @@ pub fn check_constitution(path: &Path, engine: &GovernorEngine) -> McpResult<Str
         .filter(|k| k.as_bytes().is_empty())
         .count();
     let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
-    Ok(format!(
+    let mut report = format!(
         "{}, {}, {}, {}, {}\n",
         count(graph.agents.len(), "agent"),
         count(graph.groups.len(), "group"),
         count(c.actions.len(), "action"),
         count(deferred, "deferred key check"),
         count(draft.warning_count, "warning")
-    ))
+    );
+    if let Some(name) = explain {
+        report.push_str(&explain::render(engine, c, name)?);
+    }
+    Ok(report)
 }
 
 /// Return deterministic, validated concrete YAML without materializing keys.

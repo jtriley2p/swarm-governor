@@ -55,11 +55,12 @@ fn cli_contract_and_shared_errors() {
     );
     assert!(stderr.is_empty());
     run(QUEUE, &["check"], 2);
-    run(QUEUE, &["expand"], 2);
+    run(QUEUE, &["expand", "source.yaml", "--explain", "x"], 2);
     run(QUEUE, &["check", "missing.yaml"], 1);
+    run(QUEUE, &["check", "source.yaml", "--explain", "unknown"], 1);
     let typo = QUEUE.replace("enum(job_limit)", "enum(job_limits)");
     for args in [
-        CHECK,
+        &["check", "source.yaml", "--explain", "unknown"][..],
         &["expand", "source.yaml"],
         &["init", "--constitution", "source.yaml", "--data-dir", "new"],
         &["up", "--constitution", "source.yaml", "--data-dir", "new"],
@@ -72,6 +73,37 @@ fn cli_contract_and_shared_errors() {
         ] {
             contains(&err, part);
         }
+    }
+}
+
+#[test]
+fn disabled_escalation_warns_and_cannot_open_a_ballot() {
+    let source = r#"
+invariants: {always_allow_human_escalation: false}
+swarm_graph_genesis: {agents: [{id: bob}]}
+actions:
+  alert:
+    module: std.escalate
+    proposers: all_active
+    policy: {type: immediate}
+  appeal:
+    module: std.escalate
+    proposers: all_active
+    policy: {type: leaf, group: all_active, rule: {kind: std.consensus}}
+"#;
+    for name in ["alert", "appeal"] {
+        let args = ["check", "source.yaml", "--explain", name];
+        let (text, diagnostics) = run(source, &args, 0);
+        assert!(diagnostics.contains(&format!("W_ESCALATION_DISABLED actions.{name}.module")));
+        assert!(text.contains("2 warnings"));
+        assert!(text.contains("invariants.always_allow_human_escalation is false"));
+        assert!(text.contains("No agent can propose this action"));
+        assert!(!text.contains("bob") && !text.contains("Example"));
+
+        let (text, diagnostics) = run(&source.replace("false", "true"), &args, 0);
+        assert!(diagnostics.is_empty());
+        assert!(text.contains("Proposers in all_active  bob"));
+        assert_eq!(text.contains("Example"), name == "appeal");
     }
 }
 
