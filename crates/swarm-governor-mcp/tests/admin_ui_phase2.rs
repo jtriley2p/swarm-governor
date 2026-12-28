@@ -26,6 +26,7 @@ const ADMIN_TOKEN: &str = "phase2-test-admin-token";
 
 fn multi_tier_constitution_yaml() -> &'static str {
     r#"constitution_version: 2
+signature_suite: ecdsa-p384
 
 swarm_graph_genesis:
   groups:
